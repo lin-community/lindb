@@ -1,0 +1,15 @@
+[package]
+name = "lindb"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin embeddable single-file relational database and standalone PostgreSQL Wire Protocol v3.0 server with 4KB Slotted-Page B+Tree, CRC32C WAL crash recovery, MVCC snapshot isolation, SQL engine, and SCRAM-SHA-256."
+description_zh = "纯 Lin 可嵌入单文件关系型数据库与独立 PostgreSQL v3.0 线协议服务端：4KB 槽页 B+Tree、CRC32C WAL 崩溃恢复、MVCC 快照隔离、SQL 执行器与 SCRAM-SHA-256 认证。"
+license = "Apache-2.0"
+
+[[bin]]
+name = "lindb"
+entry = "cmd/lindb"
+
+[dependencies]
+"lin-community/storage-kit" = ">=0.1.0"

@@ -1,0 +1,811 @@
+//! CRC32C WAL crash recovery, single-file superblock/catalog persistence, and MVCC Snapshot
+//! Isolation with First-Committer-Wins write-write conflict detection.
+
+import storage_kit
+import std.fs
+import std.strings
+
+pub const MAX_WAL_RECORD_BYTES: I64 = 4 * 1024 * 1024
+pub const SUPERBLOCK_PAGE_ID: I64 = 0
+const SUPERBLOCK_MAGIC: U32 = 0x4C494E44u32 // "LIND"
+const SUPERBLOCK_VERSION: U32 = 1u32
+
+// WAL record opcodes framed inside `storage-kit` CRC32C WAL records.
+pub const WAL_OP_TX_BEGIN: U8 = 1u8
+pub const WAL_OP_ROW_PUT: U8 = 2u8
+pub const WAL_OP_ROW_DEL: U8 = 3u8
+pub const WAL_OP_CREATE_TABLE: U8 = 4u8
+pub const WAL_OP_DROP_TABLE: U8 = 5u8
+pub const WAL_OP_CREATE_INDEX: U8 = 6u8
+pub const WAL_OP_TX_COMMIT: U8 = 7u8
+pub const WAL_OP_TX_ABORT: U8 = 8u8
+
+/// Serialized row version stored in B+Tree leaf values & MVCC version chains.
+/// `xmin`: creating txId; `xmax`: deleting/superseding txId (`0` while live).
+pub struct VersionedRow {
+	pub xmin: I64
+	pub xmax: I64
+	pub values: List[SqlValue]
+}
+
+/// Encodes `(xmin, xmax, row)` into bytes stored in the table B+Tree.
+pub fun EncodeVersionedRow(vr: VersionedRow) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(80)
+	storage_kit.AppendU64LE(dst, vr.xmin as U64)
+	storage_kit.AppendU64LE(dst, vr.xmax as U64)
+	try EncodeRowInto(dst, vr.values)
+	.Ok(dst)
+}
+
+/// Decodes `(xmin, xmax, row)` from B+Tree leaf bytes with overflow-safe checks.
+pub fun DecodeVersionedRow(data: Slice[U8]) -> VersionedRow ! DbError {
+	let xmin = try ReadU64LEChecked(data, 0) as I64
+	let xmax = try ReadU64LEChecked(data, 8) as I64
+	let pair = try DecodeRow(data, 16)
+	.Ok(VersionedRow{ xmin: xmin; xmax: xmax; values: pair.0 })
+}
+
+// --- Catalog Serialization (Superblock Page 0 + Linked Catalog Pages) ---
+
+pub struct CatalogState {
+	pub nextTxId: I64
+	pub checkpointLsn: U64
+	pub tables: Map[String, TableSchema]
+	pub indexes: Map[String, IndexDef]
+}
+
+pub fun EncodeTableSchemaInto(dst: List[U8], tbl: TableSchema) -> Unit ! DbError {
+	try AppendStringLenU16(dst, tbl.name)
+	storage_kit.AppendU64LE(dst, tbl.pkIndex as U64)
+	storage_kit.AppendU64LE(dst, tbl.rootPageId as U64)
+	storage_kit.AppendU64LE(dst, tbl.nextRowId as U64)
+	AppendU16LE(dst, tbl.columns.Len() as U16)
+	var i: I64 = 0
+	for i < tbl.columns.Len() {
+		let c = tbl.columns[i]
+		try AppendStringLenU16(dst, c.name)
+		dst.Push(c.sqlType.ToTag())
+		var flags: U8 = 0u8
+		if c.primaryKey {
+			flags = flags | 1u8
+		}
+		if c.notNull {
+			flags = flags | 2u8
+		}
+		if c.unique {
+			flags = flags | 4u8
+		}
+		dst.Push(flags)
+		i += 1
+	}
+	.Ok(.())
+}
+
+pub fun DecodeTableSchema(data: Slice[U8], startOff: I64) -> struct(TableSchema, I64) ! DbError {
+	let namePair = try ReadStringLenU16(data, startOff)
+	var pos = namePair.1
+	let pkIndex = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let rootPageId = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let nextRowId = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let colCount = try ReadU16LEChecked(data, pos) as I64
+	pos += 2
+	if colCount > MAX_ROW_COLS {
+		return .Err(DbError.New(.Corruption, "catalog table column count exceeds limit"))
+	}
+	let cols = List[ColumnDef].WithCapacity(colCount)
+	var i: I64 = 0
+	for i < colCount {
+		let cn = try ReadStringLenU16(data, pos)
+		pos = cn.1
+		if data.Len() - pos < 2 {
+			return .Err(DbError.New(.Corruption, "truncated catalog column def"))
+		}
+		let sqlType = match SqlType.FromTag(data[pos]) {
+			.Some(t) => t
+			.None => return .Err(DbError.New(.Corruption, "unknown catalog SqlType tag"))
+		}
+		let flags = data[pos + 1]
+		pos += 2
+		cols.Push(ColumnDef{
+			name: cn.0
+			sqlType: sqlType
+			primaryKey: (flags & 1u8) != 0u8
+			notNull: (flags & 2u8) != 0u8
+			unique: (flags & 4u8) != 0u8
+		})
+		i += 1
+	}
+	.Ok(.(TableSchema{
+		name: namePair.0
+		columns: cols
+		pkIndex: pkIndex
+		rootPageId: rootPageId
+		nextRowId: nextRowId
+	}, pos))
+}
+
+pub fun EncodeIndexDefInto(dst: List[U8], idx: IndexDef) -> Unit ! DbError {
+	try AppendStringLenU16(dst, idx.name)
+	try AppendStringLenU16(dst, idx.tableName)
+	try AppendStringLenU16(dst, idx.columnName)
+	storage_kit.AppendU64LE(dst, idx.colIndex as U64)
+	dst.Push(if idx.unique { 1u8 } else { 0u8 })
+	storage_kit.AppendU64LE(dst, idx.rootPageId as U64)
+	.Ok(.())
+}
+
+pub fun DecodeIndexDef(data: Slice[U8], startOff: I64) -> struct(IndexDef, I64) ! DbError {
+	let n = try ReadStringLenU16(data, startOff)
+	let t = try ReadStringLenU16(data, n.1)
+	let c = try ReadStringLenU16(data, t.1)
+	var pos = c.1
+	let colIdx = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	if data.Len() - pos < 9 {
+		return .Err(DbError.New(.Corruption, "truncated catalog index def"))
+	}
+	let uniq = data[pos] != 0u8
+	pos += 1
+	let rootId = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	.Ok(.(IndexDef{
+		name: n.0
+		tableName: t.0
+		columnName: c.0
+		colIndex: colIdx
+		unique: uniq
+		rootPageId: rootId
+	}, pos))
+}
+
+pub fun EncodeCatalogPayload(cat: CatalogState) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(256)
+	storage_kit.AppendU64LE(dst, cat.nextTxId as U64)
+	storage_kit.AppendU64LE(dst, cat.checkpointLsn)
+	let tKeys = cat.tables.Keys()
+	storage_kit.AppendU32LE(dst, tKeys.Len() as U32)
+	var i: I64 = 0
+	for i < tKeys.Len() {
+		if let .Some(tbl) = cat.tables.Get(tKeys[i]) {
+			try EncodeTableSchemaInto(dst, tbl)
+		}
+		i += 1
+	}
+	let iKeys = cat.indexes.Keys()
+	storage_kit.AppendU32LE(dst, iKeys.Len() as U32)
+	var j: I64 = 0
+	for j < iKeys.Len() {
+		if let .Some(idx) = cat.indexes.Get(iKeys[j]) {
+			try EncodeIndexDefInto(dst, idx)
+		}
+		j += 1
+	}
+	.Ok(dst)
+}
+
+pub fun DecodeCatalogPayload(data: Slice[U8]) -> CatalogState ! DbError {
+	let nextTx = try ReadU64LEChecked(data, 0) as I64
+	let ckptLsn = try ReadU64LEChecked(data, 8)
+	let tCount = try ReadU32LEChecked(data, 16) as I64
+	var pos: I64 = 20
+	if tCount < 0 || tCount > 10000 {
+		return .Err(DbError.New(.Corruption, "invalid catalog table count"))
+	}
+	let tables: Map[String, TableSchema] = [:]
+	var i: I64 = 0
+	for i < tCount {
+		let pair = try DecodeTableSchema(data, pos)
+		tables.Set(pair.0.name.ToAsciiLower(), pair.0)
+		pos = pair.1
+		i += 1
+	}
+	let iCount = try ReadU32LEChecked(data, pos) as I64
+	pos += 4
+	if iCount < 0 || iCount > 20000 {
+		return .Err(DbError.New(.Corruption, "invalid catalog index count"))
+	}
+	let indexes: Map[String, IndexDef] = [:]
+	var j: I64 = 0
+	for j < iCount {
+		let pair = try DecodeIndexDef(data, pos)
+		indexes.Set(pair.0.name.ToAsciiLower(), pair.0)
+		pos = pair.1
+		j += 1
+	}
+	.Ok(CatalogState{
+		nextTxId: nextTx
+		checkpointLsn: ckptLsn
+		tables: tables
+		indexes: indexes
+	})
+}
+
+// --- WAL Record Encoding & Decoding ---
+
+pub enum WalAction {
+	TxBegin(I64)
+	RowPut(I64, String, List[U8], List[U8])
+	RowDel(I64, String, List[U8])
+	CreateTable(I64, TableSchema)
+	DropTable(I64, String)
+	CreateIndex(I64, IndexDef)
+	TxCommit(I64)
+	TxAbort(I64)
+}
+
+pub fun EncodeWalAction(act: WalAction) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(64)
+	match act {
+		.TxBegin(txId) => {
+			dst.Push(WAL_OP_TX_BEGIN)
+			storage_kit.AppendU64LE(dst, txId as U64)
+		}
+		.RowPut(txId, tableName, pkKey, valBytes) => {
+			dst.Push(WAL_OP_ROW_PUT)
+			storage_kit.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, tableName)
+			AppendU16LE(dst, pkKey.Len() as U16)
+			if pkKey.Len() > 0 {
+				dst.AppendSlice(pkKey.AsSlice())
+			}
+			AppendBytesLenU32(dst, valBytes.AsSlice())
+		}
+		.RowDel(txId, tableName, pkKey) => {
+			dst.Push(WAL_OP_ROW_DEL)
+			storage_kit.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, tableName)
+			AppendU16LE(dst, pkKey.Len() as U16)
+			if pkKey.Len() > 0 {
+				dst.AppendSlice(pkKey.AsSlice())
+			}
+		}
+		.CreateTable(txId, schema) => {
+			dst.Push(WAL_OP_CREATE_TABLE)
+			storage_kit.AppendU64LE(dst, txId as U64)
+			try EncodeTableSchemaInto(dst, schema)
+		}
+		.DropTable(txId, tableName) => {
+			dst.Push(WAL_OP_DROP_TABLE)
+			storage_kit.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, tableName)
+		}
+		.CreateIndex(txId, idx) => {
+			dst.Push(WAL_OP_CREATE_INDEX)
+			storage_kit.AppendU64LE(dst, txId as U64)
+			try EncodeIndexDefInto(dst, idx)
+		}
+		.TxCommit(txId) => {
+			dst.Push(WAL_OP_TX_COMMIT)
+			storage_kit.AppendU64LE(dst, txId as U64)
+		}
+		.TxAbort(txId) => {
+			dst.Push(WAL_OP_TX_ABORT)
+			storage_kit.AppendU64LE(dst, txId as U64)
+		}
+	}
+	.Ok(dst)
+}
+
+pub fun DecodeWalAction(data: Slice[U8]) -> WalAction ! DbError {
+	if data.Len() < 9 {
+		return .Err(DbError.New(.Corruption, "truncated WAL action payload"))
+	}
+	let op = data[0]
+	let txId = try ReadU64LEChecked(data, 1) as I64
+	if op == WAL_OP_TX_BEGIN {
+		return .Ok(.TxBegin(txId))
+	}
+	if op == WAL_OP_TX_COMMIT {
+		return .Ok(.TxCommit(txId))
+	}
+	if op == WAL_OP_TX_ABORT {
+		return .Ok(.TxAbort(txId))
+	}
+	if op == WAL_OP_ROW_PUT {
+		let tn = try ReadStringLenU16(data, 9)
+		var pos = tn.1
+		let pkLen = try ReadU16LEChecked(data, pos) as I64
+		pos += 2
+		if data.Len() - pos < pkLen {
+			return .Err(DbError.New(.Corruption, "truncated WAL ROW_PUT key"))
+		}
+		let pk = List[U8].WithCapacity(pkLen)
+		if pkLen > 0 {
+			pk.AppendSlice(data[pos..pos + pkLen])
+		}
+		pos += pkLen
+		let vp = try ReadBytesLenU32(data, pos, MAX_WAL_RECORD_BYTES)
+		return .Ok(.RowPut(txId, tn.0, pk, vp.0))
+	}
+	if op == WAL_OP_ROW_DEL {
+		let tn = try ReadStringLenU16(data, 9)
+		var pos = tn.1
+		let pkLen = try ReadU16LEChecked(data, pos) as I64
+		pos += 2
+		if data.Len() - pos < pkLen {
+			return .Err(DbError.New(.Corruption, "truncated WAL ROW_DEL key"))
+		}
+		let pk = List[U8].WithCapacity(pkLen)
+		if pkLen > 0 {
+			pk.AppendSlice(data[pos..pos + pkLen])
+		}
+		return .Ok(.RowDel(txId, tn.0, pk))
+	}
+	if op == WAL_OP_CREATE_TABLE {
+		let tp = try DecodeTableSchema(data, 9)
+		return .Ok(.CreateTable(txId, tp.0))
+	}
+	if op == WAL_OP_DROP_TABLE {
+		let tn = try ReadStringLenU16(data, 9)
+		return .Ok(.DropTable(txId, tn.0))
+	}
+	if op == WAL_OP_CREATE_INDEX {
+		let ip = try DecodeIndexDef(data, 9)
+		return .Ok(.CreateIndex(txId, ip.0))
+	}
+	.Err(DbError.New(.Corruption, "unknown WAL action opcode"))
+}
+
+// --- Unified Storage Backend (Memory vs Single-File + WAL) ---
+
+pub struct MemStorage {
+	pub io: storage_kit.MemPageIo
+	pub tree: BTree[storage_kit.MemPageIo]
+	pub wal: ^storage_kit.WalMemoryLog
+}
+
+pub struct FileStorage {
+	pub dbPath: String
+	pub walPath: String
+	pub io: storage_kit.FilePageIo
+	pub tree: BTree[storage_kit.FilePageIo]
+	pub wal: ^storage_kit.WalWriter
+}
+
+pub enum StorageBackend {
+	Mem(MemStorage)
+	File(FileStorage)
+}
+
+def StorageBackend {
+	pub fun OpenMemory() -> StorageBackend ! DbError {
+		let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+			.Ok(m) => m
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let pool = match storage_kit.PageCache.New(io, 512) {
+			.Ok(p) => p
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let wal = match storage_kit.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
+			.Ok(w) => w
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let tree = BTree.New(pool)
+		// Reserve Page 0 for superblock/catalog.
+		let sb = List[U8].WithCapacity(DB_PAGE_SIZE)
+		InitSlottedPage(sb, PAGE_TYPE_SUPERBLOCK, -1)
+		_ = try tree.AllocPageWith(sb)
+		.Ok(.Mem(MemStorage{ io: io; tree: tree; wal: box wal }))
+	}
+
+	pub fun OpenFile(dbPath: String) -> struct(StorageBackend, Bool, storage_kit.WalRecovery) ! DbError {
+		let walPath = dbPath + ".wal"
+		let io = match storage_kit.FilePageIo.Open(dbPath, DB_PAGE_SIZE) {
+			.Ok(f) => f
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let isExisting = io.PageCount() > 0
+		let pool = match storage_kit.PageCache.New(io, 512) {
+			.Ok(p) => p
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let tree = BTree.New(pool)
+		if !isExisting {
+			let sb = List[U8].WithCapacity(DB_PAGE_SIZE)
+			InitSlottedPage(sb, PAGE_TYPE_SUPERBLOCK, -1)
+			_ = try tree.AllocPageWith(sb)
+			_ = match pool.FlushAll() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(DbError.FromStorage(e))
+			}
+		}
+
+		// Recover & truncate any torn half-page tail in WAL; fail fast on mid-WAL CRC corruption!
+		let recovery = if fs.Exists(walPath) {
+			match storage_kit.RecoverAndTruncateWalFile(walPath, MAX_WAL_RECORD_BYTES) {
+				.Ok(r) => {
+					if r.corruptOffset >= 0 {
+						return .Err(DbError.New(
+							.Corruption,
+							"WAL corruption at byte " + r.corruptOffset.ToString() + ": " + r.reason,
+						))
+					}
+					r
+				}
+				.Err(e) => return .Err(DbError.FromStorage(e))
+			}
+		} else {
+			storage_kit.WalRecovery{
+				records: []
+				lastLsn: 0u64
+				validBytes: 0
+				truncatedTail: false
+				corruptOffset: -1
+				reason: ""
+			}
+		}
+		let wal = match storage_kit.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
+			.Ok(w) => w
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		.Ok(.(StorageBackend.File(FileStorage{
+			dbPath: dbPath
+			walPath: walPath
+			io: io
+			tree: tree
+			wal: box wal
+		}), isExisting, recovery))
+	}
+
+	pub fun CreateTree(self) -> I64 ! DbError {
+		match self {
+			.Mem(m) => m.tree.CreateTree()
+			.File(f) => f.tree.CreateTree()
+		}
+	}
+
+	pub fun Get(self, rootPageId: I64, key: Slice[U8]) -> ?List[U8] ! DbError {
+		match self {
+			.Mem(m) => m.tree.Get(rootPageId, key)
+			.File(f) => f.tree.Get(rootPageId, key)
+		}
+	}
+
+	pub fun Put(self, rootPageId: I64, key: Slice[U8], val: Slice[U8]) -> I64 ! DbError {
+		match self {
+			.Mem(m) => m.tree.Put(rootPageId, key, val)
+			.File(f) => f.tree.Put(rootPageId, key, val)
+		}
+	}
+
+	pub fun Delete(self, rootPageId: I64, key: Slice[U8]) -> Bool ! DbError {
+		match self {
+			.Mem(m) => m.tree.Delete(rootPageId, key)
+			.File(f) => f.tree.Delete(rootPageId, key)
+		}
+	}
+
+	pub fun RangeScan(
+		self,
+		rootPageId: I64,
+		startKey: ?List[U8],
+		startInc: Bool,
+		endKey: ?List[U8],
+		endInc: Bool,
+	) -> List[KvPair] ! DbError {
+		match self {
+			.Mem(m) => m.tree.RangeScan(rootPageId, startKey, startInc, endKey, endInc)
+			.File(f) => f.tree.RangeScan(rootPageId, startKey, startInc, endKey, endInc)
+		}
+	}
+
+	/// Appends a batch of WAL records atomically (fsynced on file backend).
+	pub fun AppendWalBatch(self, records: List[List[U8]]) -> U64 ! DbError {
+		if records.Len() == 0 {
+			return .Ok(0u64)
+		}
+		match self {
+			.Mem(m) => {
+				match (*m.wal).AppendBatch(records) {
+					.Ok(lsn) => .Ok(lsn)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.File(f) => {
+				match (*f.wal).AppendBatch(records, true) {
+					.Ok(lsn) => .Ok(lsn)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+	}
+
+	/// Persists the serialized catalog into Page 0 superblock (+ linked catalog pages if > 4032B)
+	/// and flushes all dirty pages to disk.
+	pub fun SaveCatalogAndFlush(self, cat: CatalogState) -> Unit ! DbError {
+		let payload = try EncodeCatalogPayload(cat)
+		let maxInline = DB_PAGE_SIZE - 48
+		// Write Superblock Page 0:
+		// [0..32] standard slotted header (magic + CRC32C over [8..4096])
+		// [32..36] SUPERBLOCK_MAGIC, [36..40] version, [40..44] totalPayloadLen, [44..48] reserved
+		// [48..4096] inline catalog payload (up to 4048 bytes; overflow linked in Page 0 linkPageId)
+		let buf = List[U8].WithCapacity(DB_PAGE_SIZE)
+		var overflowPageId: I64 = -1
+		if payload.Len() > maxInline {
+			// Allocate linked catalog pages in reverse order.
+			let chunkCap = DB_PAGE_SIZE - 40
+			var rem = payload.Len() - maxInline
+			var tailPage: I64 = -1
+			for rem > 0 {
+				let take = if rem % chunkCap == 0 {
+					chunkCap
+				} else {
+					rem % chunkCap
+				}
+				let start = maxInline + rem - take
+				let cbuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+				InitSlottedPage(cbuf, PAGE_TYPE_CATALOG, tailPage)
+				WriteU32LEAt(cbuf, 32, take as U32)
+				storage_kit.CopySliceIntoList(cbuf, 40, payload.AsSlice(), start, take)
+				SealPageChecksum(cbuf)
+				tailPage = match self {
+					.Mem(m) => try m.tree.AllocPageWith(cbuf)
+					.File(f) => try f.tree.AllocPageWith(cbuf)
+				}
+				rem -= take
+			}
+			overflowPageId = tailPage
+		}
+
+		InitSlottedPage(buf, PAGE_TYPE_SUPERBLOCK, overflowPageId)
+		WriteU32LEAt(buf, 32, SUPERBLOCK_MAGIC)
+		WriteU32LEAt(buf, 36, SUPERBLOCK_VERSION)
+		WriteU32LEAt(buf, 40, payload.Len() as U32)
+		let inlineTake = if payload.Len() > maxInline {
+			maxInline
+		} else {
+			payload.Len()
+		}
+		if inlineTake > 0 {
+			storage_kit.CopySliceIntoList(buf, 48, payload.AsSlice(), 0, inlineTake)
+		}
+		SealPageChecksum(buf)
+
+		match self {
+			.Mem(m) => {
+				try m.tree.WritePageChecked(SUPERBLOCK_PAGE_ID, buf)
+				match m.tree.Pool().FlushAll() {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.File(f) => {
+				try f.tree.WritePageChecked(SUPERBLOCK_PAGE_ID, buf)
+				match f.tree.Pool().FlushAll() {
+					.Ok(_) => {}
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+				match f.io.Sync() {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+	}
+
+	/// Loads catalog metadata from Page 0 superblock (+ any linked catalog pages) with CRC32C verification.
+	pub fun LoadCatalog(self) -> ?CatalogState ! DbError {
+		let buf = List[U8].WithCapacity(DB_PAGE_SIZE)
+		match self {
+			.Mem(m) => try m.tree.ReadPageChecked(SUPERBLOCK_PAGE_ID, buf)
+			.File(f) => try f.tree.ReadPageChecked(SUPERBLOCK_PAGE_ID, buf)
+		}
+		let raw = buf.AsSlice()
+		if raw[8] != PAGE_TYPE_SUPERBLOCK {
+			return .Err(DbError.New(.Corruption, "page 0 is not a valid superblock"))
+		}
+		let sbMagic = try ReadU32LEChecked(raw, 32)
+		if sbMagic == 0u32 {
+			// Fresh uninitialized superblock.
+			return .Ok(.None)
+		}
+		if sbMagic != SUPERBLOCK_MAGIC {
+			return .Err(DbError.New(.Corruption, "superblock magic mismatch"))
+		}
+		let totalLen = try ReadU32LEChecked(raw, 40) as I64
+		if totalLen < 0 || totalLen > MAX_WAL_RECORD_BYTES {
+			return .Err(DbError.New(.Corruption, "invalid catalog payload length"))
+		}
+		let payload = List[U8].WithCapacity(totalLen)
+		let maxInline = DB_PAGE_SIZE - 48
+		let inlineTake = if totalLen > maxInline {
+			maxInline
+		} else {
+			totalLen
+		}
+		if inlineTake > 0 {
+			payload.AppendSlice(raw[48..48 + inlineTake])
+		}
+		var nextPg = try ReadU64LEChecked(raw, 16) as I64
+		for nextPg >= 0 {
+			let cbuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+			match self {
+				.Mem(m) => try m.tree.ReadPageChecked(nextPg, cbuf)
+				.File(f) => try f.tree.ReadPageChecked(nextPg, cbuf)
+			}
+			let craw = cbuf.AsSlice()
+			let chunkLen = try ReadU32LEChecked(craw, 32) as I64
+			if chunkLen < 0 || DB_PAGE_SIZE - 40 < chunkLen {
+				return .Err(DbError.New(.Corruption, "corrupt catalog overflow page length"))
+			}
+			if chunkLen > 0 {
+				payload.AppendSlice(craw[40..40 + chunkLen])
+			}
+			nextPg = try ReadU64LEChecked(craw, 16) as I64
+		}
+		if payload.Len() != totalLen {
+			return .Err(DbError.New(.Corruption, "truncated catalog overflow chain"))
+		}
+		let cat = try DecodeCatalogPayload(payload.AsSlice())
+		.Ok(.Some(cat))
+	}
+
+	/// Truncates WAL cleanly after a successful checkpoint flush.
+	pub fun ResetWalAfterCheckpoint(self) -> Unit ! DbError {
+		match self {
+			.Mem(m) => {
+				(*m.wal).Reset()
+				.Ok(.())
+			}
+			.File(f) => {
+				_ = (*f.wal).Close()
+				_ = fs.WriteBytes(f.walPath, List[U8].WithCapacity(0).AsSlice())
+				let newWal = match storage_kit.WalWriter.Open(f.walPath, MAX_WAL_RECORD_BYTES) {
+					.Ok(w) => w
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+				*f.wal = newWal
+				.Ok(.())
+			}
+		}
+	}
+
+	pub fun Close(self) -> Unit ! DbError {
+		match self {
+			.Mem(_) => .Ok(.())
+			.File(f) => {
+				_ = (*f.wal).Close()
+				match f.tree.Pool().FlushAll() {
+					.Ok(_) => {}
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+				match f.io.Close() {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+	}
+
+	/// Corrupts 1 byte directly in the backing `MemPageIo` for CRC32C tamper tests.
+	pub fun CorruptMemPageByteForTest(self, pageId: I64, offset: I64) -> Bool {
+		match self {
+			.Mem(m) => {
+				// Flush cache first so read must hit corrupted backing page or reload via fresh handle.
+				_ = m.tree.Pool().FlushAll()
+				match m.io.CorruptByte(pageId, offset, 0x01u8) {
+					.Ok(_) => {
+						// Evict all cached frames so next Get/Scan reloads from corrupted page!
+						var i: I64 = 0
+						for i < 600 {
+							match m.tree.Pool().Evict() {
+								.Ok(.Some(_)) => {}
+								_ => break
+							}
+							i += 1
+						}
+						true
+					}
+					.Err(_) => false
+				}
+			}
+			.File(_) => false
+		}
+	}
+}
+
+// --- MVCC Snapshot Isolation State ---
+
+/// Immutable snapshot captured at `BEGIN` (or per-statement in autocommit).
+pub struct MvccSnapshot {
+	pub txId: I64
+	pub maxCommittedAtStart: I64
+	pub persistedMaxTx: I64
+	pub activeAtStart: List[I64]
+}
+
+def MvccSnapshot {
+	pub fun IsTxVisible(self, writerTxId: I64, committedTxs: Map[I64, Bool]) -> Bool {
+		if writerTxId == self.txId {
+			return true
+		}
+		if writerTxId <= 0 {
+			return true
+		}
+		if writerTxId > self.maxCommittedAtStart {
+			return false
+		}
+		if writerTxId > self.persistedMaxTx && !committedTxs.Has(writerTxId) {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.activeAtStart.Len() {
+			if self.activeAtStart[i] == writerTxId {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+
+	/// Returns `true` if `ver` is visible under this snapshot.
+	pub fun IsVersionVisible(self, ver: VersionedRow, committedTxs: Map[I64, Bool]) -> Bool {
+		if !self.IsTxVisible(ver.xmin, committedTxs) {
+			return false
+		}
+		if ver.xmax == 0 {
+			return true
+		}
+		!self.IsTxVisible(ver.xmax, committedTxs)
+	}
+}
+
+/// Staged write operation buffered in an explicit transaction until `COMMIT`.
+pub enum StagedWriteKind {
+	Put(List[SqlValue])
+	Delete
+}
+
+pub struct StagedWrite {
+	pub tableName: String
+	pub pkHex: String
+	pub pkBytes: List[U8]
+	pub kind: StagedWriteKind
+}
+
+/// Active MVCC transaction state.
+pub struct TxState {
+	pub snapshot: MvccSnapshot
+	pub writes: List[StagedWrite]
+	pub writeMap: Map[String, StagedWrite]
+	pub active: Bool
+	pub failed: Bool
+}
+
+def TxState {
+	pub fun New(snap: MvccSnapshot) -> TxState {
+		TxState{
+			snapshot: snap
+			writes: []
+			writeMap: [:]
+			active: true
+			failed: false
+		}
+	}
+}
+
+pub fun BytesToHexKey(b: Slice[U8]) -> String {
+	let out = List[U8].WithCapacity(b.Len() * 2)
+	var i: I64 = 0
+	for i < b.Len() {
+		let v = b[i]
+		let hi = (v >> 4u8) & 0x0Fu8
+		let lo = v & 0x0Fu8
+		out.Push(if hi < 10u8 {
+			b'0' + hi
+		} else {
+			b'a' + (hi - 10u8)
+		})
+		out.Push(if lo < 10u8 {
+			b'0' + lo
+		} else {
+			b'a' + (lo - 10u8)
+		})
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}

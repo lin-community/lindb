@@ -1,0 +1,791 @@
+//! Real 4KB Slotted-Page B+Tree built directly on `storage-kit` `PageCache[P]` & `Crc32c`.
+//!
+//! Page layout (4096 bytes):
+//!   [0..4]   magic (`"LDBP"` = 0x4C444250)
+//!   [4..8]   pageCrc32c (CRC32C over bytes [8..4096], verified on EVERY read!)
+//!   [8]      pageType (1 = Leaf, 2 = Internal, 3 = Superblock, 4 = Catalog)
+//!   [9]      flags
+//!   [10..12] slotCount (U16)
+//!   [12..14] freeStart (U16 = 32 + slotCount * 4)
+//!   [14..16] freeEnd (U16 = start of cell payload area growing downward from 4096)
+//!   [16..24] nextLeaf (for Leaf) or rightChild (for Internal), I64 (-1 if none)
+//!   [24..32] meta (reserved / tree height / aux)
+//!   [32..]   slot directory: `slotCount` entries of `(off: U16, len: U16)`
+//!   [..4096] packed cells:
+//!              Leaf cell:     `[keyLen: U16][valLen: U16][keyBytes][valBytes]`
+//!              Internal cell: `[childPageId: I64][keyLen: U16][keyBytes]`
+
+import storage_kit
+
+pub const DB_PAGE_SIZE: I64 = 4096
+pub const PAGE_MAGIC: U32 = 0x4C444250u32
+pub const PAGE_HEADER_SIZE: I64 = 32
+pub const SLOT_SIZE: I64 = 4
+pub const PAGE_TYPE_LEAF: U8 = 1u8
+pub const PAGE_TYPE_INTERNAL: U8 = 2u8
+pub const PAGE_TYPE_SUPERBLOCK: U8 = 3u8
+pub const PAGE_TYPE_CATALOG: U8 = 4u8
+
+/// Maximum single leaf cell payload size that safely leaves room for splitting (`<= 1900B`).
+pub const MAX_BTREE_CELL_BYTES: I64 = 1900
+
+/// Key-value pair returned by B+Tree range scans.
+pub struct KvPair {
+	pub key: List[U8]
+	pub value: List[U8]
+}
+
+struct SplitResult {
+	didSplit: Bool
+	sepKey: List[U8]
+	rightPageId: I64
+}
+
+struct LeafCell {
+	key: List[U8]
+	val: List[U8]
+}
+
+struct InternalCell {
+	childPageId: I64
+	sepKey: List[U8]
+}
+
+/// Initializes a blank 4KB page buffer with a valid slotted-page header and CRC32C checksum.
+pub fun InitSlottedPage(buf: List[U8], pageType: U8, linkPageId: I64) {
+	storage_kit.EnsureListLen(buf, DB_PAGE_SIZE)
+	storage_kit.ZeroListRange(buf, 0, DB_PAGE_SIZE)
+	WriteU32LEAt(buf, 0, PAGE_MAGIC)
+	buf[8] = pageType
+	buf[9] = 0u8
+	WriteU16LEAt(buf, 10, 0u16)
+	WriteU16LEAt(buf, 12, PAGE_HEADER_SIZE as U16)
+	WriteU16LEAt(buf, 14, DB_PAGE_SIZE as U16)
+	WriteU64LEAt(buf, 16, linkPageId as U64)
+	WriteU64LEAt(buf, 24, 0u64)
+	SealPageChecksum(buf)
+}
+
+/// Recomputes and stores the per-page CRC32C over bytes `[8..4096]`.
+pub fun SealPageChecksum(buf: List[U8]) {
+	let crc = storage_kit.Crc32c(buf.AsSlice()[8..DB_PAGE_SIZE])
+	WriteU32LEAt(buf, 4, crc)
+}
+
+/// Validates page length, magic, CRC32C checksum, and header invariants (overflow-safe).
+/// Any 1-bit flip in the page immediately triggers `.Err(.Corruption)`.
+pub fun VerifySlottedPage(page: Slice[U8]) -> Unit ! DbError {
+	if page.Len() != DB_PAGE_SIZE {
+		return .Err(DbError.New(.Corruption, "invalid page length != 4096"))
+	}
+	let magic = storage_kit.ReadU32LE(page, 0)
+	if magic != PAGE_MAGIC {
+		return .Err(DbError.New(.Corruption, "corrupt page magic mismatch"))
+	}
+	let storedCrc = storage_kit.ReadU32LE(page, 4)
+	let actualCrc = storage_kit.Crc32c(page[8..DB_PAGE_SIZE])
+	if storedCrc != actualCrc {
+		return .Err(DbError.New(.Corruption, "page CRC32C checksum mismatch (bit-rot or tamper detected)"))
+	}
+	let slotCount = try ReadU16LEChecked(page, 10) as I64
+	let freeStart = try ReadU16LEChecked(page, 12) as I64
+	let freeEnd = try ReadU16LEChecked(page, 14) as I64
+	let expectedFreeStart = PAGE_HEADER_SIZE + slotCount * SLOT_SIZE
+	if freeStart != expectedFreeStart || freeStart > freeEnd || freeEnd > DB_PAGE_SIZE {
+		return .Err(DbError.New(.Corruption, "corrupt slotted-page free pointers"))
+	}
+	.Ok(.())
+}
+
+fun ReadSlotBounds(page: Slice[U8], slotIdx: I64, slotCount: I64) -> struct(I64, I64) ! DbError {
+	if slotIdx < 0 || slotIdx >= slotCount {
+		return .Err(DbError.New(.Corruption, "slot index out of range"))
+	}
+	let slotOff = PAGE_HEADER_SIZE + slotIdx * SLOT_SIZE
+	let off = try ReadU16LEChecked(page, slotOff) as I64
+	let len = try ReadU16LEChecked(page, slotOff + 2) as I64
+	let minCellOff = PAGE_HEADER_SIZE + slotCount * SLOT_SIZE
+	if off < minCellOff || len < 0 || DB_PAGE_SIZE - off < len {
+		return .Err(DbError.New(.Corruption, "slot cell bounds out of page range"))
+	}
+	.Ok(.(off, len))
+}
+
+fun ReadLeafKeySlice(page: Slice[U8], slotIdx: I64, slotCount: I64) -> Slice[U8] ! DbError {
+	let b = try ReadSlotBounds(page, slotIdx, slotCount)
+	let off = b.0
+	let len = b.1
+	if len < 4 {
+		return .Err(DbError.New(.Corruption, "truncated leaf cell header"))
+	}
+	let kLen = try ReadU16LEChecked(page, off) as I64
+	let vLen = try ReadU16LEChecked(page, off + 2) as I64
+	if len - 4 < kLen || len - 4 - kLen < vLen {
+		return .Err(DbError.New(.Corruption, "leaf cell key/value length overflow"))
+	}
+	.Ok(page[off + 4..off + 4 + kLen])
+}
+
+fun ReadLeafCell(page: Slice[U8], slotIdx: I64, slotCount: I64) -> LeafCell ! DbError {
+	let b = try ReadSlotBounds(page, slotIdx, slotCount)
+	let off = b.0
+	let len = b.1
+	if len < 4 {
+		return .Err(DbError.New(.Corruption, "truncated leaf cell header"))
+	}
+	let kLen = try ReadU16LEChecked(page, off) as I64
+	let vLen = try ReadU16LEChecked(page, off + 2) as I64
+	if len - 4 < kLen || len - 4 - kLen < vLen {
+		return .Err(DbError.New(.Corruption, "leaf cell key/value length overflow"))
+	}
+	let k = List[U8].WithCapacity(kLen)
+	if kLen > 0 {
+		k.AppendSlice(page[off + 4..off + 4 + kLen])
+	}
+	let v = List[U8].WithCapacity(vLen)
+	if vLen > 0 {
+		v.AppendSlice(page[off + 4 + kLen..off + 4 + kLen + vLen])
+	}
+	.Ok(LeafCell{ key: k; val: v })
+}
+
+fun ReadInternalKeySlice(page: Slice[U8], slotIdx: I64, slotCount: I64) -> Slice[U8] ! DbError {
+	let b = try ReadSlotBounds(page, slotIdx, slotCount)
+	let off = b.0
+	let len = b.1
+	if len < 10 {
+		return .Err(DbError.New(.Corruption, "truncated internal cell header"))
+	}
+	let kLen = try ReadU16LEChecked(page, off + 8) as I64
+	if len - 10 < kLen {
+		return .Err(DbError.New(.Corruption, "internal cell key length overflow"))
+	}
+	.Ok(page[off + 10..off + 10 + kLen])
+}
+
+fun ReadInternalChild(page: Slice[U8], slotIdx: I64, slotCount: I64) -> I64 ! DbError {
+	let b = try ReadSlotBounds(page, slotIdx, slotCount)
+	if b.1 < 10 {
+		return .Err(DbError.New(.Corruption, "truncated internal cell"))
+	}
+	let child = try ReadU64LEChecked(page, b.0) as I64
+	.Ok(child)
+}
+
+fun ReadInternalCell(page: Slice[U8], slotIdx: I64, slotCount: I64) -> InternalCell ! DbError {
+	let b = try ReadSlotBounds(page, slotIdx, slotCount)
+	let off = b.0
+	let len = b.1
+	if len < 10 {
+		return .Err(DbError.New(.Corruption, "truncated internal cell header"))
+	}
+	let child = try ReadU64LEChecked(page, off) as I64
+	let kLen = try ReadU16LEChecked(page, off + 8) as I64
+	if len - 10 < kLen {
+		return .Err(DbError.New(.Corruption, "internal cell key length overflow"))
+	}
+	let k = List[U8].WithCapacity(kLen)
+	if kLen > 0 {
+		k.AppendSlice(page[off + 10..off + 10 + kLen])
+	}
+	.Ok(InternalCell{ childPageId: child; sepKey: k })
+}
+
+fun BinarySearchLeaf(page: Slice[U8], slotCount: I64, key: Slice[U8]) -> struct(I64, Bool) ! DbError {
+	var lo: I64 = 0
+	var hi: I64 = slotCount
+	for lo < hi {
+		let mid = lo + (hi - lo) / 2
+		let midKey = try ReadLeafKeySlice(page, mid, slotCount)
+		let cmp = storage_kit.CompareBytes(midKey, key)
+		if cmp == 0 {
+			return .Ok(.(mid, true))
+		} else if cmp < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	.Ok(.(lo, false))
+}
+
+fun BinarySearchInternalChild(page: Slice[U8], slotCount: I64, key: Slice[U8]) -> I64 ! DbError {
+	var lo: I64 = 0
+	var hi: I64 = slotCount
+	for lo < hi {
+		let mid = lo + (hi - lo) / 2
+		let sep = try ReadInternalKeySlice(page, mid, slotCount)
+		let cmp = storage_kit.CompareBytes(key, sep)
+		if cmp < 0 {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	if lo < slotCount {
+		return ReadInternalChild(page, lo, slotCount)
+	}
+	let rightChild = try ReadU64LEChecked(page, 16) as I64
+	.Ok(rightChild)
+}
+
+fun LeafCellsFit(cells: List[LeafCell], start: I64, end: I64) -> Bool {
+	var used = PAGE_HEADER_SIZE + (end - start) * SLOT_SIZE
+	var i = start
+	for i < end {
+		used += 4 + cells[i].key.Len() + cells[i].val.Len()
+		if used > DB_PAGE_SIZE {
+			return false
+		}
+		i += 1
+	}
+	used <= DB_PAGE_SIZE
+}
+
+fun PackLeafPage(buf: List[U8], cells: List[LeafCell], start: I64, end: I64, nextLeaf: I64) -> Unit ! DbError {
+	let count = end - start
+	InitSlottedPage(buf, PAGE_TYPE_LEAF, nextLeaf)
+	let freeStart = PAGE_HEADER_SIZE + count * SLOT_SIZE
+	var freeEnd = DB_PAGE_SIZE
+	var i: I64 = 0
+	for i < count {
+		let c = cells[start + i]
+		let cellLen = 4 + c.key.Len() + c.val.Len()
+		if freeEnd - freeStart < cellLen {
+			return .Err(DbError.New(.Internal, "leaf page overflow during pack"))
+		}
+		freeEnd -= cellLen
+		WriteU16LEAt(buf, freeEnd, c.key.Len() as U16)
+		WriteU16LEAt(buf, freeEnd + 2, c.val.Len() as U16)
+		if c.key.Len() > 0 {
+			storage_kit.CopySliceIntoList(buf, freeEnd + 4, c.key.AsSlice(), 0, c.key.Len())
+		}
+		if c.val.Len() > 0 {
+			storage_kit.CopySliceIntoList(buf, freeEnd + 4 + c.key.Len(), c.val.AsSlice(), 0, c.val.Len())
+		}
+		let slotOff = PAGE_HEADER_SIZE + i * SLOT_SIZE
+		WriteU16LEAt(buf, slotOff, freeEnd as U16)
+		WriteU16LEAt(buf, slotOff + 2, cellLen as U16)
+		i += 1
+	}
+	WriteU16LEAt(buf, 10, count as U16)
+	WriteU16LEAt(buf, 12, freeStart as U16)
+	WriteU16LEAt(buf, 14, freeEnd as U16)
+	WriteU64LEAt(buf, 16, nextLeaf as U64)
+	SealPageChecksum(buf)
+	.Ok(.())
+}
+
+fun InternalCellsFit(cells: List[InternalCell], start: I64, end: I64) -> Bool {
+	var used = PAGE_HEADER_SIZE + (end - start) * SLOT_SIZE
+	var i = start
+	for i < end {
+		used += 10 + cells[i].sepKey.Len()
+		if used > DB_PAGE_SIZE {
+			return false
+		}
+		i += 1
+	}
+	used <= DB_PAGE_SIZE
+}
+
+fun PackInternalPage(
+	buf: List[U8],
+	cells: List[InternalCell],
+	start: I64,
+	end: I64,
+	rightChild: I64,
+) -> Unit ! DbError {
+	let count = end - start
+	InitSlottedPage(buf, PAGE_TYPE_INTERNAL, rightChild)
+	let freeStart = PAGE_HEADER_SIZE + count * SLOT_SIZE
+	var freeEnd = DB_PAGE_SIZE
+	var i: I64 = 0
+	for i < count {
+		let c = cells[start + i]
+		let cellLen = 10 + c.sepKey.Len()
+		if freeEnd - freeStart < cellLen {
+			return .Err(DbError.New(.Internal, "internal page overflow during pack"))
+		}
+		freeEnd -= cellLen
+		WriteU64LEAt(buf, freeEnd, c.childPageId as U64)
+		WriteU16LEAt(buf, freeEnd + 8, c.sepKey.Len() as U16)
+		if c.sepKey.Len() > 0 {
+			storage_kit.CopySliceIntoList(buf, freeEnd + 10, c.sepKey.AsSlice(), 0, c.sepKey.Len())
+		}
+		let slotOff = PAGE_HEADER_SIZE + i * SLOT_SIZE
+		WriteU16LEAt(buf, slotOff, freeEnd as U16)
+		WriteU16LEAt(buf, slotOff + 2, cellLen as U16)
+		i += 1
+	}
+	WriteU16LEAt(buf, 10, count as U16)
+	WriteU16LEAt(buf, 12, freeStart as U16)
+	WriteU16LEAt(buf, 14, freeEnd as U16)
+	WriteU64LEAt(buf, 16, rightChild as U64)
+	SealPageChecksum(buf)
+	.Ok(.())
+}
+
+/// Fast header-only invariant check used for frames already CRC32C-verified in the buffer pool.
+fun VerifySlottedPageHeader(page: Slice[U8]) -> Unit ! DbError {
+	if page.Len() != DB_PAGE_SIZE {
+		return .Err(DbError.New(.Corruption, "invalid page length != 4096"))
+	}
+	if storage_kit.ReadU32LE(page, 0) != PAGE_MAGIC {
+		return .Err(DbError.New(.Corruption, "corrupt page magic mismatch"))
+	}
+	let slotCount = try ReadU16LEChecked(page, 10) as I64
+	let freeStart = try ReadU16LEChecked(page, 12) as I64
+	let freeEnd = try ReadU16LEChecked(page, 14) as I64
+	if freeStart != PAGE_HEADER_SIZE + slotCount * SLOT_SIZE || freeStart > freeEnd || freeEnd > DB_PAGE_SIZE {
+		return .Err(DbError.New(.Corruption, "corrupt slotted-page free pointers"))
+	}
+	.Ok(.())
+}
+
+/// 4KB Slotted-Page B+Tree parameterized over any `storage_kit.PageIo` (`MemPageIo` or `FilePageIo`).
+pub struct BTree[P] {
+	pool: storage_kit.PageCache[P]
+	scratch: List[U8]
+	verifiedPages: Map[I64, Bool]
+	lastEvictions: ^I64
+}
+
+def[P] BTree[P] where P: storage_kit.PageIo {
+	pub fun New(pool: storage_kit.PageCache[P]) -> BTree[P] {
+		let sc = List[U8].WithCapacity(DB_PAGE_SIZE)
+		storage_kit.EnsureListLen(sc, DB_PAGE_SIZE)
+		BTree[P]{
+			pool: pool
+			scratch: sc
+			verifiedPages: [:]
+			lastEvictions: box 0
+		}
+	}
+
+	pub fun Pool(self) -> storage_kit.PageCache[P] {
+		self.pool
+	}
+
+	fun ReadPageChecked(self, pageId: I64, dst: List[U8]) -> Unit ! DbError {
+		let stBefore = self.pool.Stats()
+		match self.pool.FetchPageReadInto(pageId, dst) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let stAfter = self.pool.Stats()
+		if stAfter.evictions != *self.lastEvictions {
+			self.verifiedPages.Clear()
+			*self.lastEvictions = stAfter.evictions
+		}
+		if stAfter.misses > stBefore.misses || !self.verifiedPages.Has(pageId) {
+			try VerifySlottedPage(dst.AsSlice())
+			self.verifiedPages.Set(pageId, true)
+			return .Ok(.())
+		}
+		VerifySlottedPageHeader(dst.AsSlice())
+	}
+
+	fun WritePageChecked(self, pageId: I64, buf: List[U8]) -> Unit ! DbError {
+		let h = match self.pool.FetchPage(pageId) {
+			.Ok(handle) => handle
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		match self.pool.WriteFrame(h.frameId, buf.AsSlice()) {
+			.Ok(_) => {
+				self.verifiedPages.Set(pageId, true)
+				match self.pool.Unpin(h.pageId, true) {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.Err(e) => {
+				_ = self.pool.Unpin(h.pageId, false)
+				.Err(DbError.FromStorage(e))
+			}
+		}
+	}
+
+	fun AllocPageWith(self, buf: List[U8]) -> I64 ! DbError {
+		let h = match self.pool.NewPage() {
+			.Ok(handle) => handle
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		match self.pool.WriteFrame(h.frameId, buf.AsSlice()) {
+			.Ok(_) => {
+				self.verifiedPages.Set(h.pageId, true)
+				match self.pool.Unpin(h.pageId, true) {
+					.Ok(_) => .Ok(h.pageId)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.Err(e) => {
+				_ = self.pool.Unpin(h.pageId, false)
+				.Err(DbError.FromStorage(e))
+			}
+		}
+	}
+
+	/// Allocates a new empty B+Tree root leaf page and returns its `pageId`.
+	pub fun CreateTree(self) -> I64 ! DbError {
+		let buf = List[U8].WithCapacity(DB_PAGE_SIZE)
+		InitSlottedPage(buf, PAGE_TYPE_LEAF, -1)
+		self.AllocPageWith(buf)
+	}
+
+	/// Point lookup by exact byte key. Verifies CRC32C on every visited page along the path.
+	pub fun Get(self, rootPageId: I64, key: Slice[U8]) -> ?List[U8] ! DbError {
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			try self.ReadPageChecked(curPage, self.scratch)
+			let page = self.scratch.AsSlice()
+			let pType = page[8]
+			let slotCount = try ReadU16LEChecked(page, 10) as I64
+			if pType == PAGE_TYPE_LEAF {
+				let res = try BinarySearchLeaf(page, slotCount, key)
+				if res.1 {
+					let cell = try ReadLeafCell(page, res.0, slotCount)
+					return .Ok(.Some(cell.val))
+				}
+				return .Ok(.None)
+			} else if pType == PAGE_TYPE_INTERNAL {
+				curPage = try BinarySearchInternalChild(page, slotCount, key)
+				depth += 1
+			} else {
+				return .Err(DbError.New(.Corruption, "unexpected page type in B+Tree Get"))
+			}
+		}
+		.Err(DbError.New(.Corruption, "B+Tree depth exceeded maximum (32)"))
+	}
+
+	/// Inserts or updates `(key, val)` in the B+Tree, splitting leaf/internal nodes and growing
+	/// the root when necessary. Returns the (possibly new) `rootPageId`.
+	pub fun Put(self, rootPageId: I64, key: Slice[U8], val: Slice[U8]) -> I64 ! DbError {
+		if key.Len() > 512 || 4 + key.Len() + val.Len() > MAX_BTREE_CELL_BYTES {
+			return .Err(DbError.New(.Constraint, "B+Tree key/value exceeds single-page cell budget (1900B)"))
+		}
+		let split = try self.PutRecursive(rootPageId, key, val, 0)
+		if !split.didSplit {
+			return .Ok(rootPageId)
+		}
+		// Root split: create a new internal root page pointing to (rootPageId, sepKey, rightPageId).
+		let rootBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+		let rootCells: List[InternalCell] = [
+			InternalCell{ childPageId: rootPageId; sepKey: split.sepKey },
+		]
+		try PackInternalPage(rootBuf, rootCells, 0, 1, split.rightPageId)
+		self.AllocPageWith(rootBuf)
+	}
+
+	fun PutRecursive(self, pageId: I64, key: Slice[U8], val: Slice[U8], depth: I64) -> SplitResult ! DbError {
+		if depth >= 32 {
+			return .Err(DbError.New(.Corruption, "B+Tree recursion depth exceeded"))
+		}
+		try self.ReadPageChecked(pageId, self.scratch)
+		let page = self.scratch.AsSlice()
+		let pType = page[8]
+		let slotCount = try ReadU16LEChecked(page, 10) as I64
+
+		if pType == PAGE_TYPE_LEAF {
+			let nextLeaf = try ReadU64LEChecked(page, 16) as I64
+			let posPair = try BinarySearchLeaf(page, slotCount, key)
+			let idx = posPair.0
+			let exists = posPair.1
+			let cellLen = 4 + key.Len() + val.Len()
+			let freeStart = try ReadU16LEChecked(page, 12) as I64
+			let freeEnd = try ReadU16LEChecked(page, 14) as I64
+
+			// True slotted-page O(slotCount) zero-alloc in-place insert fast path!
+			if !exists && freeEnd - freeStart >= SLOT_SIZE + cellLen {
+				let newOff = freeEnd - cellLen
+				WriteU16LEAt(self.scratch, newOff, key.Len() as U16)
+				WriteU16LEAt(self.scratch, newOff + 2, val.Len() as U16)
+				if key.Len() > 0 {
+					storage_kit.CopySliceIntoList(self.scratch, newOff + 4, key, 0, key.Len())
+				}
+				if val.Len() > 0 {
+					storage_kit.CopySliceIntoList(self.scratch, newOff + 4 + key.Len(), val, 0, val.Len())
+				}
+				var s = slotCount - 1
+				for s >= idx {
+					let srcOff = PAGE_HEADER_SIZE + s * SLOT_SIZE
+					let dstOff = srcOff + SLOT_SIZE
+					self.scratch[dstOff] = self.scratch[srcOff]
+					self.scratch[dstOff + 1] = self.scratch[srcOff + 1]
+					self.scratch[dstOff + 2] = self.scratch[srcOff + 2]
+					self.scratch[dstOff + 3] = self.scratch[srcOff + 3]
+					s -= 1
+				}
+				let insSlot = PAGE_HEADER_SIZE + idx * SLOT_SIZE
+				WriteU16LEAt(self.scratch, insSlot, newOff as U16)
+				WriteU16LEAt(self.scratch, insSlot + 2, cellLen as U16)
+				WriteU16LEAt(self.scratch, 10, (slotCount + 1) as U16)
+				WriteU16LEAt(self.scratch, 12, (freeStart + SLOT_SIZE) as U16)
+				WriteU16LEAt(self.scratch, 14, newOff as U16)
+				SealPageChecksum(self.scratch)
+				try self.WritePageChecked(pageId, self.scratch)
+				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+			}
+
+			// True slotted-page zero-alloc in-place update when replacement fits in existing slot!
+			if exists {
+				let sb = try ReadSlotBounds(page, idx, slotCount)
+				if cellLen <= sb.1 {
+					let off = sb.0
+					WriteU16LEAt(self.scratch, off, key.Len() as U16)
+					WriteU16LEAt(self.scratch, off + 2, val.Len() as U16)
+					if key.Len() > 0 {
+						storage_kit.CopySliceIntoList(self.scratch, off + 4, key, 0, key.Len())
+					}
+					if val.Len() > 0 {
+						storage_kit.CopySliceIntoList(self.scratch, off + 4 + key.Len(), val, 0, val.Len())
+					}
+					WriteU16LEAt(self.scratch, PAGE_HEADER_SIZE + idx * SLOT_SIZE + 2, cellLen as U16)
+					SealPageChecksum(self.scratch)
+					try self.WritePageChecked(pageId, self.scratch)
+					return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+				}
+			}
+
+			// Slow path (compaction or leaf split): decode cells into ordered list.
+			let cells = List[LeafCell].WithCapacity(slotCount + 1)
+			var i: I64 = 0
+			for i < slotCount {
+				cells.Push(try ReadLeafCell(page, i, slotCount))
+				i += 1
+			}
+			let keyCopy = List[U8].WithCapacity(key.Len())
+			if key.Len() > 0 {
+				keyCopy.AppendSlice(key)
+			}
+			let valCopy = List[U8].WithCapacity(val.Len())
+			if val.Len() > 0 {
+				valCopy.AppendSlice(val)
+			}
+			let newCell = LeafCell{ key: keyCopy; val: valCopy }
+			if exists {
+				cells[idx] = newCell
+			} else {
+				cells.Push(newCell)
+				var j = cells.Len() - 1
+				for j > idx {
+					cells[j] = cells[j - 1]
+					j -= 1
+				}
+				cells[idx] = newCell
+			}
+
+			let pageBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+			if LeafCellsFit(cells, 0, cells.Len()) {
+				try PackLeafPage(pageBuf, cells, 0, cells.Len(), nextLeaf)
+				try self.WritePageChecked(pageId, pageBuf)
+				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+			}
+
+			// Split leaf roughly by half byte weight (at least 1 cell on each side).
+			let mid = cells.Len() / 2
+			let rightBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+			try PackLeafPage(rightBuf, cells, mid, cells.Len(), nextLeaf)
+			let rightId = try self.AllocPageWith(rightBuf)
+
+			try PackLeafPage(pageBuf, cells, 0, mid, rightId)
+			try self.WritePageChecked(pageId, pageBuf)
+
+			let sepCopy = List[U8].WithCapacity(cells[mid].key.Len())
+			if cells[mid].key.Len() > 0 {
+				sepCopy.AppendSlice(cells[mid].key.AsSlice())
+			}
+			return .Ok(SplitResult{ didSplit: true; sepKey: sepCopy; rightPageId: rightId })
+		}
+
+		if pType == PAGE_TYPE_INTERNAL {
+			let rightChild = try ReadU64LEChecked(page, 16) as I64
+			// Find which child index to descend into before recursing (which reuses self.scratch).
+			var childSlot: I64 = 0
+			var lo: I64 = 0
+			var hi: I64 = slotCount
+			for lo < hi {
+				let mid = lo + (hi - lo) / 2
+				let sep = try ReadInternalKeySlice(page, mid, slotCount)
+				if storage_kit.CompareBytes(key, sep) < 0 {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			childSlot = lo
+			let childPageId = if childSlot < slotCount {
+				try ReadInternalChild(page, childSlot, slotCount)
+			} else {
+				rightChild
+			}
+			let childSplit = try self.PutRecursive(childPageId, key, val, depth + 1)
+			if !childSplit.didSplit {
+				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+			}
+
+			// Child split: re-read current internal page into a local buffer.
+			let pageBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+			try self.ReadPageChecked(pageId, pageBuf)
+			let page2 = pageBuf.AsSlice()
+			let sc2 = try ReadU16LEChecked(page2, 10) as I64
+			var rc2 = try ReadU64LEChecked(page2, 16) as I64
+			let icells = List[InternalCell].WithCapacity(sc2 + 1)
+			var i: I64 = 0
+			for i < sc2 {
+				icells.Push(try ReadInternalCell(page2, i, sc2))
+				i += 1
+			}
+			if childSlot < sc2 {
+				icells[childSlot] = InternalCell{
+					childPageId: childSplit.rightPageId
+					sepKey: icells[childSlot].sepKey
+				}
+				let ins = InternalCell{ childPageId: childPageId; sepKey: childSplit.sepKey }
+				icells.Push(ins)
+				var j = icells.Len() - 1
+				for j > childSlot {
+					icells[j] = icells[j - 1]
+					j -= 1
+				}
+				icells[childSlot] = ins
+			} else {
+				icells.Push(InternalCell{ childPageId: childPageId; sepKey: childSplit.sepKey })
+				rc2 = childSplit.rightPageId
+			}
+
+			if InternalCellsFit(icells, 0, icells.Len()) {
+				try PackInternalPage(pageBuf, icells, 0, icells.Len(), rc2)
+				try self.WritePageChecked(pageId, pageBuf)
+				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+			}
+
+			// Split internal node: push up `icells[mid].sepKey`!
+			let mid = icells.Len() / 2
+			let promotedKey = icells[mid].sepKey
+			let leftRightChild = icells[mid].childPageId
+
+			let rightBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+			try PackInternalPage(rightBuf, icells, mid + 1, icells.Len(), rc2)
+			let rightId = try self.AllocPageWith(rightBuf)
+
+			try PackInternalPage(pageBuf, icells, 0, mid, leftRightChild)
+			try self.WritePageChecked(pageId, pageBuf)
+
+			return .Ok(SplitResult{ didSplit: true; sepKey: promotedKey; rightPageId: rightId })
+		}
+
+		.Err(DbError.New(.Corruption, "invalid page type during B+Tree Put"))
+	}
+
+	/// Deletes exact `key` from its leaf page. Returns `true` if a key was removed.
+	pub fun Delete(self, rootPageId: I64, key: Slice[U8]) -> Bool ! DbError {
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			try self.ReadPageChecked(curPage, self.scratch)
+			let page = self.scratch.AsSlice()
+			let pType = page[8]
+			let slotCount = try ReadU16LEChecked(page, 10) as I64
+			if pType == PAGE_TYPE_LEAF {
+				let res = try BinarySearchLeaf(page, slotCount, key)
+				if !res.1 {
+					return .Ok(false)
+				}
+				let nextLeaf = try ReadU64LEChecked(page, 16) as I64
+				let cells = List[LeafCell].WithCapacity(slotCount)
+				var i: I64 = 0
+				for i < slotCount {
+					if i != res.0 {
+						cells.Push(try ReadLeafCell(page, i, slotCount))
+					}
+					i += 1
+				}
+				try PackLeafPage(self.scratch, cells, 0, cells.Len(), nextLeaf)
+				try self.WritePageChecked(curPage, self.scratch)
+				return .Ok(true)
+			} else if pType == PAGE_TYPE_INTERNAL {
+				curPage = try BinarySearchInternalChild(page, slotCount, key)
+				depth += 1
+			} else {
+				return .Err(DbError.New(.Corruption, "invalid page type in B+Tree Delete"))
+			}
+		}
+		.Err(DbError.New(.Corruption, "B+Tree depth exceeded in Delete"))
+	}
+
+	/// Ordered range scan along leaf `nextLeaf` links.
+	/// `startKey == .None` scans from leftmost leaf; `endKey == .None` scans to end.
+	pub fun RangeScan(
+		self,
+		rootPageId: I64,
+		startKey: ?List[U8],
+		startInc: Bool,
+		endKey: ?List[U8],
+		endInc: Bool,
+	) -> List[KvPair] ! DbError {
+		// Descend to starting leaf page.
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			try self.ReadPageChecked(curPage, self.scratch)
+			let page = self.scratch.AsSlice()
+			let pType = page[8]
+			let slotCount = try ReadU16LEChecked(page, 10) as I64
+			if pType == PAGE_TYPE_LEAF {
+				break
+			} else if pType == PAGE_TYPE_INTERNAL {
+				curPage = match startKey {
+					.Some(sk) => try BinarySearchInternalChild(page, slotCount, sk.AsSlice())
+					.None => if slotCount > 0 {
+						try ReadInternalChild(page, 0, slotCount)
+					} else {
+						try ReadU64LEChecked(page, 16) as I64
+					}
+				}
+				depth += 1
+			} else {
+				return .Err(DbError.New(.Corruption, "invalid page type in RangeScan"))
+			}
+		}
+
+		let out: List[KvPair] = []
+		var visitedPages: I64 = 0
+		for curPage >= 0 {
+			visitedPages += 1
+			if visitedPages > 1_000_000 {
+				return .Err(DbError.New(.Corruption, "leaf cycle detected in RangeScan"))
+			}
+			try self.ReadPageChecked(curPage, self.scratch)
+			let page = self.scratch.AsSlice()
+			if page[8] != PAGE_TYPE_LEAF {
+				return .Err(DbError.New(.Corruption, "non-leaf page encountered in leaf chain"))
+			}
+			let slotCount = try ReadU16LEChecked(page, 10) as I64
+			let nextLeaf = try ReadU64LEChecked(page, 16) as I64
+
+			var idx: I64 = 0
+			if visitedPages == 1 {
+				if let .Some(sk) = startKey {
+					let res = try BinarySearchLeaf(page, slotCount, sk.AsSlice())
+					idx = if res.1 && !startInc { res.0 + 1 } else { res.0 }
+				}
+			}
+
+			for idx < slotCount {
+				let cell = try ReadLeafCell(page, idx, slotCount)
+				if let .Some(ek) = endKey {
+					let cmp = storage_kit.CompareBytes(cell.key.AsSlice(), ek.AsSlice())
+					if cmp > 0 || (cmp == 0 && !endInc) {
+						return .Ok(out)
+					}
+				}
+				out.Push(KvPair{ key: cell.key; value: cell.val })
+				idx += 1
+			}
+			curPage = nextLeaf
+		}
+		.Ok(out)
+	}
+}

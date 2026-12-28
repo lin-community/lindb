@@ -1,0 +1,167 @@
+//! Microbenchmarks for `lindb`: 2k-row 4KB B+Tree point lookup & batch insert,
+//! parameterized SQL indexed SELECT, WAL commit batch, and PG Wire v3 frame parsing.
+
+@file:When(BuildTarget.IS_TEST)
+
+import storage_kit
+import std.testing
+
+@Bench
+pub fun BenchBtreePointLookup2k(b: ^testing.Bench) {
+	let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let pool = match storage_kit.PageCache.New(io, 128) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	let tree = BTree.New(pool)
+	var root = match tree.CreateTree() {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	var i: I64 = 0
+	for i < 2048 {
+		let k = EncodeOrderKey(.Int(i))
+		let v = "row-payload-value-0123456789abcdef".Bytes()
+		root = match tree.Put(root, k.AsSlice(), v) {
+			.Ok(nr) => nr
+			.Err(_) => return
+		}
+		i += 1
+	}
+	let targetKey = EncodeOrderKey(.Int(1337))
+	let ks = targetKey.AsSlice()
+	b.Iter { =>
+		match tree.Get(root, ks) {
+			.Ok(.Some(v)) => b.Keep(v.Len())
+			_ => {}
+		}
+	}
+}
+
+@Bench
+pub fun BenchBtreeInsertBatch(b: ^testing.Bench) {
+	let keys: List[List[U8]] = List[List[U8]].WithCapacity(64)
+	var i: I64 = 0
+	for i < 64 {
+		keys.Push(EncodeOrderKey(.Int(i * 17)))
+		i += 1
+	}
+	let payload = "batch-insert-row-payload-32bytes".Bytes()
+	b.SetBytes(64 * payload.Len())
+	b.Iter { =>
+		let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+			.Ok(m) => m
+			.Err(_) => return
+		}
+		let pool = match storage_kit.PageCache.New(io, 32) {
+			.Ok(p) => p
+			.Err(_) => return
+		}
+		let tree = BTree.New(pool)
+		var root = match tree.CreateTree() {
+			.Ok(r) => r
+			.Err(_) => return
+		}
+		var j: I64 = 0
+		for j < 64 {
+			root = match tree.Put(root, keys[j].AsSlice(), payload) {
+				.Ok(nr) => nr
+				.Err(_) => return
+			}
+			j += 1
+		}
+		b.Keep(root)
+	}
+}
+
+@Bench
+pub fun BenchSqlParameterizedSelect(b: ^testing.Bench) {
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	_ = db.Exec("CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE)")
+	var i: I64 = 0
+	for i < 500 {
+		_ = db.ExecParams(
+			"INSERT INTO items VALUES ($1, $2, $3)",
+			[.Int(i), .Text("item-" + i.ToString()), .Float(i as F64 * 1.5)],
+		)
+		i += 1
+	}
+	let parsed = match ParseSql("SELECT id, name, price FROM items WHERE id = $1") {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let params: List[SqlValue] = [.Int(250)]
+	b.Iter { =>
+		match db.ExecParsed(parsed, params, 0) {
+			.Ok(r) => b.Keep(r.rows.Len())
+			.Err(_) => {}
+		}
+	}
+}
+
+@Bench
+pub fun BenchWalCommitBatch(b: ^testing.Bench) {
+	let wal = match storage_kit.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
+		.Ok(w) => w
+		.Err(_) => return
+	}
+	let walPtr = box wal
+	let rowBytes = match EncodeVersionedRow(VersionedRow{
+		xmin: 1
+		xmax: 0
+		values: [.Int(42), .Text("wal-bench-record-payload"), .Float(99.5)]
+	}) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let pk = EncodeOrderKey(.Int(42))
+	let recBegin = match EncodeWalAction(.TxBegin(1)) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let recPut = match EncodeWalAction(.RowPut(1, "items", pk, rowBytes)) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let recCommit = match EncodeWalAction(.TxCommit(1)) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let batch: List[List[U8]] = [recBegin, recPut, recPut, recPut, recPut, recCommit]
+	var totalBytes: I64 = 0
+	var bi: I64 = 0
+	for bi < batch.Len() {
+		totalBytes += batch[bi].Len()
+		bi += 1
+	}
+	b.SetBytes(totalBytes)
+	b.Iter { =>
+		(*walPtr).Reset()
+		match (*walPtr).AppendBatch(batch) {
+			.Ok(lsn) => b.Keep(lsn)
+			.Err(_) => {}
+		}
+	}
+}
+
+@Bench
+pub fun BenchPgWireFrameParse(b: ^testing.Bench) {
+	let frame = List[U8].WithCapacity(128)
+	let lp = BeginPgMsg(frame, b'Q')
+	PushCString(frame, "SELECT id, name, price FROM items WHERE id = 250")
+	FinishPgMsg(frame, lp)
+	let sl = frame.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match ParsePgFrontendFrame(sl, 0) {
+			.Ok(.Some(fr)) => b.Keep(fr.consumed)
+			_ => {}
+		}
+	}
+}

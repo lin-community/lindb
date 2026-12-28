@@ -1,0 +1,1281 @@
+//! Recursive-descent SQL lexer and parser with hard expression depth limit (`MAX_EXPR_DEPTH = 64`),
+//! positional `$1..$N` parameter placeholders, DDL/DML/TCL, JOINs, GROUP BY/HAVING, and EXPLAIN.
+
+import std.strings
+
+/// Hard AST recursion depth cap preventing stack overflow on pathological nested expressions.
+pub const MAX_EXPR_DEPTH: I64 = 64
+
+/// Hard SQL statement byte limit preventing multi-megabyte parser OOM bombs.
+pub const MAX_SQL_BYTES: I64 = 1024 * 1024
+
+// --- AST Definitions ---
+
+pub enum UnaryOp {
+	Neg
+	Not
+}
+
+pub enum BinaryOp {
+	Add
+	Sub
+	Mul
+	Div
+	Mod
+	Concat
+	Eq
+	Neq
+	Lt
+	Le
+	Gt
+	Ge
+	And
+	Or
+	Like
+}
+
+pub enum Expr {
+	Literal(SqlValue)
+	Param(I64)
+	Column(String, String) // (tableAliasOrEmpty, colName)
+	Star(String) // optional table alias
+	Unary(UnaryOp, ^Expr)
+	Binary(BinaryOp, ^Expr, ^Expr)
+	IsNull(^Expr, Bool) // (expr, negated)
+	Between(^Expr, ^Expr, ^Expr, Bool) // (expr, low, high, negated)
+	InList(^Expr, List[Expr], Bool) // (expr, items, negated)
+	FuncCall(String, Bool, List[Expr]) // (upperName, distinct, args)
+}
+
+pub struct SelectItem {
+	pub expr: Expr
+	pub alias: String
+}
+
+pub enum JoinKind {
+	Inner
+	Left
+}
+
+pub struct JoinClause {
+	pub kind: JoinKind
+	pub tableName: String
+	pub alias: String
+	pub onExpr: Expr
+}
+
+pub struct OrderByItem {
+	pub expr: Expr
+	pub desc: Bool
+}
+
+pub struct SelectStmt {
+	pub distinct: Bool
+	pub items: List[SelectItem]
+	pub fromTable: String
+	pub fromAlias: String
+	pub joins: List[JoinClause]
+	pub whereExpr: ?Expr
+	pub groupBy: List[Expr]
+	pub havingExpr: ?Expr
+	pub orderBy: List[OrderByItem]
+	pub limitExpr: ?Expr
+	pub offsetExpr: ?Expr
+}
+
+pub struct Assignment {
+	pub colName: String
+	pub value: Expr
+}
+
+pub enum Stmt {
+	CreateTable(Bool, String, List[ColumnDef]) // (ifNotExists, name, cols)
+	DropTable(Bool, String) // (ifExists, name)
+	CreateIndex(Bool, Bool, String, String, String) // (ifNotExists, unique, idxName, tblName, colName)
+	Insert(String, List[String], List[List[Expr]]) // (table, colsOrEmpty, valueRows)
+	Select(SelectStmt)
+	Update(String, List[Assignment], ?Expr)
+	Delete(String, ?Expr)
+	Begin
+	Commit
+	Rollback
+	Checkpoint
+	Explain(^Stmt)
+	SetNoop(String)
+	ShowParam(String)
+}
+
+// --- Lexer ---
+
+enum TokKind {
+	Eof
+	Ident
+	IntLit
+	FloatLit
+	StrLit
+	Param
+	LParen
+	RParen
+	Comma
+	Dot
+	Semi
+	Plus
+	Minus
+	Star
+	Slash
+	Percent
+	Concat
+	Eq
+	Neq
+	Lt
+	Le
+	Gt
+	Ge
+}
+
+def TokKind: Eq {
+	pub fun Eq(self, other: TokKind) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+struct Token {
+	kind: TokKind
+	text: String
+	upper: String
+	pos: I64
+}
+
+fun IsIdentStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fun IsIdentCont(b: U8) -> Bool {
+	IsIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+fun TokenizeSql(sql: String) -> List[Token] ! DbError {
+	let raw = sql.Bytes()
+	let n = raw.Len()
+	if n > MAX_SQL_BYTES {
+		return .Err(DbError.New(.Syntax, "SQL statement exceeds MAX_SQL_BYTES (1 MiB)"))
+	}
+	let toks: List[Token] = []
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		// Skip whitespace.
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			i += 1
+			continue
+		}
+		// Line comment `-- ...`
+		if b == b'-' && n - i >= 2 && raw[i + 1] == b'-' {
+			i += 2
+			for i < n && raw[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		// Block comment `/* ... */`
+		if b == b'/' && n - i >= 2 && raw[i + 1] == b'*' {
+			i += 2
+			var closed = false
+			for n - i >= 2 {
+				if raw[i] == b'*' && raw[i + 1] == b'/' {
+					i += 2
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed {
+				return .Err(DbError.New(.Syntax, "unterminated block comment"))
+			}
+			continue
+		}
+		let start = i
+		// Single-quoted string literal (`''` escape).
+		if b == b'\'' {
+			i += 1
+			let sb = StringBuilder.WithCapacity(16)
+			var closed = false
+			for i < n {
+				let c = raw[i]
+				if c == b'\'' {
+					if n - i >= 2 && raw[i + 1] == b'\'' {
+						sb.AppendByte(b'\'')
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					sb.AppendByte(c)
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(DbError.New(.Syntax, "unterminated string literal"))
+			}
+			let val = sb.Build()
+			toks.Push(Token{
+				kind: .StrLit
+				text: val
+				upper: val
+				pos: start
+			})
+			continue
+		}
+		// Double-quoted identifier.
+		if b == b'"' {
+			i += 1
+			let sb = StringBuilder.WithCapacity(16)
+			var closed = false
+			for i < n {
+				let c = raw[i]
+				if c == b'"' {
+					if n - i >= 2 && raw[i + 1] == b'"' {
+						sb.AppendByte(b'"')
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					sb.AppendByte(c)
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(DbError.New(.Syntax, "unterminated quoted identifier"))
+			}
+			let id = sb.Build()
+			toks.Push(Token{
+				kind: .Ident
+				text: id
+				upper: id.ToAsciiUpper()
+				pos: start
+			})
+			continue
+		}
+		// Positional parameter `$1`, `$2`, ...
+		if b == b'$' {
+			i += 1
+			let dStart = i
+			for i < n && raw[i] >= b'0' && raw[i] <= b'9' {
+				i += 1
+			}
+			if i == dStart {
+				return .Err(DbError.New(.Syntax, "expected parameter index after '$'"))
+			}
+			let numStr = String.FromBytes(raw[dStart..i])
+			toks.Push(Token{
+				kind: .Param
+				text: numStr
+				upper: numStr
+				pos: start
+			})
+			continue
+		}
+		// Number literal.
+		if b >= b'0' && b <= b'9' {
+			var isFloat = false
+			for i < n && raw[i] >= b'0' && raw[i] <= b'9' {
+				i += 1
+			}
+			if i < n && raw[i] == b'.' && n - i >= 2 && raw[i + 1] >= b'0' && raw[i + 1] <= b'9' {
+				isFloat = true
+				i += 1
+				for i < n && raw[i] >= b'0' && raw[i] <= b'9' {
+					i += 1
+				}
+			}
+			let lit = String.FromBytes(raw[start..i])
+			toks.Push(Token{
+				kind: if isFloat {
+					TokKind.FloatLit
+				} else {
+					TokKind.IntLit
+				}
+				text: lit
+				upper: lit
+				pos: start
+			})
+			continue
+		}
+		// Identifier or keyword.
+		if IsIdentStart(b) {
+			i += 1
+			for i < n && IsIdentCont(raw[i]) {
+				i += 1
+			}
+			let s = String.FromBytes(raw[start..i])
+			toks.Push(Token{
+				kind: .Ident
+				text: s
+				upper: s.ToAsciiUpper()
+				pos: start
+			})
+			continue
+		}
+		// Two-char operators.
+		if n - i >= 2 {
+			let b2 = raw[i + 1]
+			if (b == b'!' && b2 == b'=') || (b == b'<' && b2 == b'>') {
+				toks.Push(Token{
+					kind: .Neq
+					text: "!="
+					upper: "!="
+					pos: start
+				})
+				i += 2
+				continue
+			}
+			if b == b'<' && b2 == b'=' {
+				toks.Push(Token{
+					kind: .Le
+					text: "<="
+					upper: "<="
+					pos: start
+				})
+				i += 2
+				continue
+			}
+			if b == b'>' && b2 == b'=' {
+				toks.Push(Token{
+					kind: .Ge
+					text: ">="
+					upper: ">="
+					pos: start
+				})
+				i += 2
+				continue
+			}
+			if b == b'|' && b2 == b'|' {
+				toks.Push(Token{
+					kind: .Concat
+					text: "||"
+					upper: "||"
+					pos: start
+				})
+				i += 2
+				continue
+			}
+		}
+		// Single-char punctuation/operators.
+		i += 1
+		if b == b'(' {
+			toks.Push(Token{
+				kind: .LParen
+				text: "("
+				upper: "("
+				pos: start
+			})
+		} else if b == b')' {
+			toks.Push(Token{
+				kind: .RParen
+				text: ")"
+				upper: ")"
+				pos: start
+			})
+		} else if b == b',' {
+			toks.Push(Token{
+				kind: .Comma
+				text: ","
+				upper: ","
+				pos: start
+			})
+		} else if b == b'.' {
+			toks.Push(Token{
+				kind: .Dot
+				text: "."
+				upper: "."
+				pos: start
+			})
+		} else if b == b';' {
+			toks.Push(Token{
+				kind: .Semi
+				text: ";"
+				upper: ";"
+				pos: start
+			})
+		} else if b == b'+' {
+			toks.Push(Token{
+				kind: .Plus
+				text: "+"
+				upper: "+"
+				pos: start
+			})
+		} else if b == b'-' {
+			toks.Push(Token{
+				kind: .Minus
+				text: "-"
+				upper: "-"
+				pos: start
+			})
+		} else if b == b'*' {
+			toks.Push(Token{
+				kind: .Star
+				text: "*"
+				upper: "*"
+				pos: start
+			})
+		} else if b == b'/' {
+			toks.Push(Token{
+				kind: .Slash
+				text: "/"
+				upper: "/"
+				pos: start
+			})
+		} else if b == b'%' {
+			toks.Push(Token{
+				kind: .Percent
+				text: "%"
+				upper: "%"
+				pos: start
+			})
+		} else if b == b'=' {
+			toks.Push(Token{
+				kind: .Eq
+				text: "="
+				upper: "="
+				pos: start
+			})
+		} else if b == b'<' {
+			toks.Push(Token{
+				kind: .Lt
+				text: "<"
+				upper: "<"
+				pos: start
+			})
+		} else if b == b'>' {
+			toks.Push(Token{
+				kind: .Gt
+				text: ">"
+				upper: ">"
+				pos: start
+			})
+		} else {
+			return .Err(DbError.New(.Syntax, "unexpected character in SQL at byte " + start.ToString()))
+		}
+	}
+	toks.Push(Token{
+		kind: .Eof
+		text: ""
+		upper: ""
+		pos: n
+	})
+	.Ok(toks)
+}
+
+// --- Recursive-Descent Parser ---
+
+struct SqlParser {
+	toks: List[Token]
+	pos: I64
+}
+
+def SqlParser {
+	fun Peek(self) -> Token {
+		self.toks[self.pos]
+	}
+
+	fun PeekAt(self, delta: I64) -> Token {
+		let idx = self.pos + delta
+		if idx < self.toks.Len() {
+			self.toks[idx]
+		} else {
+			self.toks[self.toks.Len() - 1]
+		}
+	}
+
+	fun Next(var self) -> Token {
+		let t = self.toks[self.pos]
+		if self.pos + 1 < self.toks.Len() {
+			self.pos += 1
+		}
+		t
+	}
+
+	fun IsKw(self, kw: String) -> Bool {
+		let t = self.Peek()
+		t.kind == .Ident && t.upper == kw
+	}
+
+	fun EatKw(var self, kw: String) -> Bool {
+		if self.IsKw(kw) {
+			_ = self.Next()
+			true
+		} else {
+			false
+		}
+	}
+
+	fun ExpectKw(var self, kw: String) -> Unit ! DbError {
+		if !self.EatKw(kw) {
+			return .Err(DbError.New(.Syntax, "expected keyword " + kw + ", got '" + self.Peek().text + "'"))
+		}
+		.Ok(.())
+	}
+
+	fun ExpectKind(var self, kind: TokKind, label: String) -> Token ! DbError {
+		let t = self.Peek()
+		if t.kind != kind {
+			return .Err(DbError.New(.Syntax, "expected " + label + ", got '" + t.text + "'"))
+		}
+		.Ok(self.Next())
+	}
+
+	fun ExpectIdent(var self) -> String ! DbError {
+		let t = self.Peek()
+		if t.kind != .Ident {
+			return .Err(DbError.New(.Syntax, "expected identifier, got '" + t.text + "'"))
+		}
+		_ = self.Next()
+		.Ok(t.text)
+	}
+
+	fun ParseStmt(var self, depth: I64) -> Stmt ! DbError {
+		if depth > 8 {
+			return .Err(DbError.New(.DepthExceeded, "nested EXPLAIN depth exceeded"))
+		}
+		if self.EatKw("EXPLAIN") {
+			let inner = try self.ParseStmt(depth + 1)
+			return .Ok(.Explain(box inner))
+		}
+		if self.EatKw("BEGIN") {
+			_ = self.EatKw("TRANSACTION")
+			return .Ok(.Begin)
+		}
+		if self.EatKw("START") {
+			try self.ExpectKw("TRANSACTION")
+			return .Ok(.Begin)
+		}
+		if self.EatKw("COMMIT") {
+			_ = self.EatKw("TRANSACTION")
+			return .Ok(.Commit)
+		}
+		if self.EatKw("ROLLBACK") {
+			_ = self.EatKw("TRANSACTION")
+			return .Ok(.Rollback)
+		}
+		if self.EatKw("CHECKPOINT") {
+			return .Ok(.Checkpoint)
+		}
+		if self.EatKw("SET") {
+			// Accept standard session SET statements gracefully as no-ops (e.g., SET client_encoding = 'UTF8').
+			var rest = ""
+			for self.Peek().kind != .Eof && self.Peek().kind != .Semi {
+				rest = rest + self.Next().text + " "
+			}
+			return .Ok(.SetNoop(rest.Trim()))
+		}
+		if self.EatKw("SHOW") {
+			let param = try self.ExpectIdent()
+			return .Ok(.ShowParam(param.ToAsciiLower()))
+		}
+		if self.EatKw("CREATE") {
+			return self.ParseCreate()
+		}
+		if self.EatKw("DROP") {
+			try self.ExpectKw("TABLE")
+			var ifExists = false
+			if self.EatKw("IF") {
+				try self.ExpectKw("EXISTS")
+				ifExists = true
+			}
+			let name = try self.ExpectIdent()
+			return .Ok(.DropTable(ifExists, name))
+		}
+		if self.EatKw("INSERT") {
+			return self.ParseInsert()
+		}
+		if self.EatKw("SELECT") {
+			let s = try self.ParseSelect()
+			return .Ok(.Select(s))
+		}
+		if self.EatKw("UPDATE") {
+			return self.ParseUpdate()
+		}
+		if self.EatKw("DELETE") {
+			return self.ParseDelete()
+		}
+		.Err(DbError.New(.Syntax, "unexpected SQL token: '" + self.Peek().text + "'"))
+	}
+
+	fun ParseCreate(var self) -> Stmt ! DbError {
+		let isUnique = self.EatKw("UNIQUE")
+		if self.EatKw("INDEX") {
+			var ifNotExists = false
+			if self.EatKw("IF") {
+				try self.ExpectKw("NOT")
+				try self.ExpectKw("EXISTS")
+				ifNotExists = true
+			}
+			let idxName = try self.ExpectIdent()
+			try self.ExpectKw("ON")
+			let tblName = try self.ExpectIdent()
+			_ = try self.ExpectKind(.LParen, "'('")
+			let colName = try self.ExpectIdent()
+			_ = try self.ExpectKind(.RParen, "')'")
+			return .Ok(.CreateIndex(ifNotExists, isUnique, idxName, tblName, colName))
+		}
+		if isUnique {
+			return .Err(DbError.New(.Syntax, "expected INDEX after CREATE UNIQUE"))
+		}
+		try self.ExpectKw("TABLE")
+		var ifNotExists = false
+		if self.EatKw("IF") {
+			try self.ExpectKw("NOT")
+			try self.ExpectKw("EXISTS")
+			ifNotExists = true
+		}
+		let tblName = try self.ExpectIdent()
+		_ = try self.ExpectKind(.LParen, "'('")
+		let cols: List[ColumnDef] = []
+		for true {
+			let colName = try self.ExpectIdent()
+			let typeTok = try self.ExpectIdent()
+			let tu = typeTok.ToAsciiUpper()
+			// Consume optional length like VARCHAR(255).
+			if self.Peek().kind == .LParen {
+				_ = self.Next()
+				for self.Peek().kind != .RParen && self.Peek().kind != .Eof {
+					_ = self.Next()
+				}
+				_ = try self.ExpectKind(.RParen, "')'")
+			}
+			let sqlType = if tu == "INT" || tu == "INTEGER" || tu == "BIGINT" || tu == "SMALLINT" || tu == "SERIAL" {
+				SqlType.Int
+			} else if tu == "FLOAT" || tu == "DOUBLE" || tu == "REAL" || tu == "NUMERIC" || tu == "DECIMAL" {
+				SqlType.Float
+			} else if tu == "BOOL" || tu == "BOOLEAN" {
+				SqlType.Bool
+			} else if tu == "BLOB" || tu == "BYTEA" {
+				SqlType.Blob
+			} else if tu == "TEXT" || tu == "VARCHAR" || tu == "CHAR" || tu == "CHARACTER" {
+				SqlType.Text
+			} else {
+				return .Err(DbError.New(.Syntax, "unsupported SQL column type: " + typeTok))
+			}
+			if tu == "DOUBLE" {
+				_ = self.EatKw("PRECISION")
+			}
+			var isPk = false
+			var isNotNull = false
+			var isUniq = false
+			for true {
+				if self.EatKw("PRIMARY") {
+					try self.ExpectKw("KEY")
+					isPk = true
+					isNotNull = true
+					isUniq = true
+				} else if self.EatKw("NOT") {
+					try self.ExpectKw("NULL")
+					isNotNull = true
+				} else if self.EatKw("UNIQUE") {
+					isUniq = true
+				} else if self.EatKw("NULL") {
+					// explicit nullable
+				} else {
+					break
+				}
+			}
+			cols.Push(ColumnDef{
+				name: colName
+				sqlType: sqlType
+				primaryKey: isPk
+				notNull: isNotNull
+				unique: isUniq
+			})
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		_ = try self.ExpectKind(.RParen, "')'")
+		if cols.Len() == 0 {
+			return .Err(DbError.New(.Syntax, "CREATE TABLE requires at least one column"))
+		}
+		.Ok(.CreateTable(ifNotExists, tblName, cols))
+	}
+
+	fun ParseInsert(var self) -> Stmt ! DbError {
+		try self.ExpectKw("INTO")
+		let tblName = try self.ExpectIdent()
+		let colNames: List[String] = []
+		if self.Peek().kind == .LParen {
+			_ = self.Next()
+			for true {
+				colNames.Push(try self.ExpectIdent())
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+		}
+		try self.ExpectKw("VALUES")
+		let rows: List[List[Expr]] = []
+		for true {
+			_ = try self.ExpectKind(.LParen, "'('")
+			let rowExprs: List[Expr] = []
+			for true {
+				rowExprs.Push(try self.ParseExpr(0))
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+			rows.Push(rowExprs)
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		.Ok(.Insert(tblName, colNames, rows))
+	}
+
+	fun IsClauseStarter(self) -> Bool {
+		self.IsKw("FROM") || self.IsKw("WHERE") || self.IsKw("JOIN") || self.IsKw("INNER") ||
+			self.IsKw("LEFT") || self.IsKw("ON") || self.IsKw("GROUP") || self.IsKw("HAVING") ||
+			self.IsKw("ORDER") || self.IsKw("LIMIT") || self.IsKw("OFFSET")
+	}
+
+	fun ParseSelect(var self) -> SelectStmt ! DbError {
+		let distinct = self.EatKw("DISTINCT")
+		let items: List[SelectItem] = []
+		for true {
+			let expr = if self.Peek().kind == .Star {
+				_ = self.Next()
+				Expr.Star("")
+			} else if self.Peek().kind == .Ident && self.PeekAt(1).kind == .Dot && self.PeekAt(2).kind == .Star {
+				let alias = self.Next().text
+				_ = self.Next()
+				_ = self.Next()
+				Expr.Star(alias)
+			} else {
+				try self.ParseExpr(0)
+			}
+			var alias = ""
+			if self.EatKw("AS") {
+				alias = try self.ExpectIdent()
+			} else if self.Peek().kind == .Ident && !self.IsClauseStarter() {
+				alias = self.Next().text
+			}
+			items.Push(SelectItem{ expr: expr; alias: alias })
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+
+		var fromTable = ""
+		var fromAlias = ""
+		let joins: List[JoinClause] = []
+		if self.EatKw("FROM") {
+			fromTable = try self.ExpectIdent()
+			if self.EatKw("AS") {
+				fromAlias = try self.ExpectIdent()
+			} else if self.Peek().kind == .Ident && !self.IsClauseStarter() {
+				fromAlias = self.Next().text
+			}
+			for true {
+				var jk = JoinKind.Inner
+				var hasJoin = false
+				if self.EatKw("JOIN") {
+					hasJoin = true
+				} else if self.EatKw("INNER") {
+					try self.ExpectKw("JOIN")
+					hasJoin = true
+				} else if self.EatKw("LEFT") {
+					_ = self.EatKw("OUTER")
+					try self.ExpectKw("JOIN")
+					jk = .Left
+					hasJoin = true
+				}
+				if !hasJoin {
+					break
+				}
+				let jt = try self.ExpectIdent()
+				var ja = ""
+				if self.EatKw("AS") {
+					ja = try self.ExpectIdent()
+				} else if self.Peek().kind == .Ident && !self.IsClauseStarter() {
+					ja = self.Next().text
+				}
+				try self.ExpectKw("ON")
+				let onExpr = try self.ParseExpr(0)
+				joins.Push(JoinClause{
+					kind: jk
+					tableName: jt
+					alias: ja
+					onExpr: onExpr
+				})
+			}
+		}
+
+		var whereExpr: ?Expr = .None
+		if self.EatKw("WHERE") {
+			whereExpr = .Some(try self.ParseExpr(0))
+		}
+
+		let groupBy: List[Expr] = []
+		if self.EatKw("GROUP") {
+			try self.ExpectKw("BY")
+			for true {
+				groupBy.Push(try self.ParseExpr(0))
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+		}
+
+		var havingExpr: ?Expr = .None
+		if self.EatKw("HAVING") {
+			havingExpr = .Some(try self.ParseExpr(0))
+		}
+
+		let orderBy: List[OrderByItem] = []
+		if self.EatKw("ORDER") {
+			try self.ExpectKw("BY")
+			for true {
+				let e = try self.ParseExpr(0)
+				var desc = false
+				if self.EatKw("DESC") {
+					desc = true
+				} else {
+					_ = self.EatKw("ASC")
+				}
+				orderBy.Push(OrderByItem{ expr: e; desc: desc })
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+		}
+
+		var limitExpr: ?Expr = .None
+		if self.EatKw("LIMIT") {
+			limitExpr = .Some(try self.ParseExpr(0))
+		}
+		var offsetExpr: ?Expr = .None
+		if self.EatKw("OFFSET") {
+			offsetExpr = .Some(try self.ParseExpr(0))
+		}
+
+		.Ok(SelectStmt{
+			distinct: distinct
+			items: items
+			fromTable: fromTable
+			fromAlias: fromAlias
+			joins: joins
+			whereExpr: whereExpr
+			groupBy: groupBy
+			havingExpr: havingExpr
+			orderBy: orderBy
+			limitExpr: limitExpr
+			offsetExpr: offsetExpr
+		})
+	}
+
+	fun ParseUpdate(var self) -> Stmt ! DbError {
+		let tblName = try self.ExpectIdent()
+		try self.ExpectKw("SET")
+		let assigns: List[Assignment] = []
+		for true {
+			let col = try self.ExpectIdent()
+			_ = try self.ExpectKind(.Eq, "'='")
+			let val = try self.ParseExpr(0)
+			assigns.Push(Assignment{ colName: col; value: val })
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		var whereExpr: ?Expr = .None
+		if self.EatKw("WHERE") {
+			whereExpr = .Some(try self.ParseExpr(0))
+		}
+		.Ok(.Update(tblName, assigns, whereExpr))
+	}
+
+	fun ParseDelete(var self) -> Stmt ! DbError {
+		try self.ExpectKw("FROM")
+		let tblName = try self.ExpectIdent()
+		var whereExpr: ?Expr = .None
+		if self.EatKw("WHERE") {
+			whereExpr = .Some(try self.ParseExpr(0))
+		}
+		.Ok(.Delete(tblName, whereExpr))
+	}
+
+	// --- Expression Precedence Climbing with Hard Depth Limit ---
+
+	fun CheckDepth(depth: I64) -> Unit ! DbError {
+		if depth > MAX_EXPR_DEPTH {
+			return .Err(DbError.New(.DepthExceeded, "SQL expression nesting depth exceeded MAX_EXPR_DEPTH (64)"))
+		}
+		.Ok(.())
+	}
+
+	fun ParseExpr(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		self.ParseOr(depth + 1)
+	}
+
+	fun ParseOr(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseAnd(depth + 1)
+		for self.EatKw("OR") {
+			let right = try self.ParseAnd(depth + 1)
+			left = .Binary(.Or, box left, box right)
+		}
+		.Ok(left)
+	}
+
+	fun ParseAnd(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseNot(depth + 1)
+		for self.EatKw("AND") {
+			let right = try self.ParseNot(depth + 1)
+			left = .Binary(.And, box left, box right)
+		}
+		.Ok(left)
+	}
+
+	fun ParseNot(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		if self.EatKw("NOT") {
+			let inner = try self.ParseNot(depth + 1)
+			return .Ok(.Unary(.Not, box inner))
+		}
+		self.ParseComparison(depth + 1)
+	}
+
+	fun ParseComparison(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseAdd(depth + 1)
+		for true {
+			let tk = self.Peek().kind
+			if tk == .Eq {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Eq, box left, box r)
+			} else if tk == .Neq {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Neq, box left, box r)
+			} else if tk == .Lt {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Lt, box left, box r)
+			} else if tk == .Le {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Le, box left, box r)
+			} else if tk == .Gt {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Gt, box left, box r)
+			} else if tk == .Ge {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Ge, box left, box r)
+			} else if self.EatKw("IS") {
+				let neg = self.EatKw("NOT")
+				try self.ExpectKw("NULL")
+				left = .IsNull(box left, neg)
+			} else if self.IsKw("NOT") &&
+					(self.PeekAt(1).upper == "IN" || self.PeekAt(1).upper == "BETWEEN" || self.PeekAt(1).upper == "LIKE") {
+				_ = self.Next()
+				if self.EatKw("IN") {
+					let items = try self.ParseInList(depth + 1)
+					left = .InList(box left, items, true)
+				} else if self.EatKw("BETWEEN") {
+					let lo = try self.ParseAdd(depth + 1)
+					try self.ExpectKw("AND")
+					let hi = try self.ParseAdd(depth + 1)
+					left = .Between(box left, box lo, box hi, true)
+				} else {
+					_ = self.EatKw("LIKE")
+					let pat = try self.ParseAdd(depth + 1)
+					left = .Unary(.Not, box Expr.Binary(.Like, box left, box pat))
+				}
+			} else if self.EatKw("IN") {
+				let items = try self.ParseInList(depth + 1)
+				left = .InList(box left, items, false)
+			} else if self.EatKw("BETWEEN") {
+				let lo = try self.ParseAdd(depth + 1)
+				try self.ExpectKw("AND")
+				let hi = try self.ParseAdd(depth + 1)
+				left = .Between(box left, box lo, box hi, false)
+			} else if self.EatKw("LIKE") {
+				let pat = try self.ParseAdd(depth + 1)
+				left = .Binary(.Like, box left, box pat)
+			} else {
+				break
+			}
+		}
+		.Ok(left)
+	}
+
+	fun ParseInList(var self, depth: I64) -> List[Expr] ! DbError {
+		_ = try self.ExpectKind(.LParen, "'('")
+		let items: List[Expr] = []
+		for true {
+			items.Push(try self.ParseExpr(depth + 1))
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		_ = try self.ExpectKind(.RParen, "')'")
+		.Ok(items)
+	}
+
+	fun ParseAdd(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseMul(depth + 1)
+		for true {
+			let tk = self.Peek().kind
+			if tk == .Plus {
+				_ = self.Next()
+				let r = try self.ParseMul(depth + 1)
+				left = .Binary(.Add, box left, box r)
+			} else if tk == .Minus {
+				_ = self.Next()
+				let r = try self.ParseMul(depth + 1)
+				left = .Binary(.Sub, box left, box r)
+			} else if tk == .Concat {
+				_ = self.Next()
+				let r = try self.ParseMul(depth + 1)
+				left = .Binary(.Concat, box left, box r)
+			} else {
+				break
+			}
+		}
+		.Ok(left)
+	}
+
+	fun ParseMul(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseUnary(depth + 1)
+		for true {
+			let tk = self.Peek().kind
+			if tk == .Star {
+				_ = self.Next()
+				let r = try self.ParseUnary(depth + 1)
+				left = .Binary(.Mul, box left, box r)
+			} else if tk == .Slash {
+				_ = self.Next()
+				let r = try self.ParseUnary(depth + 1)
+				left = .Binary(.Div, box left, box r)
+			} else if tk == .Percent {
+				_ = self.Next()
+				let r = try self.ParseUnary(depth + 1)
+				left = .Binary(.Mod, box left, box r)
+			} else {
+				break
+			}
+		}
+		.Ok(left)
+	}
+
+	fun ParseUnary(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		if self.Peek().kind == .Minus {
+			_ = self.Next()
+			let inner = try self.ParseUnary(depth + 1)
+			return .Ok(.Unary(.Neg, box inner))
+		}
+		if self.Peek().kind == .Plus {
+			_ = self.Next()
+			return self.ParseUnary(depth + 1)
+		}
+		self.ParsePrimary(depth + 1)
+	}
+
+	fun ParsePrimary(var self, depth: I64) -> Expr ! DbError {
+		try SqlParser.CheckDepth(depth)
+		let t = self.Peek()
+		if t.kind == .IntLit {
+			_ = self.Next()
+			let v = match I64.Parse(t.text) {
+				.Some(n) => n
+				.None => return .Err(DbError.New(.Syntax, "integer literal out of range: " + t.text))
+			}
+			return .Ok(.Literal(.Int(v)))
+		}
+		if t.kind == .FloatLit {
+			_ = self.Next()
+			let v = match F64.Parse(t.text) {
+				.Some(f) => f
+				.None => return .Err(DbError.New(.Syntax, "invalid float literal: " + t.text))
+			}
+			return .Ok(.Literal(.Float(v)))
+		}
+		if t.kind == .StrLit {
+			_ = self.Next()
+			return .Ok(.Literal(.Text(t.text)))
+		}
+		if t.kind == .Param {
+			_ = self.Next()
+			let idx = match I64.Parse(t.text) {
+				.Some(n) => if n >= 1 && n <= 65535 {
+					n
+				} else {
+					return .Err(DbError.New(.Syntax, "parameter index out of bounds: $" + t.text))
+				}
+				.None => return .Err(DbError.New(.Syntax, "invalid parameter index: $" + t.text))
+			}
+			return .Ok(.Param(idx))
+		}
+		if t.kind == .LParen {
+			_ = self.Next()
+			let inner = try self.ParseExpr(depth + 1)
+			_ = try self.ExpectKind(.RParen, "')'")
+			return .Ok(inner)
+		}
+		if t.kind == .Ident {
+			if t.upper == "NULL" {
+				_ = self.Next()
+				return .Ok(.Literal(.Null))
+			}
+			if t.upper == "TRUE" {
+				_ = self.Next()
+				return .Ok(.Literal(.Bool(true)))
+			}
+			if t.upper == "FALSE" {
+				_ = self.Next()
+				return .Ok(.Literal(.Bool(false)))
+			}
+			_ = self.Next()
+			// Function call `FUNC(...)`
+			if self.Peek().kind == .LParen {
+				_ = self.Next()
+				let args: List[Expr] = []
+				var isDistinct = false
+				if self.Peek().kind != .RParen {
+					if self.Peek().kind == .Star {
+						_ = self.Next()
+						args.Push(.Star(""))
+					} else {
+						isDistinct = self.EatKw("DISTINCT")
+						for true {
+							args.Push(try self.ParseExpr(depth + 1))
+							if self.Peek().kind == .Comma {
+								_ = self.Next()
+							} else {
+								break
+							}
+						}
+					}
+				}
+				_ = try self.ExpectKind(.RParen, "')'")
+				return .Ok(.FuncCall(t.upper, isDistinct, args))
+			}
+			// Qualified column `table.col`
+			if self.Peek().kind == .Dot {
+				_ = self.Next()
+				let col = try self.ExpectIdent()
+				return .Ok(.Column(t.text, col))
+			}
+			return .Ok(.Column("", t.text))
+		}
+		.Err(DbError.New(.Syntax, "unexpected token in expression: '" + t.text + "'"))
+	}
+}
+
+/// Parses a single SQL statement (ignoring optional trailing semicolons).
+pub fun ParseSql(sql: String) -> Stmt ! DbError {
+	let toks = try TokenizeSql(sql)
+	var p = SqlParser{ toks: toks; pos: 0 }
+	let stmt = try p.ParseStmt(0)
+	for p.Peek().kind == .Semi {
+		_ = p.Next()
+	}
+	if p.Peek().kind != .Eof {
+		return .Err(DbError.New(.Syntax, "unexpected trailing token: '" + p.Peek().text + "'"))
+	}
+	.Ok(stmt)
+}
+
+/// Splits a PostgreSQL simple-query string into individual statements separated by `;`
+/// while respecting single-quoted strings, double-quoted identifiers, and comments.
+pub fun SplitSqlStatements(sql: String) -> List[String] {
+	let raw = sql.Bytes()
+	let n = raw.Len()
+	let out: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	var inSingle = false
+	var inDouble = false
+	for i < n {
+		let b = raw[i]
+		if inSingle {
+			if b == b'\'' {
+				if n - i >= 2 && raw[i + 1] == b'\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i += 1
+			continue
+		}
+		if inDouble {
+			if b == b'"' {
+				if n - i >= 2 && raw[i + 1] == b'"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'\'' {
+			inSingle = true
+			i += 1
+		} else if b == b'"' {
+			inDouble = true
+			i += 1
+		} else if b == b'-' && n - i >= 2 && raw[i + 1] == b'-' {
+			i += 2
+			for i < n && raw[i] != b'\n' {
+				i += 1
+			}
+		} else if b == b';' {
+			let seg = String.FromBytes(raw[start..i]).Trim()
+			if seg.Len() > 0 {
+				out.Push(seg)
+			}
+			i += 1
+			start = i
+		} else {
+			i += 1
+		}
+	}
+	if start < n {
+		let tail = String.FromBytes(raw[start..n]).Trim()
+		if tail.Len() > 0 {
+			out.Push(tail)
+		}
+	}
+	out
+}

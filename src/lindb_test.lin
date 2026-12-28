@@ -1,0 +1,738 @@
+//! Comprehensive tests for `lindb`: 2,500-row multi-level 4KB B+Tree splits & CRC32C tamper
+//! detection, WAL crash recovery (torn tail truncation + uncommitted rollback + 1-bit tamper),
+//! MVCC snapshot isolation & concurrent First-Committer-Wins (`--race`), SQL JOIN/GROUP BY/EXPLAIN/
+//! `$1` injection guard/100-deep expression DoS guard, and PG Wire v3 + SCRAM-SHA-256 E2E.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import storage_kit
+import std.crypto
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestBtree2500RowsMultiLevelSplitsAndPageTamper(t: ^testing.Test) {
+	let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool = match storage_kit.PageCache.New(io, 64) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tree = BTree.New(pool)
+	var root = match tree.CreateTree() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let initialRoot = root
+
+	// Insert 2,500 keys in scrambled order to force multi-level leaf + internal splits.
+	var i: I64 = 0
+	for i < 2500 {
+		let keyNum = i * 7919 % 2500
+		let k = EncodeOrderKey(.Int(keyNum))
+		let v = ("payload-val-" + keyNum.ToString() + "-0123456789abcdef").Bytes()
+		root = match tree.Put(root, k.AsSlice(), v) {
+			.Ok(nr) => nr
+			.Err(e) => {
+				t.Fail("Put failed at i=" + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	_ = pool.FlushAll()
+	t.Assert(root != initialRoot, "2500 inserts must split root and grow B+Tree height")
+	t.Assert(io.PageCount() >= 25, "expected >= 25 allocated 4KB pages, got " + io.PageCount().ToString())
+
+	// Point lookup verification for every single key.
+	var q: I64 = 0
+	for q < 2500 {
+		let k = EncodeOrderKey(.Int(q))
+		match tree.Get(root, k.AsSlice()) {
+			.Ok(.Some(val)) => {
+				let expected = "payload-val-" + q.ToString() + "-0123456789abcdef"
+				t.Equal(String.FromBytes(val.AsSlice()), expected, "value mismatch for key " + q.ToString())
+			}
+			.Ok(.None) => t.Fail("missing key after splits: " + q.ToString())
+			.Err(e) => t.Fail("Get failed: " + e.ToString())
+		}
+		q += 1
+	}
+
+	// RangeScan [500, 549] must return exact 50 keys in sorted order.
+	let sk = EncodeOrderKey(.Int(500))
+	let ek = EncodeOrderKey(.Int(549))
+	match tree.RangeScan(root, .Some(sk), true, .Some(ek), true) {
+		.Ok(pairs) => {
+			t.Equal(pairs.Len(), 50, "RangeScan [500, 549] count")
+			var ri: I64 = 0
+			for ri < 50 {
+				let expectVal = "payload-val-" + (500 + ri).ToString() + "-0123456789abcdef"
+				t.Equal(String.FromBytes(pairs[ri].value.AsSlice()), expectVal, "range scan order mismatch")
+				ri += 1
+			}
+		}
+		.Err(e) => t.Fail("RangeScan failed: " + e.ToString())
+	}
+
+	// Update + Delete verification.
+	let k42 = EncodeOrderKey(.Int(42))
+	root = match tree.Put(root, k42.AsSlice(), "updated-42".Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match tree.Get(root, k42.AsSlice()) {
+		.Ok(.Some(v)) => t.Equal(String.FromBytes(v.AsSlice()), "updated-42", "updated key 42")
+		_ => t.Fail("key 42 missing after update")
+	}
+	match tree.Delete(root, k42.AsSlice()) {
+		.Ok(removed) => t.Assert(removed, "key 42 should be deleted")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match tree.Get(root, k42.AsSlice()) {
+		.Ok(.None) => {}
+		_ => t.Fail("deleted key 42 still returned")
+	}
+
+	// 1-bit tamper in backing 4KB page MUST trigger CRC32C Corruption error!
+	_ = pool.FlushAll()
+	_ = io.CorruptByte(root, 40, 0x01u8)
+	var ev: I64 = 0
+	for ev < 128 {
+		match pool.Evict() {
+			.Ok(.Some(_)) => {}
+			_ => break
+		}
+		ev += 1
+	}
+	match tree.Get(root, EncodeOrderKey(.Int(100)).AsSlice()) {
+		.Ok(_) => t.Fail("1-bit page corruption must be detected by CRC32C")
+		.Err(e) => t.Assert(e.kind == .Corruption, "expected Corruption, got " + e.ToString())
+	}
+}
+
+@Test
+pub fun TestWalCrashRecoveryTornTailUncommittedRollbackAndCheckpoint(t: ^testing.Test) {
+	let dir = "/tmp/lindb-test-wal-" + NowMillis().ToString()
+	_ = fs.EnsureDir(dir)
+	let dbPath = dir + "/test.lindb"
+	let walPath = dbPath + ".wal"
+	defer {
+		_ = fs.Remove(walPath)
+		_ = fs.Remove(dbPath)
+		_ = fs.Remove(dir)
+	}
+
+	// 1. Create DB, commit rows, leave WAL populated without checkpointing.
+	let db1 = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db1.Exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, balance BIGINT)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db1.Exec("INSERT INTO accounts VALUES (1, 'Alice', 1000), (2, 'Bob', 2500)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db1.Exec("UPDATE accounts SET balance = 1200 WHERE id = 1") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Close file handles cleanly before injecting simulated crash tail into WAL.
+	_ = db1.Close()
+
+	// 2. Append an UNCOMMITTED transaction (TxBegin + RowPut, NO TxCommit) + a torn half-page tail!
+	let walRaw = match fs.ReadBytes(walPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("read wal failed: " + e.ToString())
+			return
+		}
+	}
+	let uncommittedTxId: I64 = 999
+	let fakeRow = match EncodeVersionedRow(VersionedRow{
+		xmin: uncommittedTxId
+		xmax: 0
+		values: [.Int(99), .Text("Ghost"), .Int(999999)]
+	}) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let beginPayload = match EncodeWalAction(.TxBegin(uncommittedTxId)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let putPayload = match EncodeWalAction(.RowPut(uncommittedTxId, "accounts", EncodeOrderKey(.Int(99)), fakeRow)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = storage_kit.EncodeWalFrameInto(walRaw, 900u64, beginPayload.AsSlice(), MAX_WAL_RECORD_BYTES)
+	_ = storage_kit.EncodeWalFrameInto(walRaw, 901u64, putPayload.AsSlice(), MAX_WAL_RECORD_BYTES)
+	// Append 17 bytes of torn half-frame garbage at the tail to simulate mid-write power loss!
+	let tornBytes: List[U8] = [
+		0x57u8, 0x41u8, 0x4Cu8, 0x31u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0x00u8, 0x10u8,
+		0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8,
+	]
+	walRaw.AppendSlice(tornBytes.AsSlice())
+	_ = fs.WriteBytes(walPath, walRaw.AsSlice())
+
+	// 3. Reopen DB: must auto-truncate torn tail, preserve committed data, and ignore uncommitted Ghost row!
+	let db2 = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("reopen after torn WAL failed: " + e.ToString())
+			return
+		}
+	}
+	let stats = db2.RecoveryStats()
+	t.Assert(stats.1, "expected truncated torn tail flag == true after crash recovery")
+
+	match db2.Query("SELECT id, owner, balance FROM accounts ORDER BY id ASC") {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 2, "uncommitted Ghost row must be rolled back; 2 committed rows survive")
+			t.Equal(res.rows[0][2].ToDisplay(), "1200", "Alice updated balance must survive recovery")
+			t.Equal(res.rows[1][1].ToDisplay(), "Bob", "Bob row must survive recovery")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 4. CHECKPOINT truncates WAL and persists cleanly across restart.
+	_ = match db2.Exec("CHECKPOINT") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = db2.Close()
+
+	let db3 = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("reopen after checkpoint failed: " + e.ToString())
+			return
+		}
+	}
+	match db3.Query("SELECT COUNT(*) FROM accounts") {
+		.Ok(res) => t.Equal(res.rows[0][0].ToDisplay(), "2", "post-checkpoint row count")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Write one more committed tx, then flip 1 bit inside the middle of the WAL frame -> MUST detect Corruption!
+	_ = match db3.Exec("INSERT INTO accounts VALUES (3, 'Carol', 3000)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = db3.Close()
+
+	let walTamper = match fs.ReadBytes(walPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(walTamper.Len() > 24, "WAL must contain committed record before tamper test")
+	walTamper[20] = walTamper[20] ^ 0x01u8
+	_ = fs.WriteBytes(walPath, walTamper.AsSlice())
+
+	match Database.OpenFile(dbPath) {
+		.Ok(d) => {
+			_ = d.Close()
+			t.Fail("1-bit mid-WAL corruption must fail recovery")
+		}
+		.Err(e) => t.Assert(e.kind == .Corruption, "expected Corruption on tampered WAL, got " + e.ToString())
+	}
+}
+
+@Test
+pub fun TestMvccSnapshotIsolationAndConcurrentWriteConflict(t: ^testing.Test) {
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("INSERT INTO kv VALUES (1, 100), (2, 200)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. Repeatable-Read Snapshot Isolation: txA sees initial 100 even while txB writes & commits 500!
+	let txA = match db.BeginTx() {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let txB = match db.BeginTx() {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// txB modifies row 1 (uncommitted) — txA must NOT see dirty write!
+	_ = match txB.Exec("UPDATE kv SET val = 500 WHERE id = 1") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match txA.Query("SELECT val FROM kv WHERE id = 1") {
+		.Ok(r) => t.Equal(r.rows[0][0].ToDisplay(), "100", "no dirty read in txA")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// txB commits -> txA STILL sees 100 under its snapshot!
+	match txB.Commit() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match txA.Query("SELECT val FROM kv WHERE id = 1") {
+		.Ok(r) => t.Equal(r.rows[0][0].ToDisplay(), "100", "repeatable read in txA after txB commit")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// If txA now attempts to write row 1 -> First-Committer-Wins MUST reject with TxConflict (40001)!
+	match txA.Exec("UPDATE kv SET val = 999 WHERE id = 1") {
+		.Ok(_) => match txA.Commit() {
+			.Ok(_) => t.Fail("conflicting concurrent update must fail with TxConflict")
+			.Err(e) => t.Equal(e.sqlState, "40001", "expected 40001 TxConflict on commit")
+		}
+		.Err(e) => {
+			t.Equal(e.sqlState, "40001", "expected 40001 TxConflict")
+			txA.Rollback()
+		}
+	}
+
+	// 2. Concurrent multi-coroutine race on row 2 (--race clean, exactly 1 wins per round).
+	let wins = box atomic.I64.New(0)
+	let conflicts = box atomic.I64.New(0)
+	let done = box atomic.I64.New(0)
+	let startGate = box atomic.Bool.New(false)
+	let workers: I64 = 8
+	var w: I64 = 0
+	for w < workers {
+		let workerVal = 1000 + w
+		_ = spawn {
+			let tx = match db.BeginTx() {
+				.Ok(x) => x
+				.Err(_) => {
+					_ = (*done).FetchAdd(1)
+					return
+				}
+			}
+			for !(*startGate).Load() {
+				time.SleepMillis(1)
+			}
+			match tx.ExecParams("UPDATE kv SET val = $1 WHERE id = 2", [.Int(workerVal)]) {
+				.Ok(_) => match tx.Commit() {
+					.Ok(_) => _ = (*wins).FetchAdd(1)
+					.Err(_) => _ = (*conflicts).FetchAdd(1)
+				}
+				.Err(_) => {
+					tx.Rollback()
+					_ = (*conflicts).FetchAdd(1)
+				}
+			}
+			_ = (*done).FetchAdd(1)
+		}
+		w += 1
+	}
+	time.SleepMillis(15)
+	(*startGate).Store(true)
+	for (*done).Load() < workers {
+		time.SleepMillis(2)
+	}
+	t.Equal((*wins).Load(), 1, "First-Committer-Wins must allow exactly 1 winner out of 8 racing snapshots")
+	t.Equal((*conflicts).Load(), 7, "remaining 7 racing snapshots must receive TxConflict")
+}
+
+@Test
+pub fun TestSqlJoinGroupByExplainIndexAndAdversarialGuards(t: ^testing.Test) {
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("CREATE TABLE users (id BIGINT PRIMARY KEY, email TEXT UNIQUE NOT NULL, dept TEXT NOT NULL)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, amount DOUBLE NOT NULL)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("CREATE INDEX idx_orders_user ON orders(user_id)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("INSERT INTO users VALUES (1, 'a@ex.com', 'eng'), (2, 'b@ex.com', 'eng'), (3, 'c@ex.com', 'ops')") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match db.Exec("INSERT INTO orders VALUES (10, 1, 50.0), (11, 1, 150.0), (12, 2, 80.0)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// UNIQUE violation check.
+	match db.Exec("INSERT INTO users VALUES (4, 'a@ex.com', 'sales')") {
+		.Ok(_) => t.Fail("duplicate UNIQUE email must fail")
+		.Err(e) => t.Equal(e.sqlState, "23505", "expected 23505 unique violation")
+	}
+
+	// EXPLAIN must show IndexScan on secondary index `idx_orders_user` vs SeqScan!
+	match db.Query("EXPLAIN SELECT id, amount FROM orders WHERE user_id = 1") {
+		.Ok(r) => {
+			let sb = StringBuilder.New()
+			var i: I64 = 0
+			for i < r.rows.Len() {
+				sb.Append(r.rows[i][0].ToDisplay())
+				sb.Append("\n")
+				i += 1
+			}
+			let plan = sb.Build()
+			t.Assert(
+				plan.Contains("IndexScan on orders using idx_orders_user"),
+				"expected secondary IndexScan: " + plan,
+			)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match db.Query("EXPLAIN SELECT id, amount FROM orders WHERE amount > 10.0") {
+		.Ok(r) => {
+			let last = r.rows[r.rows.Len() - 1][0].ToDisplay()
+			t.Assert(last.Contains("SeqScan on orders"), "expected SeqScan on non-indexed col: " + last)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// INNER JOIN + GROUP BY + HAVING + ORDER BY.
+	let joinSql = "SELECT u.dept, COUNT(o.id) AS cnt, SUM(o.amount) AS total FROM users u INNER JOIN orders o ON u.id = o.user_id GROUP BY u.dept HAVING SUM(o.amount) > 100 ORDER BY total DESC"
+	match db.Query(joinSql) {
+		.Ok(r) => {
+			t.Equal(r.rows.Len(), 1, "one dept matches HAVING > 100")
+			t.Equal(r.rows[0][0].ToDisplay(), "eng", "dept eng")
+			t.Equal(r.rows[0][1].ToDisplay(), "3", "3 orders in eng")
+			t.Equal(r.rows[0][2].ToDisplay(), "280", "sum 280")
+		}
+		.Err(e) => t.Fail("JOIN/GROUP BY failed: " + e.ToString())
+	}
+
+	// LEFT JOIN must retain Carol (id=3) with NULL order.
+	match db.Query("SELECT u.id, o.id AS oid FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id ASC") {
+		.Ok(r) => {
+			t.Equal(r.rows.Len(), 4, "LEFT JOIN should yield 4 rows (2+1+1)")
+			t.Assert(r.rows[3][1].IsNull(), "user 3 must have NULL oid in LEFT JOIN")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Parameterized `$1` SQL-injection immunity: `' OR '1'='1` is treated strictly as literal data!
+	match db.QueryParams("SELECT id FROM users WHERE email = $1", [.Text("' OR '1'='1")]) {
+		.Ok(r) => t.Equal(r.rows.Len(), 0, "SQL injection payload in $1 must match 0 rows")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match db.QueryParams("SELECT id FROM users WHERE email = $1", [.Text("b@ex.com")]) {
+		.Ok(r) => {
+			t.Equal(r.rows.Len(), 1, "valid $1 lookup")
+			t.Equal(r.rows[0][0].ToDisplay(), "2", "expected user 2")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 100-deep nested expression MUST be rejected safely with DepthExceeded (no stack overflow).
+	let deepSb = StringBuilder.WithCapacity(256)
+	deepSb.Append("SELECT ")
+	var d: I64 = 0
+	for d < 100 {
+		deepSb.Append("(")
+		d += 1
+	}
+	deepSb.Append("1")
+	d = 0
+	for d < 100 {
+		deepSb.Append(")")
+		d += 1
+	}
+	match ParseSql(deepSb.Build()) {
+		.Ok(_) => t.Fail("100-deep nested expression must be rejected")
+		.Err(e) => t.Assert(e.kind == .DepthExceeded, "expected DepthExceeded, got " + e.ToString())
+	}
+}
+
+fun ComputeClientProofForTest(
+	password: String,
+	saltB64: String,
+	iterations: I64,
+	clientFirstBare: String,
+	serverFirst: String,
+	clientFinalNoProof: String,
+) -> String {
+	let emptySalt: List[U8] = []
+	let salt = match Base64Decode(saltB64) {
+		.Ok(s) => s
+		.Err(_) => emptySalt
+	}
+	let salted = Pbkdf2HmacSha256_32(password.Bytes(), salt.AsSlice(), iterations)
+	let clientKey = Array32ToList(crypto.HmacSha256(salted.AsSlice(), "Client Key".Bytes()))
+	let storedKey = Array32ToList(crypto.Sha256(clientKey.AsSlice()))
+	let authMsg = clientFirstBare + "," + serverFirst + "," + clientFinalNoProof
+	let clientSig = Array32ToList(crypto.HmacSha256(storedKey.AsSlice(), authMsg.Bytes()))
+	let proof = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		proof.Push(clientKey[i] ^ clientSig[i])
+		i += 1
+	}
+	clientFinalNoProof + ",p=" + Base64Encode(proof.AsSlice())
+}
+
+@Test
+pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
+	// 1. Direct SCRAM-SHA-256 success & wrong-password failure.
+	let salt: List[U8] = [
+		1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+	]
+	var srvAuth = match ScramServer.NewWithSalt("alice", "s3cr3t!", salt, 4096) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer srvAuth.Zeroize()
+	let cFirst = "n,,n=,r=clientnonce123456"
+	let sFirst = match srvAuth.ProcessClientFirstWithNonce(cFirst, "servernonce789") {
+		.Ok(sf) => sf
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let saltB64 = Base64Encode(salt.AsSlice())
+	let noProof = "c=biws,r=clientnonce123456servernonce789"
+	let goodFinal = ComputeClientProofForTest("s3cr3t!", saltB64, 4096, "n=,r=clientnonce123456", sFirst, noProof)
+	match srvAuth.ProcessClientFinal(goodFinal) {
+		.Ok(v) => t.Assert(v.StartsWith("v="), "expected server final v= signature")
+		.Err(e) => t.Fail("valid SCRAM proof rejected: " + e.ToString())
+	}
+	let badFinal = ComputeClientProofForTest("wrongpass", saltB64, 4096, "n=,r=clientnonce123456", sFirst, noProof)
+	match srvAuth.ProcessClientFinal(badFinal) {
+		.Ok(_) => t.Fail("wrong SCRAM password must be rejected")
+		.Err(e) => t.Equal(e.sqlState, "28P01", "expected 28P01 auth failure")
+	}
+
+	// 2. Oversized PG frontend frame rejected safely.
+	let badFrame: List[U8] = [b'Q', 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	match ParsePgFrontendFrame(badFrame.AsSlice(), 0) {
+		.Ok(_) => t.Fail("oversized PG frame must fail")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol error for oversized PG frame")
+	}
+
+	// 3. Live TCP PG v3 server roundtrip (SSLRequest -> StartupMessage -> Trust Query -> Terminate).
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let cfg = PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: ""
+		trustMode: true
+		maxConns: 16
+	}
+	let srv = match PgServer.Bind(db, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+	var conn = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(3000))
+
+	// Send SSLRequest -> must receive single byte 'N'.
+	let sslReq = List[U8].WithCapacity(8)
+	AppendU32BE(sslReq, 8u32)
+	AppendU32BE(sslReq, PG_SSL_REQUEST_CODE as U32)
+	_ = conn.Write(sslReq.AsSlice())
+	let sslResp = List[U8].WithCapacity(4)
+	_ = conn.Read(sslResp, 1)
+	t.Equal(sslResp.Len(), 1, "SSLRequest reply length")
+	t.Equal(sslResp[0] as I64, b'N' as I64, "SSLRequest must reply 'N'")
+
+	// Send StartupMessage 3.0.
+	let startup = List[U8].WithCapacity(64)
+	AppendU32BE(startup, 0u32)
+	AppendU32BE(startup, PG_PROTOCOL_V3 as U32)
+	PushCString(startup, "user")
+	PushCString(startup, "postgres")
+	PushCString(startup, "database")
+	PushCString(startup, "lindb")
+	startup.Push(0u8)
+	let slen = startup.Len() as U32
+	startup[0] = ((slen >> 24u32) & 0xFFu32) as U8
+	startup[1] = ((slen >> 16u32) & 0xFFu32) as U8
+	startup[2] = ((slen >> 8u32) & 0xFFu32) as U8
+	startup[3] = (slen & 0xFFu32) as U8
+	_ = conn.Write(startup.AsSlice())
+
+	let initBuf = List[U8].WithCapacity(512)
+	_ = conn.Read(initBuf, 4096)
+	t.Assert(initBuf.Len() > 10 && initBuf[0] == b'R', "expected AuthenticationOk starting with 'R'")
+
+	// Send Extended Query (`Parse` + `Bind($1="42" with OID=0)` + `Describe('P')` + `Execute` + `Sync`)
+	// immediately after startup (verifies clean txBuf flush AND untyped text param coercion!).
+	let ext = List[U8].WithCapacity(128)
+	let plp = BeginPgMsg(ext, b'P')
+	PushCString(ext, "")
+	PushCString(ext, "SELECT $1 = 42 AS matched")
+	AppendU16BE(ext, 1u16)
+	AppendU32BE(ext, 0u32)
+	FinishPgMsg(ext, plp)
+
+	let blp = BeginPgMsg(ext, b'B')
+	PushCString(ext, "")
+	PushCString(ext, "")
+	AppendU16BE(ext, 0u16)
+	AppendU16BE(ext, 1u16)
+	AppendU32BE(ext, 2u32)
+	ext.AppendSlice("42".Bytes())
+	AppendU16BE(ext, 0u16)
+	FinishPgMsg(ext, blp)
+
+	let dlp = BeginPgMsg(ext, b'D')
+	ext.Push(b'P')
+	PushCString(ext, "")
+	FinishPgMsg(ext, dlp)
+
+	let elp = BeginPgMsg(ext, b'E')
+	PushCString(ext, "")
+	AppendU32BE(ext, 0u32)
+	FinishPgMsg(ext, elp)
+
+	WriteSimpleTag(ext, b'S')
+	_ = conn.Write(ext.AsSlice())
+
+	let extResp = List[U8].WithCapacity(512)
+	_ = conn.Read(extResp, 4096)
+	let extTxt = String.FromBytes(extResp.AsSlice())
+	t.Assert(
+		extResp.Len() > 10 && extResp[0] == b'1',
+		"first Extended Query message must be ParseComplete ('1'), not stale startup bytes",
+	)
+	t.Assert(
+		extTxt.Contains("matched") && extTxt.Contains("SELECT 1"),
+		"Extended Query must evaluate untyped $1 = 42 cleanly",
+	)
+
+	// Send Simple Query `SELECT 40 + 2 AS answer`.
+	let qMsg = List[U8].WithCapacity(64)
+	let qlp = BeginPgMsg(qMsg, b'Q')
+	PushCString(qMsg, "SELECT 40 + 2 AS answer")
+	FinishPgMsg(qMsg, qlp)
+	_ = conn.Write(qMsg.AsSlice())
+
+	let qResp = List[U8].WithCapacity(512)
+	_ = conn.Read(qResp, 4096)
+	let qTxt = String.FromBytes(qResp.AsSlice())
+	t.Assert(
+		qTxt.Contains("answer") && qTxt.Contains("42") && qTxt.Contains("SELECT 1"),
+		"expected answer=42 over PG v3",
+	)
+
+	// Send Terminate ('X').
+	let term: List[U8] = [b'X', 0u8, 0u8, 0u8, 4u8]
+	_ = conn.Write(term.AsSlice())
+}
