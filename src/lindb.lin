@@ -1,0 +1,373 @@
+//! `lindb` root facade re-exporting public storage, telemetry, SQL, and PostgreSQL wire APIs.
+
+import lindb.sql
+import lindb.storage
+import lindb.telemetry
+import lindb.wire
+
+// --- storage ---
+pub type DbErrorKind = storage.DbErrorKind
+pub type DbError = storage.DbError
+pub type SqlType = storage.SqlType
+pub type FkOnDelete = storage.FkOnDelete
+pub type ForeignKeyDef = storage.ForeignKeyDef
+pub type ColumnDef = storage.ColumnDef
+pub type IndexDef = storage.IndexDef
+pub type TableSchema = storage.TableSchema
+pub type ResultColumn = storage.ResultColumn
+pub type DbLock = storage.DbLock
+pub type DbLock = storage.DbLock
+
+pub fun NowMillis() -> I64 {
+	storage.NowMillis()
+}
+
+pub fun AppendU16LE(dst: List[U8], v: U16) {
+	storage.AppendU16LE(dst, v)
+}
+
+pub fun WriteU16LEAt(dst: List[U8], off: I64, v: U16) {
+	storage.WriteU16LEAt(dst, off, v)
+}
+
+pub fun WriteU32LEAt(dst: List[U8], off: I64, v: U32) {
+	storage.WriteU32LEAt(dst, off, v)
+}
+
+pub fun WriteU64LEAt(dst: List[U8], off: I64, v: U64) {
+	storage.WriteU64LEAt(dst, off, v)
+}
+
+pub fun ReadU16LEChecked(data: Slice[U8], off: I64) -> U16 ! storage.DbError {
+	storage.ReadU16LEChecked(data, off)
+}
+
+pub fun ReadU32LEChecked(data: Slice[U8], off: I64) -> U32 ! storage.DbError {
+	storage.ReadU32LEChecked(data, off)
+}
+
+pub fun ReadU64LEChecked(data: Slice[U8], off: I64) -> U64 ! storage.DbError {
+	storage.ReadU64LEChecked(data, off)
+}
+
+pub fun AppendU16BE(dst: List[U8], v: U16) {
+	storage.AppendU16BE(dst, v)
+}
+
+pub fun AppendU32BE(dst: List[U8], v: U32) {
+	storage.AppendU32BE(dst, v)
+}
+
+pub fun AppendU64BE(dst: List[U8], v: U64) {
+	storage.AppendU64BE(dst, v)
+}
+
+pub fun ReadI16BEChecked(data: Slice[U8], off: I64) -> I16 ! storage.DbError {
+	storage.ReadI16BEChecked(data, off)
+}
+
+pub fun ReadI32BEChecked(data: Slice[U8], off: I64) -> I32 ! storage.DbError {
+	storage.ReadI32BEChecked(data, off)
+}
+
+pub fun AppendStringLenU16(dst: List[U8], s: String) -> Unit ! storage.DbError {
+	storage.AppendStringLenU16(dst, s)
+}
+
+pub fun ReadStringLenU16(data: Slice[U8], off: I64) -> struct(String, I64) ! storage.DbError {
+	storage.ReadStringLenU16(data, off)
+}
+
+pub fun AppendBytesLenU32(dst: List[U8], b: Slice[U8]) {
+	storage.AppendBytesLenU32(dst, b)
+}
+
+pub fun ReadBytesLenU32(data: Slice[U8], off: I64, maxLen: I64) -> struct(List[U8], I64) ! storage.DbError {
+	storage.ReadBytesLenU32(data, off, maxLen)
+}
+
+pub type SqlValue = storage.SqlValue
+pub const MAX_ROW_COLS: I64 = storage.MAX_ROW_COLS
+pub const MAX_VALUE_BYTES: I64 = storage.MAX_VALUE_BYTES
+
+pub fun BytesToPgHex(data: Slice[U8]) -> String {
+	storage.BytesToPgHex(data)
+}
+
+pub fun CoerceValueToType(v: storage.SqlValue, target: storage.SqlType) -> storage.SqlValue ! storage.DbError {
+	storage.CoerceValueToType(v, target)
+}
+
+pub fun CompareSqlValues(a: storage.SqlValue, b: storage.SqlValue) -> I64 {
+	storage.CompareSqlValues(a, b)
+}
+
+pub fun MatchSqlLike(text: String, pattern: String) -> Bool {
+	storage.MatchSqlLike(text, pattern)
+}
+
+pub fun EncodeOrderKeyInto(dst: List[U8], v: storage.SqlValue) {
+	storage.EncodeOrderKeyInto(dst, v)
+}
+
+pub fun EncodeOrderKey(v: storage.SqlValue) -> List[U8] {
+	storage.EncodeOrderKey(v)
+}
+
+pub fun EncodeSecondaryIndexKey(colVal: storage.SqlValue, pkKey: Slice[U8]) -> List[U8] {
+	storage.EncodeSecondaryIndexKey(colVal, pkKey)
+}
+
+pub fun EncodeBytesPrefixEnd(prefix: Slice[U8]) -> List[U8] {
+	storage.EncodeBytesPrefixEnd(prefix)
+}
+
+pub fun EncodeOrderKeyPrefixEnd(colVal: storage.SqlValue) -> List[U8] {
+	storage.EncodeOrderKeyPrefixEnd(colVal)
+}
+
+pub fun EncodeCompositeOrderKey(vals: List[storage.SqlValue]) -> List[U8] {
+	storage.EncodeCompositeOrderKey(vals)
+}
+
+pub fun EncodeCompositeSecondaryIndexKey(vals: List[storage.SqlValue], pkKey: Slice[U8]) -> List[U8] {
+	storage.EncodeCompositeSecondaryIndexKey(vals, pkKey)
+}
+
+pub fun EncodeSingleValueInto(dst: List[U8], v: storage.SqlValue) -> Unit ! storage.DbError {
+	storage.EncodeSingleValueInto(dst, v)
+}
+
+pub fun DecodeSingleValue(data: Slice[U8], startOff: I64) -> struct(storage.SqlValue, I64) ! storage.DbError {
+	storage.DecodeSingleValue(data, startOff)
+}
+
+pub fun EncodeRowInto(dst: List[U8], row: List[storage.SqlValue]) -> Unit ! storage.DbError {
+	storage.EncodeRowInto(dst, row)
+}
+
+pub fun EncodeRow(row: List[storage.SqlValue]) -> List[U8] ! storage.DbError {
+	storage.EncodeRow(row)
+}
+
+pub fun DecodeRow(data: Slice[U8], startOff: I64) -> struct(List[storage.SqlValue], I64) ! storage.DbError {
+	storage.DecodeRow(data, startOff)
+}
+
+pub fun CloneRow(row: List[storage.SqlValue]) -> List[storage.SqlValue] {
+	storage.CloneRow(row)
+}
+
+pub type KvPair = storage.KvPair
+pub type BTree = storage.BTree
+pub const DB_PAGE_SIZE: I64 = storage.DB_PAGE_SIZE
+pub const PAGE_MAGIC: U32 = storage.PAGE_MAGIC
+pub const PAGE_HEADER_SIZE: I64 = storage.PAGE_HEADER_SIZE
+pub const SLOT_SIZE: I64 = storage.SLOT_SIZE
+pub const PAGE_TYPE_LEAF: U8 = storage.PAGE_TYPE_LEAF
+pub const PAGE_TYPE_INTERNAL: U8 = storage.PAGE_TYPE_INTERNAL
+pub const PAGE_TYPE_SUPERBLOCK: U8 = storage.PAGE_TYPE_SUPERBLOCK
+pub const PAGE_TYPE_CATALOG: U8 = storage.PAGE_TYPE_CATALOG
+pub const MAX_BTREE_CELL_BYTES: I64 = storage.MAX_BTREE_CELL_BYTES
+
+pub fun InitSlottedPage(buf: List[U8], pageType: U8, linkPageId: I64) {
+	storage.InitSlottedPage(buf, pageType, linkPageId)
+}
+
+pub fun SealPageChecksum(buf: List[U8]) {
+	storage.SealPageChecksum(buf)
+}
+
+pub fun VerifySlottedPage(page: Slice[U8]) -> Unit ! storage.DbError {
+	storage.VerifySlottedPage(page)
+}
+
+pub type VersionedRow = storage.VersionedRow
+pub type CatalogState = storage.CatalogState
+pub type WalAction = storage.WalAction
+pub type MemStorage = storage.MemStorage
+pub type FileStorage = storage.FileStorage
+pub type StorageBackend = storage.StorageBackend
+pub type MvccSnapshot = storage.MvccSnapshot
+pub type StagedWriteKind = storage.StagedWriteKind
+pub type StagedWrite = storage.StagedWrite
+pub type TxState = storage.TxState
+pub const MAX_WAL_RECORD_BYTES: I64 = storage.MAX_WAL_RECORD_BYTES
+pub const SUPERBLOCK_PAGE_ID: I64 = storage.SUPERBLOCK_PAGE_ID
+pub const WAL_OP_TX_BEGIN: U8 = storage.WAL_OP_TX_BEGIN
+pub const WAL_OP_ROW_PUT: U8 = storage.WAL_OP_ROW_PUT
+pub const WAL_OP_ROW_DEL: U8 = storage.WAL_OP_ROW_DEL
+pub const WAL_OP_CREATE_TABLE: U8 = storage.WAL_OP_CREATE_TABLE
+pub const WAL_OP_DROP_TABLE: U8 = storage.WAL_OP_DROP_TABLE
+pub const WAL_OP_CREATE_INDEX: U8 = storage.WAL_OP_CREATE_INDEX
+pub const WAL_OP_TX_COMMIT: U8 = storage.WAL_OP_TX_COMMIT
+pub const WAL_OP_TX_ABORT: U8 = storage.WAL_OP_TX_ABORT
+pub const WAL_OP_ALTER_TABLE: U8 = storage.WAL_OP_ALTER_TABLE
+
+pub fun EncodeVersionedRow(vr: storage.VersionedRow) -> List[U8] ! storage.DbError {
+	storage.EncodeVersionedRow(vr)
+}
+
+pub fun DecodeVersionedRow(data: Slice[U8]) -> storage.VersionedRow ! storage.DbError {
+	storage.DecodeVersionedRow(data)
+}
+
+pub fun EncodeTableSchemaInto(dst: List[U8], tbl: storage.TableSchema) -> Unit ! storage.DbError {
+	storage.EncodeTableSchemaInto(dst, tbl)
+}
+
+pub fun DecodeTableSchema(data: Slice[U8], startOff: I64) -> struct(storage.TableSchema, I64) ! storage.DbError {
+	storage.DecodeTableSchema(data, startOff)
+}
+
+pub fun EncodeIndexDefInto(dst: List[U8], idx: storage.IndexDef) -> Unit ! storage.DbError {
+	storage.EncodeIndexDefInto(dst, idx)
+}
+
+pub fun DecodeIndexDef(data: Slice[U8], startOff: I64) -> struct(storage.IndexDef, I64) ! storage.DbError {
+	storage.DecodeIndexDef(data, startOff)
+}
+
+pub fun EncodeCatalogPayload(cat: storage.CatalogState) -> List[U8] ! storage.DbError {
+	storage.EncodeCatalogPayload(cat)
+}
+
+pub fun DecodeCatalogPayload(data: Slice[U8]) -> storage.CatalogState ! storage.DbError {
+	storage.DecodeCatalogPayload(data)
+}
+
+pub fun EncodeWalAction(act: storage.WalAction) -> List[U8] ! storage.DbError {
+	storage.EncodeWalAction(act)
+}
+
+pub fun DecodeWalAction(data: Slice[U8]) -> storage.WalAction ! storage.DbError {
+	storage.DecodeWalAction(data)
+}
+
+pub fun BytesToHexKey(b: Slice[U8]) -> String {
+	storage.BytesToHexKey(b)
+}
+
+// --- telemetry ---
+pub type DbObservability = telemetry.DbObservability
+pub const MAX_OBSERVED_SPANS: I64 = telemetry.MAX_OBSERVED_SPANS
+
+// --- sql ---
+pub type UnaryOp = sql.UnaryOp
+pub type BinaryOp = sql.BinaryOp
+pub type Expr = sql.Expr
+pub type SelectItem = sql.SelectItem
+pub type JoinKind = sql.JoinKind
+pub type JoinClause = sql.JoinClause
+pub type OrderByItem = sql.OrderByItem
+pub type SelectStmt = sql.SelectStmt
+pub type Assignment = sql.Assignment
+pub type AlterAction = sql.AlterAction
+pub type Stmt = sql.Stmt
+pub const MAX_EXPR_DEPTH: I64 = sql.MAX_EXPR_DEPTH
+pub const MAX_SUBQUERY_DEPTH: I64 = sql.MAX_SUBQUERY_DEPTH
+pub const MAX_SQL_BYTES: I64 = sql.MAX_SQL_BYTES
+
+pub fun ParseSql(sqlText: String) -> sql.Stmt ! storage.DbError {
+	sql.ParseSql(sqlText)
+}
+
+pub fun SplitSqlStatements(sqlText: String) -> List[String] {
+	sql.SplitSqlStatements(sqlText)
+}
+
+pub type QueryResult = sql.QueryResult
+pub type Database = sql.Database
+pub type TxHandle = sql.TxHandle
+pub const MAX_FK_CASCADE_DEPTH: I64 = sql.MAX_FK_CASCADE_DEPTH
+
+pub fun ClassifyStmtOp(stmt: sql.Stmt) -> String {
+	sql.ClassifyStmtOp(stmt)
+}
+
+// --- wire ---
+pub type ScramServer = wire.ScramServer
+pub type PgFrontendFrame = wire.PgFrontendFrame
+pub type PgTlsConfig = wire.PgTlsConfig
+pub type PgServerConfig = wire.PgServerConfig
+pub type PgServer = wire.PgServer
+pub const PG_PROTOCOL_V3: I32 = wire.PG_PROTOCOL_V3
+pub const PG_CANCEL_REQUEST_CODE: I32 = wire.PG_CANCEL_REQUEST_CODE
+pub const PG_SSL_REQUEST_CODE: I32 = wire.PG_SSL_REQUEST_CODE
+pub const MAX_PG_MSG_LEN: I64 = wire.MAX_PG_MSG_LEN
+pub const MAX_STARTUP_LEN: I64 = wire.MAX_STARTUP_LEN
+pub const MAX_PREPARED_STMTS: I64 = wire.MAX_PREPARED_STMTS
+pub const MAX_PORTALS: I64 = wire.MAX_PORTALS
+pub const SCRAM_DEFAULT_ITERATIONS: I64 = wire.SCRAM_DEFAULT_ITERATIONS
+
+pub fun Base64Encode(data: Slice[U8]) -> String {
+	wire.Base64Encode(data)
+}
+
+pub fun Base64Decode(s: String) -> List[U8] ! storage.DbError {
+	wire.Base64Decode(s)
+}
+
+pub fun Pbkdf2HmacSha256_32(password: Slice[U8], salt: Slice[U8], iterations: I64) -> List[U8] {
+	wire.Pbkdf2HmacSha256_32(password, salt, iterations)
+}
+
+pub fun ParsePgFrontendFrame(buf: Slice[U8], off: I64) -> ?wire.PgFrontendFrame ! storage.DbError {
+	wire.ParsePgFrontendFrame(buf, off)
+}
+
+pub fun WriteAuthOk(out: List[U8]) {
+	wire.WriteAuthOk(out)
+}
+
+pub fun WriteAuthSasl(out: List[U8]) {
+	wire.WriteAuthSasl(out)
+}
+
+pub fun WriteAuthSaslContinue(out: List[U8], serverFirst: String) {
+	wire.WriteAuthSaslContinue(out, serverFirst)
+}
+
+pub fun WriteAuthSaslFinal(out: List[U8], serverFinal: String) {
+	wire.WriteAuthSaslFinal(out, serverFinal)
+}
+
+pub fun WriteParameterStatus(out: List[U8], name: String, val: String) {
+	wire.WriteParameterStatus(out, name, val)
+}
+
+pub fun WriteBackendKeyData(out: List[U8], pid: I32, secret: I32) {
+	wire.WriteBackendKeyData(out, pid, secret)
+}
+
+pub fun WriteReadyForQuery(out: List[U8], txStatus: U8) {
+	wire.WriteReadyForQuery(out, txStatus)
+}
+
+pub fun WriteErrorResponse(out: List[U8], severity: String, sqlState: String, message: String) {
+	wire.WriteErrorResponse(out, severity, sqlState, message)
+}
+
+pub fun WriteRowDescription(out: List[U8], cols: List[storage.ResultColumn]) {
+	wire.WriteRowDescription(out, cols)
+}
+
+pub fun WriteDataRow(out: List[U8], row: List[storage.SqlValue]) {
+	wire.WriteDataRow(out, row)
+}
+
+pub fun WriteCommandComplete(out: List[U8], tag: String) {
+	wire.WriteCommandComplete(out, tag)
+}
+
+pub fun WriteSimpleTag(out: List[U8], tag: U8) {
+	wire.WriteSimpleTag(out, tag)
+}
+
+pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
+	wire.WriteParameterDescription(out, paramOids)
+}
+
+pub fun BuildValidatedPgTlsConfig(cfg: wire.PgTlsConfig) -> tls.TlsServerConfig ! storage.DbError {
+	wire.BuildValidatedPgTlsConfig(cfg)
+}

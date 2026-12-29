@@ -5,6 +5,7 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import lindb.wire
 import core.atomic
 import storage_kit
 import std.crypto
@@ -548,10 +549,10 @@ fun ComputeClientProofForTest(
 		.Err(_) => emptySalt
 	}
 	let salted = Pbkdf2HmacSha256_32(password.Bytes(), salt.AsSlice(), iterations)
-	let clientKey = Array32ToList(crypto.HmacSha256(salted.AsSlice(), "Client Key".Bytes()))
-	let storedKey = Array32ToList(crypto.Sha256(clientKey.AsSlice()))
+	let clientKey = wire.Array32ToList(crypto.HmacSha256(salted.AsSlice(), "Client Key".Bytes()))
+	let storedKey = wire.Array32ToList(crypto.Sha256(clientKey.AsSlice()))
 	let authMsg = clientFirstBare + "," + serverFirst + "," + clientFinalNoProof
-	let clientSig = Array32ToList(crypto.HmacSha256(storedKey.AsSlice(), authMsg.Bytes()))
+	let clientSig = wire.Array32ToList(crypto.HmacSha256(storedKey.AsSlice(), authMsg.Bytes()))
 	let proof = List[U8].WithCapacity(32)
 	var i: I64 = 0
 	for i < 32 {
@@ -656,10 +657,10 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	let startup = List[U8].WithCapacity(64)
 	AppendU32BE(startup, 0u32)
 	AppendU32BE(startup, PG_PROTOCOL_V3 as U32)
-	PushCString(startup, "user")
-	PushCString(startup, "postgres")
-	PushCString(startup, "database")
-	PushCString(startup, "lindb")
+	wire.PushCString(startup, "user")
+	wire.PushCString(startup, "postgres")
+	wire.PushCString(startup, "database")
+	wire.PushCString(startup, "lindb")
 	startup.Push(0u8)
 	let slen = startup.Len() as U32
 	startup[0] = ((slen >> 24u32) & 0xFFu32) as U8
@@ -675,32 +676,32 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	// Send Extended Query (`Parse` + `Bind($1="42" with OID=0)` + `Describe('P')` + `Execute` + `Sync`)
 	// immediately after startup (verifies clean txBuf flush AND untyped text param coercion!).
 	let ext = List[U8].WithCapacity(128)
-	let plp = BeginPgMsg(ext, b'P')
-	PushCString(ext, "")
-	PushCString(ext, "SELECT $1 = 42 AS matched")
+	let plp = wire.BeginPgMsg(ext, b'P')
+	wire.PushCString(ext, "")
+	wire.PushCString(ext, "SELECT $1 = 42 AS matched")
 	AppendU16BE(ext, 1u16)
 	AppendU32BE(ext, 0u32)
-	FinishPgMsg(ext, plp)
+	wire.FinishPgMsg(ext, plp)
 
-	let blp = BeginPgMsg(ext, b'B')
-	PushCString(ext, "")
-	PushCString(ext, "")
+	let blp = wire.BeginPgMsg(ext, b'B')
+	wire.PushCString(ext, "")
+	wire.PushCString(ext, "")
 	AppendU16BE(ext, 0u16)
 	AppendU16BE(ext, 1u16)
 	AppendU32BE(ext, 2u32)
 	ext.AppendSlice("42".Bytes())
 	AppendU16BE(ext, 0u16)
-	FinishPgMsg(ext, blp)
+	wire.FinishPgMsg(ext, blp)
 
-	let dlp = BeginPgMsg(ext, b'D')
+	let dlp = wire.BeginPgMsg(ext, b'D')
 	ext.Push(b'P')
-	PushCString(ext, "")
-	FinishPgMsg(ext, dlp)
+	wire.PushCString(ext, "")
+	wire.FinishPgMsg(ext, dlp)
 
-	let elp = BeginPgMsg(ext, b'E')
-	PushCString(ext, "")
+	let elp = wire.BeginPgMsg(ext, b'E')
+	wire.PushCString(ext, "")
 	AppendU32BE(ext, 0u32)
-	FinishPgMsg(ext, elp)
+	wire.FinishPgMsg(ext, elp)
 
 	WriteSimpleTag(ext, b'S')
 	_ = conn.Write(ext.AsSlice())
@@ -719,9 +720,9 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 
 	// Send Simple Query `SELECT 40 + 2 AS answer`.
 	let qMsg = List[U8].WithCapacity(64)
-	let qlp = BeginPgMsg(qMsg, b'Q')
-	PushCString(qMsg, "SELECT 40 + 2 AS answer")
-	FinishPgMsg(qMsg, qlp)
+	let qlp = wire.BeginPgMsg(qMsg, b'Q')
+	wire.PushCString(qMsg, "SELECT 40 + 2 AS answer")
+	wire.FinishPgMsg(qMsg, qlp)
 	_ = conn.Write(qMsg.AsSlice())
 
 	let qResp = List[U8].WithCapacity(512)

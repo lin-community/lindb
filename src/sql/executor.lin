@@ -2,6 +2,8 @@
 //! isolation + First-Committer-Wins conflict detection, WAL commit & crash recovery, and the
 //! thread-safe `Database` / `TxHandle` embedded API.
 
+import lindb.storage
+import lindb.telemetry
 import storage_kit
 import std.strings
 import std.time
@@ -10,8 +12,8 @@ pub const MAX_FK_CASCADE_DEPTH: I64 = 16
 
 /// Query or command execution result returned by `Database` and encoded over PG Wire v3.
 pub struct QueryResult {
-	pub columns: List[ResultColumn]
-	pub rows: List[List[SqlValue]]
+	pub columns: List[storage.ResultColumn]
+	pub rows: List[List[storage.SqlValue]]
 	pub commandTag: String
 	pub rowsAffected: I64
 }
@@ -31,8 +33,8 @@ struct RowScope {
 	// Parallel column metadata and row values across joined tables.
 	tableAliases: List[String]
 	colNames: List[String]
-	colTypes: List[SqlType]
-	values: List[SqlValue]
+	colTypes: List[storage.SqlType]
+	values: List[storage.SqlValue]
 }
 
 struct ScanPlan {
@@ -41,17 +43,17 @@ struct ScanPlan {
 	indexName: String
 	indexRootPageId: I64
 	colIndex: I64
-	colType: SqlType
-	eqVal: ?SqlValue
-	lowVal: ?SqlValue
+	colType: storage.SqlType
+	eqVal: ?storage.SqlValue
+	lowVal: ?storage.SqlValue
 	lowInc: Bool
-	highVal: ?SqlValue
+	highVal: ?storage.SqlValue
 	highInc: Bool
-	prefixVals: List[SqlValue] = []
+	prefixVals: List[storage.SqlValue] = []
 }
 
 def ScanPlan {
-	fun Seq(rootPageId: I64) -> ScanPlan {
+	internal fun Seq(rootPageId: I64) -> ScanPlan {
 		ScanPlan{
 			isIndex: false
 			isPrimary: false
@@ -70,44 +72,44 @@ def ScanPlan {
 }
 
 struct DbInner {
-	storage: StorageBackend
-	tables: Map[String, TableSchema]
-	indexes: Map[String, IndexDef]
+	storage: storage.StorageBackend
+	tables: Map[String, storage.TableSchema]
+	indexes: Map[String, storage.IndexDef]
 	nextTxId: I64
 	lastCommittedTxId: I64
 	persistedMaxTx: I64
 	checkpointLsn: U64
 	committedTxs: Map[I64, Bool]
-	activeTxs: Map[I64, ^TxState]
+	activeTxs: Map[I64, ^storage.TxState]
 	// Historical MVCC versions for active snapshots: key = tableLower + "\0" + pkHex
-	mvccHistory: Map[String, List[VersionedRow]]
+	mvccHistory: Map[String, List[storage.VersionedRow]]
 	// Latest committed writer txId per logical row key (tableLower + "\0" + pkHex) for First-Committer-Wins.
 	lastWriteTx: Map[String, I64]
 	// Last WAL recovery diagnostics (exposed for crash-recovery verification).
 	recoveredRecords: I64
 	truncatedWalTail: Bool
 	// Prometheus + OpenTelemetry low-cardinality observability hub.
-	obs: DbObservability
+	obs: telemetry.DbObservability
 }
 
 /// Thread-safe embeddable SQL database engine (`:memory:` or single-file + CRC32C WAL).
 pub struct Database {
-	inner: ^DbInner
-	lock: DbLock
+	internal inner: ^DbInner
+	internal lock: storage.DbLock
 }
 
 /// Handle to an explicit MVCC snapshot-isolated transaction (`BEGIN` ... `COMMIT`/`ROLLBACK`).
 pub struct TxHandle {
-	db: Database
-	txId: I64
+	internal db: Database
+	internal txId: I64
 }
 
 fun MakeRowKey(tableLower: String, pkHex: String) -> String {
 	tableLower + "\0" + pkHex
 }
 
-fun ExtractIndexTuple(colIdxs: List[I64], row: List[SqlValue]) -> List[SqlValue] {
-	let out = List[SqlValue].WithCapacity(colIdxs.Len())
+fun ExtractIndexTuple(colIdxs: List[I64], row: List[storage.SqlValue]) -> List[storage.SqlValue] {
+	let out = List[storage.SqlValue].WithCapacity(colIdxs.Len())
 	var i: I64 = 0
 	for i < colIdxs.Len() {
 		let ci = colIdxs[i]
@@ -120,7 +122,7 @@ fun ExtractIndexTuple(colIdxs: List[I64], row: List[SqlValue]) -> List[SqlValue]
 	out
 }
 
-fun AllValuesNonNull(vals: List[SqlValue]) -> Bool {
+fun AllValuesNonNull(vals: List[storage.SqlValue]) -> Bool {
 	var i: I64 = 0
 	for i < vals.Len() {
 		if vals[i].IsNull() {
@@ -131,18 +133,18 @@ fun AllValuesNonNull(vals: List[SqlValue]) -> Bool {
 	true
 }
 
-fun ExtractPkKey(tbl: TableSchema, row: List[SqlValue]) -> List[U8] {
+fun ExtractPkKey(tbl: storage.TableSchema, row: List[storage.SqlValue]) -> List[U8] {
 	if tbl.pkIndex >= 0 && tbl.pkIndex < row.Len() {
-		EncodeOrderKey(row[tbl.pkIndex])
+		storage.EncodeOrderKey(row[tbl.pkIndex])
 	} else {
 		// Fallback shouldn't happen once rowid is encoded; use first column.
-		EncodeOrderKey(row[0])
+		storage.EncodeOrderKey(row[0])
 	}
 }
 
 // --- Expression Evaluator ---
 
-fun ResolveColumnInScope(scope: RowScope, tblAlias: String, colName: String) -> SqlValue ! DbError {
+fun ResolveColumnInScope(scope: RowScope, tblAlias: String, colName: String) -> storage.SqlValue ! storage.DbError {
 	let targetCol = colName.ToAsciiLower()
 	let targetTbl = tblAlias.ToAsciiLower()
 	var foundIdx: I64 = -1
@@ -151,7 +153,7 @@ fun ResolveColumnInScope(scope: RowScope, tblAlias: String, colName: String) -> 
 		if scope.colNames[i] == targetCol {
 			if targetTbl.Len() == 0 || scope.tableAliases[i] == targetTbl {
 				if foundIdx >= 0 && targetTbl.Len() == 0 {
-					return .Err(DbError.WithState(.Semantic, "42702", "ambiguous column reference: " + colName))
+					return .Err(storage.DbError.WithState(.Semantic, "42702", "ambiguous column reference: " + colName))
 				}
 				foundIdx = i
 			}
@@ -164,12 +166,12 @@ fun ResolveColumnInScope(scope: RowScope, tblAlias: String, colName: String) -> 
 		} else {
 			colName
 		}
-		return .Err(DbError.WithState(.Semantic, "42703", "column does not exist: " + full))
+		return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + full))
 	}
 	.Ok(scope.values[foundIdx].Clone())
 }
 
-fun ValueIsTruthy(v: SqlValue) -> Bool {
+fun ValueIsTruthy(v: storage.SqlValue) -> Bool {
 	match v {
 		.Bool(b) => b
 		.Int(n) => n != 0
@@ -187,35 +189,39 @@ fun IsParamExpr(e: Expr) -> Bool {
 
 /// Coerces an untyped text bind parameter (e.g. PostgreSQL `OID_UNKNOWN` text parameter)
 /// to match the counterpart column's concrete type (`Int`, `Float`, `Bool`) when comparing.
-fun CoerceParamForCompare(val: SqlValue, isParam: Bool, other: SqlValue) -> SqlValue ! DbError {
+fun CoerceParamForCompare(
+	val: storage.SqlValue,
+	isParam: Bool,
+	other: storage.SqlValue,
+) -> storage.SqlValue ! storage.DbError {
 	if !isParam {
 		return .Ok(val)
 	}
 	match val {
 		.Text(_) => match other {
-			.Int(_) => CoerceValueToType(val, .Int)
-			.Float(_) => CoerceValueToType(val, .Float)
-			.Bool(_) => CoerceValueToType(val, .Bool)
+			.Int(_) => storage.CoerceValueToType(val, .Int)
+			.Float(_) => storage.CoerceValueToType(val, .Float)
+			.Bool(_) => storage.CoerceValueToType(val, .Bool)
 			_ => .Ok(val)
 		}
 		_ => .Ok(val)
 	}
 }
 
-fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue ! DbError {
+fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[storage.SqlValue]) -> storage.SqlValue ! storage.DbError {
 	match expr {
 		.Literal(v) => .Ok(v.Clone())
 		.Param(idx) => {
 			if idx < 1 || idx > params.Len() {
-				return .Err(DbError.WithState(.Semantic, "08P01", "missing bind parameter $" + idx.ToString()))
+				return .Err(storage.DbError.WithState(.Semantic, "08P01", "missing bind parameter $" + idx.ToString()))
 			}
 			.Ok(params[idx - 1].Clone())
 		}
 		.Column(tblAlias, colName) => match scope {
 			.Some(sc) => ResolveColumnInScope(sc, tblAlias, colName)
-			.None => .Err(DbError.WithState(.Semantic, "42703", "column reference without FROM: " + colName))
+			.None => .Err(storage.DbError.WithState(.Semantic, "42703", "column reference without FROM: " + colName))
 		}
-		.Star(_) => .Err(DbError.New(.Semantic, "unexpected '*' in scalar expression"))
+		.Star(_) => .Err(storage.DbError.New(.Semantic, "unexpected '*' in scalar expression"))
 		.Unary(op, innerPtr) => {
 			let v = try EvalExpr(*innerPtr, scope, params)
 			match op {
@@ -223,7 +229,7 @@ fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue !
 					.Null => .Ok(.Null)
 					.Int(n) => .Ok(.Int(-n))
 					.Float(f) => .Ok(.Float(-f))
-					_ => .Err(DbError.New(.Semantic, "cannot negate non-numeric value"))
+					_ => .Err(storage.DbError.New(.Semantic, "cannot negate non-numeric value"))
 				}
 				.Not => match v {
 					.Null => .Ok(.Null)
@@ -245,7 +251,7 @@ fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue !
 			}
 			lo = try CoerceParamForCompare(lo, IsParamExpr(*loPtr), v)
 			hi = try CoerceParamForCompare(hi, IsParamExpr(*hiPtr), v)
-			let hit = CompareSqlValues(v, lo) >= 0 && CompareSqlValues(v, hi) <= 0
+			let hit = storage.CompareSqlValues(v, lo) >= 0 && storage.CompareSqlValues(v, hi) <= 0
 			.Ok(.Bool(if negated { !hit } else { hit }))
 		}
 		.InList(ePtr, items, negated) => {
@@ -265,7 +271,7 @@ fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue !
 					hasNull = true
 				} else {
 					it = try CoerceParamForCompare(it, IsParamExpr(items[i]), v)
-					if CompareSqlValues(v, it) == 0 {
+					if storage.CompareSqlValues(v, it) == 0 {
 						matched = true
 						break
 					}
@@ -280,8 +286,8 @@ fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue !
 				.Ok(.Bool(negated))
 			}
 		}
-		.InSubquery(_, _, _) => .Err(DbError.New(.Internal, "unresolved IN subquery in EvalExpr"))
-		.ScalarSubquery(_) => .Err(DbError.New(.Internal, "unresolved scalar subquery in EvalExpr"))
+		.InSubquery(_, _, _) => .Err(storage.DbError.New(.Internal, "unresolved IN subquery in EvalExpr"))
+		.ScalarSubquery(_) => .Err(storage.DbError.New(.Internal, "unresolved scalar subquery in EvalExpr"))
 		.Binary(op, lPtr, rPtr) => {
 			match op {
 				.And => {
@@ -328,13 +334,13 @@ fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue !
 				rv = try CoerceParamForCompare(rv, true, lv)
 			}
 			match op {
-				.Eq => .Ok(.Bool(CompareSqlValues(lv, rv) == 0))
-				.Neq => .Ok(.Bool(CompareSqlValues(lv, rv) != 0))
-				.Lt => .Ok(.Bool(CompareSqlValues(lv, rv) < 0))
-				.Le => .Ok(.Bool(CompareSqlValues(lv, rv) <= 0))
-				.Gt => .Ok(.Bool(CompareSqlValues(lv, rv) > 0))
-				.Ge => .Ok(.Bool(CompareSqlValues(lv, rv) >= 0))
-				.Like => .Ok(.Bool(MatchSqlLike(lv.ToDisplay(), rv.ToDisplay())))
+				.Eq => .Ok(.Bool(storage.CompareSqlValues(lv, rv) == 0))
+				.Neq => .Ok(.Bool(storage.CompareSqlValues(lv, rv) != 0))
+				.Lt => .Ok(.Bool(storage.CompareSqlValues(lv, rv) < 0))
+				.Le => .Ok(.Bool(storage.CompareSqlValues(lv, rv) <= 0))
+				.Gt => .Ok(.Bool(storage.CompareSqlValues(lv, rv) > 0))
+				.Ge => .Ok(.Bool(storage.CompareSqlValues(lv, rv) >= 0))
+				.Like => .Ok(.Bool(storage.MatchSqlLike(lv.ToDisplay(), rv.ToDisplay())))
 				.Concat => .Ok(.Text(lv.ToDisplay() + rv.ToDisplay()))
 				.Add => EvalArith(lv, rv, 0)
 				.Sub => EvalArith(lv, rv, 1)
@@ -383,15 +389,15 @@ fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[SqlValue]) -> SqlValue !
 					.Null => return .Ok(.Null)
 					.Int(n) => return .Ok(.Int(if n < 0 { -n } else { n }))
 					.Float(f) => return .Ok(.Float(if f < 0.0 { -f } else { f }))
-					_ => return .Err(DbError.New(.Semantic, "ABS requires numeric argument"))
+					_ => return .Err(storage.DbError.New(.Semantic, "ABS requires numeric argument"))
 				}
 			}
-			.Err(DbError.New(.Semantic, "unsupported scalar function: " + name))
+			.Err(storage.DbError.New(.Semantic, "unsupported scalar function: " + name))
 		}
 	}
 }
 
-fun EvalArith(lv: SqlValue, rv: SqlValue, mode: I64) -> SqlValue ! DbError {
+fun EvalArith(lv: storage.SqlValue, rv: storage.SqlValue, mode: I64) -> storage.SqlValue ! storage.DbError {
 	match lv {
 		.Int(a) => match rv {
 			.Int(b) => {
@@ -406,12 +412,12 @@ fun EvalArith(lv: SqlValue, rv: SqlValue, mode: I64) -> SqlValue ! DbError {
 				}
 				if mode == 3 {
 					if b == 0 {
-						return .Err(DbError.WithState(.Semantic, "22012", "division by zero"))
+						return .Err(storage.DbError.WithState(.Semantic, "22012", "division by zero"))
 					}
 					return .Ok(.Int(a / b))
 				}
 				if b == 0 {
-					return .Err(DbError.WithState(.Semantic, "22012", "modulo by zero"))
+					return .Err(storage.DbError.WithState(.Semantic, "22012", "modulo by zero"))
 				}
 				return .Ok(.Int(a % b))
 			}
@@ -421,11 +427,11 @@ fun EvalArith(lv: SqlValue, rv: SqlValue, mode: I64) -> SqlValue ! DbError {
 	}
 	let fa = match lv.AsFloat() {
 		.Some(f) => f
-		.None => return .Err(DbError.New(.Semantic, "arithmetic requires numeric operands"))
+		.None => return .Err(storage.DbError.New(.Semantic, "arithmetic requires numeric operands"))
 	}
 	let fb = match rv.AsFloat() {
 		.Some(f) => f
-		.None => return .Err(DbError.New(.Semantic, "arithmetic requires numeric operands"))
+		.None => return .Err(storage.DbError.New(.Semantic, "arithmetic requires numeric operands"))
 	}
 	if mode == 0 {
 		.Ok(.Float(fa + fb))
@@ -435,11 +441,11 @@ fun EvalArith(lv: SqlValue, rv: SqlValue, mode: I64) -> SqlValue ! DbError {
 		.Ok(.Float(fa * fb))
 	} else if mode == 3 {
 		if fb == 0.0 {
-			return .Err(DbError.WithState(.Semantic, "22012", "division by zero"))
+			return .Err(storage.DbError.WithState(.Semantic, "22012", "division by zero"))
 		}
 		.Ok(.Float(fa / fb))
 	} else {
-		.Err(DbError.New(.Semantic, "modulo not supported on floating point"))
+		.Err(storage.DbError.New(.Semantic, "modulo not supported on floating point"))
 	}
 }
 
@@ -483,7 +489,11 @@ fun ExprHasAggregate(expr: Expr) -> Bool {
 	}
 }
 
-fun EvalAggregateExpr(expr: Expr, groupRows: List[RowScope], params: List[SqlValue]) -> SqlValue ! DbError {
+fun EvalAggregateExpr(
+	expr: Expr,
+	groupRows: List[RowScope],
+	params: List[storage.SqlValue],
+) -> storage.SqlValue ! storage.DbError {
 	match expr {
 		.FuncCall(name, distinct, args) => {
 			if IsAggregateName(name) {
@@ -533,8 +543,8 @@ fun EvalSingleAggregate(
 	distinct: Bool,
 	args: List[Expr],
 	groupRows: List[RowScope],
-	params: List[SqlValue],
-) -> SqlValue ! DbError {
+	params: List[storage.SqlValue],
+) -> storage.SqlValue ! storage.DbError {
 	if name == "COUNT" {
 		if args.Len() == 0 {
 			return .Ok(.Int(groupRows.Len()))
@@ -550,7 +560,7 @@ fun EvalSingleAggregate(
 			let v = try EvalExpr(args[0], .Some(groupRows[i]), params)
 			if !v.IsNull() {
 				if distinct {
-					let k = BytesToHexKey(EncodeOrderKey(v).AsSlice())
+					let k = storage.BytesToHexKey(storage.EncodeOrderKey(v).AsSlice())
 					if !seen.Has(k) {
 						seen.Set(k, true)
 						cnt += 1
@@ -564,7 +574,7 @@ fun EvalSingleAggregate(
 		return .Ok(.Int(cnt))
 	}
 	if args.Len() != 1 {
-		return .Err(DbError.New(.Semantic, name + " requires exactly 1 argument"))
+		return .Err(storage.DbError.New(.Semantic, name + " requires exactly 1 argument"))
 	}
 	if name == "SUM" || name == "AVG" {
 		var hasAny = false
@@ -578,7 +588,7 @@ fun EvalSingleAggregate(
 			let v = try EvalExpr(args[0], .Some(groupRows[i]), params)
 			if !v.IsNull() {
 				if distinct {
-					let k = BytesToHexKey(EncodeOrderKey(v).AsSlice())
+					let k = storage.BytesToHexKey(storage.EncodeOrderKey(v).AsSlice())
 					if seen.Has(k) {
 						i += 1
 						continue
@@ -596,7 +606,7 @@ fun EvalSingleAggregate(
 						allInt = false
 						sumFlt += f
 					}
-					_ => return .Err(DbError.New(.Semantic, name + " requires numeric values"))
+					_ => return .Err(storage.DbError.New(.Semantic, name + " requires numeric values"))
 				}
 			}
 			i += 1
@@ -606,15 +616,15 @@ fun EvalSingleAggregate(
 		}
 		if name == "SUM" {
 			return .Ok(if allInt {
-				SqlValue.Int(sumInt)
+				storage.SqlValue.Int(sumInt)
 			} else {
-				SqlValue.Float(sumFlt)
+				storage.SqlValue.Float(sumFlt)
 			})
 		}
 		return .Ok(.Float(sumFlt / cnt as F64))
 	}
 	// MIN / MAX
-	var best: ?SqlValue = .None
+	var best: ?storage.SqlValue = .None
 	var i: I64 = 0
 	for i < groupRows.Len() {
 		let v = try EvalExpr(args[0], .Some(groupRows[i]), params)
@@ -622,7 +632,7 @@ fun EvalSingleAggregate(
 			match best {
 				.None => best = .Some(v)
 				.Some(cur) => {
-					let cmp = CompareSqlValues(v, cur)
+					let cmp = storage.CompareSqlValues(v, cur)
 					if (name == "MIN" && cmp < 0) || (name == "MAX" && cmp > 0) {
 						best = .Some(v)
 					}
@@ -664,8 +674,8 @@ fun MatchColLiteralPredicate(
 	e: Expr,
 	targetColLower: String,
 	tblAliasLower: String,
-	params: List[SqlValue],
-) -> ?struct(I64, SqlValue) {
+	params: List[storage.SqlValue],
+) -> ?struct(I64, storage.SqlValue) {
 	// opKind: 0 = Eq, 1 = Gt, 2 = Ge, 3 = Lt, 4 = Le
 	match e {
 		.Binary(op, lPtr, rPtr) => {
@@ -719,18 +729,18 @@ fun TryBuildScanPlanForColumn(
 	conjuncts: List[Expr],
 	colName: String,
 	colIndex: I64,
-	colType: SqlType,
+	colType: storage.SqlType,
 	tblAliasLower: String,
 	indexName: String,
 	indexRoot: I64,
 	isPrimary: Bool,
-	params: List[SqlValue],
+	params: List[storage.SqlValue],
 ) -> ?ScanPlan {
 	let colLo = colName.ToAsciiLower()
-	var eqVal: ?SqlValue = .None
-	var lowVal: ?SqlValue = .None
+	var eqVal: ?storage.SqlValue = .None
+	var lowVal: ?storage.SqlValue = .None
 	var lowInc = false
-	var highVal: ?SqlValue = .None
+	var highVal: ?storage.SqlValue = .None
 	var highInc = false
 	var matched = false
 
@@ -748,8 +758,8 @@ fun TryBuildScanPlanForColumn(
 								match rlo {
 									.Ok(vlo) => match rhi {
 										.Ok(vhi) => if !vlo.IsNull() && !vhi.IsNull() {
-											if let .Ok(clo) = CoerceValueToType(vlo, colType) {
-												if let .Ok(chi) = CoerceValueToType(vhi, colType) {
+											if let .Ok(clo) = storage.CoerceValueToType(vlo, colType) {
+												if let .Ok(chi) = storage.CoerceValueToType(vhi, colType) {
 													lowVal = .Some(clo)
 													lowInc = true
 													highVal = .Some(chi)
@@ -770,7 +780,7 @@ fun TryBuildScanPlanForColumn(
 			}
 			_ => {
 				if let .Some(pair) = MatchColLiteralPredicate(c, colLo, tblAliasLower, params) {
-					if let .Ok(coerced) = CoerceValueToType(pair.1, colType) {
+					if let .Ok(coerced) = storage.CoerceValueToType(pair.1, colType) {
 						let opk = pair.0
 						matched = true
 						if opk == 0 {
@@ -815,20 +825,20 @@ fun TryBuildScanPlanForColumn(
 
 fun TryBuildCompositeScanPlan(
 	conjuncts: List[Expr],
-	idx: IndexDef,
-	tbl: TableSchema,
+	idx: storage.IndexDef,
+	tbl: storage.TableSchema,
 	tblAliasLower: String,
-	params: List[SqlValue],
+	params: List[storage.SqlValue],
 ) -> ?ScanPlan {
 	let colNames = idx.EffectiveColNames()
 	let colIdxs = idx.EffectiveColIndices()
 	if colNames.Len() == 0 || colNames.Len() != colIdxs.Len() {
 		return .None
 	}
-	let prefixVals: List[SqlValue] = []
-	var lowVal: ?SqlValue = .None
+	let prefixVals: List[storage.SqlValue] = []
+	var lowVal: ?storage.SqlValue = .None
 	var lowInc = false
-	var highVal: ?SqlValue = .None
+	var highVal: ?storage.SqlValue = .None
 	var highInc = false
 
 	var k: I64 = 0
@@ -870,7 +880,7 @@ fun TryBuildCompositeScanPlan(
 		return .None
 	}
 	let leadIdx = colIdxs[0]
-	let eqSingle: ?SqlValue = if prefixVals.Len() == 1 && colNames.Len() == 1 {
+	let eqSingle: ?storage.SqlValue = if prefixVals.Len() == 1 && colNames.Len() == 1 {
 		.Some(prefixVals[0])
 	} else {
 		.None
@@ -893,10 +903,10 @@ fun TryBuildCompositeScanPlan(
 
 fun ChooseScanPlan(
 	st: ^DbInner,
-	tbl: TableSchema,
+	tbl: storage.TableSchema,
 	tblAlias: String,
 	whereExpr: ?Expr,
-	params: List[SqlValue],
+	params: List[storage.SqlValue],
 ) -> ScanPlan {
 	let seq = ScanPlan.Seq(tbl.rootPageId)
 	let w = match whereExpr {
@@ -978,10 +988,10 @@ fun ChooseScanPlan(
 
 def Database {
 	/// Opens an in-memory `lindb` instance backed by `storage-kit` `MemPageIo` + `WalMemoryLog`.
-	pub fun OpenMemory() -> Database ! DbError {
-		let storage = try StorageBackend.OpenMemory()
+	pub fun OpenMemory() -> Database ! storage.DbError {
+		let backend = try storage.StorageBackend.OpenMemory()
 		let inner = box DbInner{
-			storage: storage
+			storage: backend
 			tables: [:]
 			indexes: [:]
 			nextTxId: 1
@@ -994,22 +1004,22 @@ def Database {
 			lastWriteTx: [:]
 			recoveredRecords: 0
 			truncatedWalTail: false
-			obs: DbObservability.New()
+			obs: telemetry.DbObservability.New()
 		}
-		.Ok(Database{ inner: inner; lock: DbLock.New() })
+		.Ok(Database{ inner: inner; lock: storage.DbLock.New() })
 	}
 
 	/// Opens (or creates) a single-file persistent `lindb` database at `dbPath` with CRC32C WAL
 	/// at `<dbPath>.wal`, automatically performing crash recovery & torn-tail truncation.
 	@When(BuildTarget.HAS_FS)
-	pub fun OpenFile(dbPath: String) -> Database ! DbError {
-		let opened = try StorageBackend.OpenFile(dbPath)
-		let storage = opened.0
+	pub fun OpenFile(dbPath: String) -> Database ! storage.DbError {
+		let opened = try storage.StorageBackend.OpenFile(dbPath)
+		let backend = opened.0
 		let isExisting = opened.1
 		let recovery = opened.2
 
 		let inner = box DbInner{
-			storage: storage
+			storage: backend
 			tables: [:]
 			indexes: [:]
 			nextTxId: 1
@@ -1022,9 +1032,9 @@ def Database {
 			lastWriteTx: [:]
 			recoveredRecords: recovery.records.Len()
 			truncatedWalTail: recovery.truncatedTail
-			obs: DbObservability.New()
+			obs: telemetry.DbObservability.New()
 		}
-		let db = Database{ inner: inner; lock: DbLock.New() }
+		let db = Database{ inner: inner; lock: storage.DbLock.New() }
 		if isExisting {
 			if let .Some(cat) = try (*inner).storage.LoadCatalog() {
 				(*inner).nextTxId = if cat.nextTxId > 0 { cat.nextTxId } else { 1 }
@@ -1049,7 +1059,7 @@ def Database {
 	}
 
 	/// Returns the attached Prometheus + OpenTelemetry observability hub.
-	pub fun Observability(self) -> DbObservability {
+	pub fun Observability(self) -> telemetry.DbObservability {
 		(*self.inner).obs
 	}
 
@@ -1075,13 +1085,13 @@ def Database {
 		(*self.inner).storage.CorruptMemPageByteForTest(pageId, offset)
 	}
 
-	fun ReplayWalLocked(self, records: List[storage_kit.WalRecord]) -> Unit ! DbError {
+	internal fun ReplayWalLocked(self, records: List[storage_kit.WalRecord]) -> Unit ! storage.DbError {
 		let st = self.inner
-		let actions: List[WalAction] = []
+		let actions: List[storage.WalAction] = []
 		let committedInWal: Map[I64, Bool] = [:]
 		var i: I64 = 0
 		for i < records.Len() {
-			let act = try DecodeWalAction(records[i].payload.AsSlice())
+			let act = try storage.DecodeWalAction(records[i].payload.AsSlice())
 			match act {
 				.TxCommit(txId) => committedInWal.Set(txId, true)
 				_ => {}
@@ -1137,11 +1147,14 @@ def Database {
 								let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
 								var pi: I64 = 0
 								for pi < pairs.Len() {
-									let vr = try DecodeVersionedRow(pairs[pi].value.AsSlice())
+									let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
 									if vr.xmax == 0 {
 										let vals = ExtractIndexTuple(idxs, vr.values)
 										if vals.Len() == idxs.Len() {
-											let sk = EncodeCompositeSecondaryIndexKey(vals, pairs[pi].key.AsSlice())
+											let sk = storage.EncodeCompositeSecondaryIndexKey(
+												vals,
+												pairs[pi].key.AsSlice(),
+											)
 											id2.rootPageId = try (*st).storage.Put(id2.rootPageId, sk.AsSlice(), pairs[pi].key.AsSlice())
 										}
 									}
@@ -1189,10 +1202,10 @@ def Database {
 					if committedInWal.Has(txId) {
 						let tlo = tblName.ToAsciiLower()
 						if let .Some(tbl) = (*st).tables.Get(tlo) {
-							let newVr = try DecodeVersionedRow(vrBytes.AsSlice())
+							let newVr = try storage.DecodeVersionedRow(vrBytes.AsSlice())
 							// Remove old secondary index entries if overwriting an existing row.
 							if let .Some(oldBytes) = try (*st).storage.Get(tbl.rootPageId, pkKey.AsSlice()) {
-								let oldVr = try DecodeVersionedRow(oldBytes.AsSlice())
+								let oldVr = try storage.DecodeVersionedRow(oldBytes.AsSlice())
 								if oldVr.xmax == 0 {
 									try self.RemoveRowFromIndexesLocked(tlo, pkKey.AsSlice(), oldVr.values)
 								}
@@ -1215,7 +1228,7 @@ def Database {
 						let tlo = tblName.ToAsciiLower()
 						if let .Some(tbl) = (*st).tables.Get(tlo) {
 							if let .Some(oldBytes) = try (*st).storage.Get(tbl.rootPageId, pkKey.AsSlice()) {
-								let oldVr = try DecodeVersionedRow(oldBytes.AsSlice())
+								let oldVr = try storage.DecodeVersionedRow(oldBytes.AsSlice())
 								if oldVr.xmax == 0 {
 									try self.RemoveRowFromIndexesLocked(tlo, pkKey.AsSlice(), oldVr.values)
 								}
@@ -1247,9 +1260,9 @@ def Database {
 		.Ok(.())
 	}
 
-	fun SaveCatalogLocked(self) -> Unit ! DbError {
+	internal fun SaveCatalogLocked(self) -> Unit ! storage.DbError {
 		let st = self.inner
-		let cat = CatalogState{
+		let cat = storage.CatalogState{
 			nextTxId: (*st).nextTxId
 			checkpointLsn: (*st).checkpointLsn
 			tables: (*st).tables
@@ -1259,7 +1272,7 @@ def Database {
 	}
 
 	/// Flushes all dirty 4KB pages + superblock catalog to disk and truncates the WAL cleanly.
-	pub fun Checkpoint(self) -> Unit ! DbError {
+	pub fun Checkpoint(self) -> Unit ! storage.DbError {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		try self.SaveCatalogLocked()
@@ -1267,7 +1280,7 @@ def Database {
 	}
 
 	/// Closes the database cleanly (flushing pending catalog/pages on file backend).
-	pub fun Close(self) -> Unit ! DbError {
+	pub fun Close(self) -> Unit ! storage.DbError {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		try self.SaveCatalogLocked()
@@ -1276,37 +1289,41 @@ def Database {
 
 	// --- Explicit Transaction Lifecycle ---
 
-	pub fun BeginTx(self) -> TxHandle ! DbError {
+	pub fun BeginTx(self) -> TxHandle ! storage.DbError {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		let txId = self.AllocTxLocked()
 		.Ok(TxHandle{ db: self; txId: txId })
 	}
 
-	fun AllocTxLocked(self) -> I64 {
+	internal fun AllocTxLocked(self) -> I64 {
 		let st = self.inner
 		let txId = (*st).nextTxId
 		(*st).nextTxId += 1
 		let actives = (*st).activeTxs.Keys()
-		let snap = MvccSnapshot{
+		let snap = storage.MvccSnapshot{
 			txId: txId
 			maxCommittedAtStart: (*st).lastCommittedTxId
 			persistedMaxTx: (*st).persistedMaxTx
 			activeAtStart: actives
 		}
-		(*st).activeTxs.Set(txId, box TxState.New(snap))
+		(*st).activeTxs.Set(txId, box storage.TxState.New(snap))
 		txId
 	}
 
-	fun CommitTxIdLocked(self, txId: I64) -> Unit ! DbError {
+	internal fun CommitTxIdLocked(self, txId: I64) -> Unit ! storage.DbError {
 		let st = self.inner
 		let txPtr = match (*st).activeTxs.Get(txId) {
 			.Some(p) => p
-			.None => return .Err(DbError.New(.Semantic, "no active transaction to commit"))
+			.None => return .Err(storage.DbError.New(.Semantic, "no active transaction to commit"))
 		}
 		if (*txPtr).failed {
 			_ = (*st).activeTxs.Delete(txId)
-			return .Err(DbError.WithState(.TxConflict, "25P02", "current transaction is aborted, commands ignored until ROLLBACK"))
+			return .Err(storage.DbError.WithState(
+				.TxConflict,
+				"25P02",
+				"current transaction is aborted, commands ignored until ROLLBACK",
+			))
 		}
 		let snap = (*txPtr).snapshot
 		let writes = (*txPtr).writes
@@ -1319,7 +1336,7 @@ def Database {
 			if let .Some(lastTx) = (*st).lastWriteTx.Get(rk) {
 				if lastTx != txId && !snap.IsTxVisible(lastTx, (*st).committedTxs) {
 					_ = (*st).activeTxs.Delete(txId)
-					return .Err(DbError.WithState(
+					return .Err(storage.DbError.WithState(
 						.TxConflict,
 						"40001",
 						"could not serialize access due to concurrent update on " + w.tableName,
@@ -1332,23 +1349,23 @@ def Database {
 		// 2. Serialize & append WAL batch atomically (fsynced on file backend) BEFORE mutating B+Tree!
 		if writes.Len() > 0 {
 			let walBatch = List[List[U8]].WithCapacity(writes.Len() + 2)
-			walBatch.Push(try EncodeWalAction(.TxBegin(txId)))
+			walBatch.Push(try storage.EncodeWalAction(.TxBegin(txId)))
 			var i: I64 = 0
 			for i < writes.Len() {
 				let w = writes[i]
 				match w.kind {
 					.Put(vals) => {
-						let vr = VersionedRow{ xmin: txId; xmax: 0; values: vals }
-						let vrBytes = try EncodeVersionedRow(vr)
-						walBatch.Push(try EncodeWalAction(.RowPut(txId, w.tableName, w.pkBytes, vrBytes)))
+						let vr = storage.VersionedRow{ xmin: txId; xmax: 0; values: vals }
+						let vrBytes = try storage.EncodeVersionedRow(vr)
+						walBatch.Push(try storage.EncodeWalAction(.RowPut(txId, w.tableName, w.pkBytes, vrBytes)))
 					}
 					.Delete => {
-						walBatch.Push(try EncodeWalAction(.RowDel(txId, w.tableName, w.pkBytes)))
+						walBatch.Push(try storage.EncodeWalAction(.RowDel(txId, w.tableName, w.pkBytes)))
 					}
 				}
 				i += 1
 			}
-			walBatch.Push(try EncodeWalAction(.TxCommit(txId)))
+			walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
 			let lsn = try (*st).storage.AppendWalBatch(walBatch)
 			if lsn > (*st).checkpointLsn {
 				(*st).checkpointLsn = lsn
@@ -1364,15 +1381,15 @@ def Database {
 				if let .Some(tbl) = (*st).tables.Get(w.tableName) {
 					// Preserve superseded version in MVCC history if any other snapshot is active.
 					if let .Some(oldBytes) = try (*st).storage.Get(tbl.rootPageId, w.pkBytes.AsSlice()) {
-						let oldVr = try DecodeVersionedRow(oldBytes.AsSlice())
+						let oldVr = try storage.DecodeVersionedRow(oldBytes.AsSlice())
 						if oldVr.xmax == 0 {
 							try self.RemoveRowFromIndexesLocked(w.tableName, w.pkBytes.AsSlice(), oldVr.values)
 							if hasOtherSnapshots {
-								let archived = VersionedRow{ xmin: oldVr.xmin; xmax: txId; values: oldVr.values }
+								let archived = storage.VersionedRow{ xmin: oldVr.xmin; xmax: txId; values: oldVr.values }
 								let hist = match (*st).mvccHistory.Get(rk) {
 									.Some(h) => h
 									.None => {
-										let nh: List[VersionedRow] = []
+										let nh: List[storage.VersionedRow] = []
 										(*st).mvccHistory.Set(rk, nh)
 										nh
 									}
@@ -1384,7 +1401,7 @@ def Database {
 					var t2 = tbl
 					match w.kind {
 						.Put(vals) => {
-							let vrBytes = try EncodeVersionedRow(VersionedRow{ xmin: txId; xmax: 0; values: vals })
+							let vrBytes = try storage.EncodeVersionedRow(storage.VersionedRow{ xmin: txId; xmax: 0; values: vals })
 							t2.rootPageId = try (*st).storage.Put(t2.rootPageId, w.pkBytes.AsSlice(), vrBytes.AsSlice())
 							(*st).tables.Set(w.tableName, t2)
 							try self.InsertRowIntoIndexesLocked(w.tableName, w.pkBytes.AsSlice(), vals)
@@ -1420,7 +1437,7 @@ def Database {
 		.Ok(.())
 	}
 
-	fun RollbackTxIdLocked(self, txId: I64) {
+	internal fun RollbackTxIdLocked(self, txId: I64) {
 		let st = self.inner
 		_ = (*st).activeTxs.Delete(txId)
 		if (*st).activeTxs.Len() == 0 {
@@ -1439,25 +1456,30 @@ def Database {
 
 	// --- Public SQL Entry Points ---
 
-	pub fun Exec(self, sql: String) -> QueryResult ! DbError {
+	pub fun Exec(self, sql: String) -> QueryResult ! storage.DbError {
 		self.ExecParams(sql, [])
 	}
 
-	pub fun Query(self, sql: String) -> QueryResult ! DbError {
+	pub fun Query(self, sql: String) -> QueryResult ! storage.DbError {
 		self.ExecParams(sql, [])
 	}
 
-	pub fun QueryParams(self, sql: String, params: List[SqlValue]) -> QueryResult ! DbError {
+	pub fun QueryParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
 		self.ExecParams(sql, params)
 	}
 
-	pub fun ExecParams(self, sql: String, params: List[SqlValue]) -> QueryResult ! DbError {
+	pub fun ExecParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
 		let stmt = try ParseSql(sql)
 		self.ExecParsed(stmt, params, 0)
 	}
 
 	/// Executes a pre-parsed `Stmt` (used by PG Extended Query `Execute` without re-parsing).
-	pub fun ExecParsed(self, stmt: Stmt, params: List[SqlValue], explicitTxId: I64) -> QueryResult ! DbError {
+	pub fun ExecParsed(
+		self,
+		stmt: Stmt,
+		params: List[storage.SqlValue],
+		explicitTxId: I64,
+	) -> QueryResult ! storage.DbError {
 		self.ExecParsedWithTrace(stmt, params, explicitTxId, "")
 	}
 
@@ -1465,10 +1487,10 @@ def Database {
 	pub fun ExecParsedWithTrace(
 		self,
 		stmt: Stmt,
-		params: List[SqlValue],
+		params: List[storage.SqlValue],
 		explicitTxId: I64,
 		traceparent: String,
-	) -> QueryResult ! DbError {
+	) -> QueryResult ! storage.DbError {
 		let op = ClassifyStmtOp(stmt)
 		let t0 = time.NowNanos()
 		self.lock.Lock()
@@ -1480,27 +1502,33 @@ def Database {
 	}
 
 	/// Describes output columns for a parsed statement (used by PG `Describe`).
-	pub fun DescribeParsed(self, stmt: Stmt) -> List[ResultColumn] ! DbError {
+	pub fun DescribeParsed(self, stmt: Stmt) -> List[storage.ResultColumn] ! storage.DbError {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		match stmt {
 			.Select(sel) => self.DescribeSelectLocked(sel)
-			.Explain(_) => .Ok([ResultColumn{ name: "QUERY PLAN"; sqlType: .Text; oid: SqlType.Text.PgOid() }])
-			.ShowParam(p) => .Ok([ResultColumn{ name: p; sqlType: .Text; oid: SqlType.Text.PgOid() }])
+			.Explain(_) => .Ok([
+				storage.ResultColumn{
+					name: "QUERY PLAN"
+					sqlType: .Text
+					oid: storage.SqlType.Text.PgOid()
+				},
+			])
+			.ShowParam(p) => .Ok([storage.ResultColumn{ name: p; sqlType: .Text; oid: storage.SqlType.Text.PgOid() }])
 			_ => .Ok([])
 		}
 	}
 
-	fun DescribeSelectLocked(self, sel: SelectStmt) -> List[ResultColumn] ! DbError {
+	internal fun DescribeSelectLocked(self, sel: SelectStmt) -> List[storage.ResultColumn] ! storage.DbError {
 		let st = self.inner
 		if sel.fromTable.Len() == 0 {
-			let cols: List[ResultColumn] = []
+			let cols: List[storage.ResultColumn] = []
 			var i: I64 = 0
 			for i < sel.items.Len() {
-				cols.Push(ResultColumn{
+				cols.Push(storage.ResultColumn{
 					name: ExprDisplayName(sel.items[i], i)
 					sqlType: .Text
-					oid: SqlType.Text.PgOid()
+					oid: storage.SqlType.Text.PgOid()
 				})
 				i += 1
 			}
@@ -1508,9 +1536,9 @@ def Database {
 		}
 		let tbl = match (*st).tables.Get(sel.fromTable.ToAsciiLower()) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
 		}
-		let cols: List[ResultColumn] = []
+		let cols: List[storage.ResultColumn] = []
 		var i: I64 = 0
 		for i < sel.items.Len() {
 			match sel.items[i].expr {
@@ -1518,7 +1546,7 @@ def Database {
 					var ci: I64 = 0
 					for ci < tbl.columns.Len() {
 						let c = tbl.columns[ci]
-						cols.Push(ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+						cols.Push(storage.ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
 						ci += 1
 					}
 					var ji: I64 = 0
@@ -1527,7 +1555,7 @@ def Database {
 							var jc: I64 = 0
 							for jc < jt.columns.Len() {
 								let c = jt.columns[jc]
-								cols.Push(ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+								cols.Push(storage.ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
 								jc += 1
 							}
 						}
@@ -1539,15 +1567,15 @@ def Database {
 					let ty = if cIdx >= 0 {
 						tbl.columns[cIdx].sqlType
 					} else {
-						SqlType.Text
+						storage.SqlType.Text
 					}
-					cols.Push(ResultColumn{ name: ExprDisplayName(sel.items[i], i); sqlType: ty; oid: ty.PgOid() })
+					cols.Push(storage.ResultColumn{ name: ExprDisplayName(sel.items[i], i); sqlType: ty; oid: ty.PgOid() })
 				}
 				_ => {
-					cols.Push(ResultColumn{
+					cols.Push(storage.ResultColumn{
 						name: ExprDisplayName(sel.items[i], i)
 						sqlType: .Text
-						oid: SqlType.Text.PgOid()
+						oid: storage.SqlType.Text.PgOid()
 					})
 				}
 			}
@@ -1558,7 +1586,12 @@ def Database {
 
 	// --- Core Statement Execution (under lock) ---
 
-	fun ExecStmtLocked(self, stmt: Stmt, params: List[SqlValue], explicitTxId: I64) -> QueryResult ! DbError {
+	internal fun ExecStmtLocked(
+		self,
+		stmt: Stmt,
+		params: List[storage.SqlValue],
+		explicitTxId: I64,
+	) -> QueryResult ! storage.DbError {
 		match stmt {
 			.Begin => return .Ok(QueryResult.Command("BEGIN", 0))
 			.Commit => return .Ok(QueryResult.Command("COMMIT", 0))
@@ -1578,8 +1611,10 @@ def Database {
 					"UTF8"
 				}
 				return .Ok(QueryResult{
-					columns: [ResultColumn{ name: p; sqlType: .Text; oid: SqlType.Text.PgOid() }]
-					rows: [[SqlValue.Text(val)]]
+					columns: [
+						storage.ResultColumn{ name: p; sqlType: .Text; oid: storage.SqlType.Text.PgOid() },
+					]
+					rows: [[storage.SqlValue.Text(val)]]
 					commandTag: "SHOW"
 					rowsAffected: 1
 				})
@@ -1649,33 +1684,33 @@ def Database {
 
 	// --- DDL ---
 
-	fun ExecCreateTableLocked(
+	internal fun ExecCreateTableLocked(
 		self,
 		ifNotExists: Bool,
 		name: String,
-		cols: List[ColumnDef],
-		fks: List[ForeignKeyDef],
-	) -> QueryResult ! DbError {
+		cols: List[storage.ColumnDef],
+		fks: List[storage.ForeignKeyDef],
+	) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let tlo = name.ToAsciiLower()
 		if (*st).tables.Has(tlo) {
 			if ifNotExists {
 				return .Ok(QueryResult.Command("CREATE TABLE", 0))
 			}
-			return .Err(DbError.WithState(.Constraint, "42P07", "relation already exists: " + name))
+			return .Err(storage.DbError.WithState(.Constraint, "42P07", "relation already exists: " + name))
 		}
 		var pkIdx: I64 = -1
 		var i: I64 = 0
 		for i < cols.Len() {
 			if cols[i].primaryKey {
 				if pkIdx >= 0 {
-					return .Err(DbError.New(.Syntax, "multiple PRIMARY KEY columns not supported"))
+					return .Err(storage.DbError.New(.Syntax, "multiple PRIMARY KEY columns not supported"))
 				}
 				pkIdx = i
 			}
 			i += 1
 		}
-		let draftSchema = TableSchema{
+		let draftSchema = storage.TableSchema{
 			name: name
 			columns: cols
 			pkIndex: pkIdx
@@ -1688,7 +1723,7 @@ def Database {
 		for fi < fks.Len() {
 			let fk = fks[fi]
 			if draftSchema.FindColumn(fk.columnName) < 0 {
-				return .Err(DbError.WithState(.Semantic, "42703", "foreign key column does not exist: " + fk.columnName))
+				return .Err(storage.DbError.WithState(.Semantic, "42703", "foreign key column does not exist: " + fk.columnName))
 			}
 			let refLo = fk.refTable.ToAsciiLower()
 			let parentTbl = if refLo == tlo {
@@ -1696,12 +1731,16 @@ def Database {
 			} else {
 				match (*st).tables.Get(refLo) {
 					.Some(pt) => pt
-					.None => return .Err(DbError.WithState(.NotFound, "42P01", "referenced parent table does not exist: " + fk.refTable))
+					.None => return .Err(storage.DbError.WithState(
+						.NotFound,
+						"42P01",
+						"referenced parent table does not exist: " + fk.refTable,
+					))
 				}
 			}
 			let refColIdx = parentTbl.FindColumn(fk.refColumn)
 			if refColIdx < 0 {
-				return .Err(DbError.WithState(
+				return .Err(storage.DbError.WithState(
 					.Semantic,
 					"42703",
 					"referenced parent column does not exist: " + fk.refTable + "." + fk.refColumn,
@@ -1725,7 +1764,7 @@ def Database {
 					ii += 1
 				}
 				if !hasUniqIdx {
-					return .Err(DbError.WithState(
+					return .Err(storage.DbError.WithState(
 						.Constraint,
 						"42830",
 						"referenced column must have PRIMARY KEY or UNIQUE constraint: " +
@@ -1737,7 +1776,7 @@ def Database {
 		}
 
 		let rootId = try (*st).storage.CreateTree()
-		let schema = TableSchema{
+		let schema = storage.TableSchema{
 			name: name
 			columns: cols
 			pkIndex: pkIdx
@@ -1748,9 +1787,9 @@ def Database {
 		let txId = (*st).nextTxId
 		(*st).nextTxId += 1
 		let walBatch: List[List[U8]] = [
-			try EncodeWalAction(.TxBegin(txId)),
-			try EncodeWalAction(.CreateTable(txId, schema)),
-			try EncodeWalAction(.TxCommit(txId)),
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.CreateTable(txId, schema)),
+			try storage.EncodeWalAction(.TxCommit(txId)),
 		]
 		let lsn = try (*st).storage.AppendWalBatch(walBatch)
 		if lsn > (*st).checkpointLsn {
@@ -1766,14 +1805,14 @@ def Database {
 		.Ok(QueryResult.Command("CREATE TABLE", 0))
 	}
 
-	fun ExecDropTableLocked(self, ifExists: Bool, name: String) -> QueryResult ! DbError {
+	internal fun ExecDropTableLocked(self, ifExists: Bool, name: String) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let tlo = name.ToAsciiLower()
 		if !(*st).tables.Has(tlo) {
 			if ifExists {
 				return .Ok(QueryResult.Command("DROP TABLE", 0))
 			}
-			return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + name))
+			return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + name))
 		}
 		// Reject dropping a table still referenced by another table's FOREIGN KEY!
 		let tKeys = (*st).tables.Keys()
@@ -1785,7 +1824,7 @@ def Database {
 					var fi: I64 = 0
 					for fi < ct.foreignKeys.Len() {
 						if ct.foreignKeys[fi].refTable.ToAsciiLower() == tlo {
-							return .Err(DbError.WithState(
+							return .Err(storage.DbError.WithState(
 								.Constraint,
 								"2BP01",
 								"cannot drop table \"" + name + #"" because foreign key on ""# +
@@ -1801,9 +1840,9 @@ def Database {
 		let txId = (*st).nextTxId
 		(*st).nextTxId += 1
 		let walBatch: List[List[U8]] = [
-			try EncodeWalAction(.TxBegin(txId)),
-			try EncodeWalAction(.DropTable(txId, name)),
-			try EncodeWalAction(.TxCommit(txId)),
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.DropTable(txId, name)),
+			try storage.EncodeWalAction(.TxCommit(txId)),
 		]
 		_ = try (*st).storage.AppendWalBatch(walBatch)
 		(*st).obs.RecordWalCommit()
@@ -1823,12 +1862,12 @@ def Database {
 		.Ok(QueryResult.Command("DROP TABLE", 0))
 	}
 
-	fun ExecAlterTableLocked(self, tblName: String, action: AlterAction) -> QueryResult ! DbError {
+	internal fun ExecAlterTableLocked(self, tblName: String, action: AlterAction) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let tlo = tblName.ToAsciiLower()
 		let tbl = match (*st).tables.Get(tlo) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 		}
 		let txId = (*st).nextTxId
 		(*st).nextTxId += 1
@@ -1836,38 +1875,38 @@ def Database {
 		match action {
 			.AddColumn(newCol) => {
 				if tbl.FindColumn(newCol.name) >= 0 {
-					return .Err(DbError.WithState(.Constraint, "42701", "column already exists: " + newCol.name))
+					return .Err(storage.DbError.WithState(.Constraint, "42701", "column already exists: " + newCol.name))
 				}
 				if newCol.primaryKey {
-					return .Err(DbError.New(.Constraint, "ALTER TABLE ADD COLUMN cannot add PRIMARY KEY"))
+					return .Err(storage.DbError.New(.Constraint, "ALTER TABLE ADD COLUMN cannot add PRIMARY KEY"))
 				}
 				let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
 				var liveRows: I64 = 0
 				var pi: I64 = 0
 				for pi < pairs.Len() {
-					let vr = try DecodeVersionedRow(pairs[pi].value.AsSlice())
+					let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
 					if vr.xmax == 0 {
 						liveRows += 1
 					}
 					pi += 1
 				}
 				let fillVal = match newCol.defaultVal {
-					.Some(dv) => try CoerceValueToType(dv, newCol.sqlType)
-					.None => SqlValue.Null
+					.Some(dv) => try storage.CoerceValueToType(dv, newCol.sqlType)
+					.None => storage.SqlValue.Null
 				}
 				if newCol.notNull && fillVal.IsNull() && liveRows > 0 {
-					return .Err(DbError.WithState(
+					return .Err(storage.DbError.WithState(
 						.Constraint,
 						"23502",
 						"cannot add NOT NULL column \"" + newCol.name + "\" without DEFAULT to non-empty table",
 					))
 				}
 				if newCol.unique && !fillVal.IsNull() && liveRows > 1 {
-					return .Err(DbError.WithState(.Constraint, "23505", "cannot add UNIQUE column \"" + newCol.name +
+					return .Err(storage.DbError.WithState(.Constraint, "23505", "cannot add UNIQUE column \"" + newCol.name +
 						"\" with identical non-NULL DEFAULT across multiple rows"))
 				}
 
-				let newCols = List[ColumnDef].WithCapacity(tbl.columns.Len() + 1)
+				let newCols = List[storage.ColumnDef].WithCapacity(tbl.columns.Len() + 1)
 				var ci: I64 = 0
 				for ci < tbl.columns.Len() {
 					newCols.Push(tbl.columns[ci])
@@ -1878,24 +1917,24 @@ def Database {
 				newSchema.columns = newCols
 
 				let walBatch: List[List[U8]] = [
-					try EncodeWalAction(.TxBegin(txId)),
-					try EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, [])),
+					try storage.EncodeWalAction(.TxBegin(txId)),
+					try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, [])),
 				]
 				let rewritten: List[struct(List[U8], List[U8])] = []
 				pi = 0
 				for pi < pairs.Len() {
-					let vr = try DecodeVersionedRow(pairs[pi].value.AsSlice())
+					let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
 					if vr.xmax == 0 {
-						let nr = CloneRow(vr.values)
+						let nr = storage.CloneRow(vr.values)
 						nr.Push(fillVal.Clone())
-						let nvr = VersionedRow{ xmin: txId; xmax: 0; values: nr }
-						let nvrBytes = try EncodeVersionedRow(nvr)
-						walBatch.Push(try EncodeWalAction(.RowPut(txId, newSchema.name, pairs[pi].key, nvrBytes)))
+						let nvr = storage.VersionedRow{ xmin: txId; xmax: 0; values: nr }
+						let nvrBytes = try storage.EncodeVersionedRow(nvr)
+						walBatch.Push(try storage.EncodeWalAction(.RowPut(txId, newSchema.name, pairs[pi].key, nvrBytes)))
 						rewritten.Push(.(pairs[pi].key, nvrBytes))
 					}
 					pi += 1
 				}
-				walBatch.Push(try EncodeWalAction(.TxCommit(txId)))
+				walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
 				_ = try (*st).storage.AppendWalBatch(walBatch)
 				(*st).obs.RecordWalCommit()
 
@@ -1915,13 +1954,13 @@ def Database {
 			.DropColumn(colName) => {
 				let dropIdx = tbl.FindColumn(colName)
 				if dropIdx < 0 {
-					return .Err(DbError.WithState(.Semantic, "42703", "column does not exist: " + colName))
+					return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + colName))
 				}
 				if tbl.columns.Len() <= 1 {
-					return .Err(DbError.New(.Constraint, "cannot drop the only remaining column of table " + tbl.name))
+					return .Err(storage.DbError.New(.Constraint, "cannot drop the only remaining column of table " + tbl.name))
 				}
 				if dropIdx == tbl.pkIndex {
-					return .Err(DbError.WithState(.Constraint, "2BP01", "cannot drop PRIMARY KEY column: " + colName))
+					return .Err(storage.DbError.WithState(.Constraint, "2BP01", "cannot drop PRIMARY KEY column: " + colName))
 				}
 				let colLo = colName.ToAsciiLower()
 				// Reject if referenced by any index on this table!
@@ -1930,7 +1969,7 @@ def Database {
 				for ii < iks.Len() {
 					if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
 						if idx.tableName.ToAsciiLower() == tlo && idx.ReferencesColumn(colName) {
-							return .Err(DbError.WithState(
+							return .Err(storage.DbError.WithState(
 								.Constraint,
 								"2BP01",
 								"cannot drop column \"" + colName + #"" because index ""# +
@@ -1944,7 +1983,7 @@ def Database {
 				var fi: I64 = 0
 				for fi < tbl.foreignKeys.Len() {
 					if tbl.foreignKeys[fi].columnName.ToAsciiLower() == colLo {
-						return .Err(DbError.WithState(
+						return .Err(storage.DbError.WithState(
 							.Constraint,
 							"2BP01",
 							"cannot drop column \"" + colName + #"" because foreign key ""# +
@@ -1961,7 +2000,7 @@ def Database {
 						for ofi < other.foreignKeys.Len() {
 							let fk = other.foreignKeys[ofi]
 							if fk.refTable.ToAsciiLower() == tlo && fk.refColumn.ToAsciiLower() == colLo {
-								return .Err(DbError.WithState(.Constraint, "2BP01", "cannot drop column \"" + colName +
+								return .Err(storage.DbError.WithState(.Constraint, "2BP01", "cannot drop column \"" + colName +
 									#"" because foreign key on ""# + other.name + "\" references it"))
 							}
 							ofi += 1
@@ -1970,7 +2009,7 @@ def Database {
 					ti += 1
 				}
 
-				let newCols = List[ColumnDef].WithCapacity(tbl.columns.Len() - 1)
+				let newCols = List[storage.ColumnDef].WithCapacity(tbl.columns.Len() - 1)
 				var ci: I64 = 0
 				for ci < tbl.columns.Len() {
 					if ci != dropIdx {
@@ -1985,7 +2024,7 @@ def Database {
 				}
 
 				// Shift colIndices on all unaffected indexes attached to this table!
-				let updatedIdxs: List[IndexDef] = []
+				let updatedIdxs: List[storage.IndexDef] = []
 				ii = 0
 				for ii < iks.Len() {
 					if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
@@ -2011,15 +2050,15 @@ def Database {
 
 				let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
 				let walBatch: List[List[U8]] = [
-					try EncodeWalAction(.TxBegin(txId)),
-					try EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
+					try storage.EncodeWalAction(.TxBegin(txId)),
+					try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
 				]
 				let rewritten: List[struct(List[U8], List[U8])] = []
 				var pi: I64 = 0
 				for pi < pairs.Len() {
-					let vr = try DecodeVersionedRow(pairs[pi].value.AsSlice())
+					let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
 					if vr.xmax == 0 {
-						let nr = List[SqlValue].WithCapacity(newCols.Len())
+						let nr = List[storage.SqlValue].WithCapacity(newCols.Len())
 						var k: I64 = 0
 						for k < vr.values.Len() {
 							if k != dropIdx {
@@ -2027,13 +2066,13 @@ def Database {
 							}
 							k += 1
 						}
-						let nvrBytes = try EncodeVersionedRow(VersionedRow{ xmin: txId; xmax: 0; values: nr })
-						walBatch.Push(try EncodeWalAction(.RowPut(txId, newSchema.name, pairs[pi].key, nvrBytes)))
+						let nvrBytes = try storage.EncodeVersionedRow(storage.VersionedRow{ xmin: txId; xmax: 0; values: nr })
+						walBatch.Push(try storage.EncodeWalAction(.RowPut(txId, newSchema.name, pairs[pi].key, nvrBytes)))
 						rewritten.Push(.(pairs[pi].key, nvrBytes))
 					}
 					pi += 1
 				}
-				walBatch.Push(try EncodeWalAction(.TxCommit(txId)))
+				walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
 				_ = try (*st).storage.AppendWalBatch(walBatch)
 				(*st).obs.RecordWalCommit()
 
@@ -2058,10 +2097,10 @@ def Database {
 			.RenameColumn(oldCol, newCol) => {
 				let cIdx = tbl.FindColumn(oldCol)
 				if cIdx < 0 {
-					return .Err(DbError.WithState(.Semantic, "42703", "column does not exist: " + oldCol))
+					return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + oldCol))
 				}
 				if tbl.FindColumn(newCol) >= 0 {
-					return .Err(DbError.WithState(.Constraint, "42701", "column already exists: " + newCol))
+					return .Err(storage.DbError.WithState(.Constraint, "42701", "column already exists: " + newCol))
 				}
 				let oldLo = oldCol.ToAsciiLower()
 				var newSchema = tbl
@@ -2078,7 +2117,7 @@ def Database {
 					fi += 1
 				}
 				// Update attached indexes referencing oldCol.
-				let updatedIdxs: List[IndexDef] = []
+				let updatedIdxs: List[storage.IndexDef] = []
 				let iks = (*st).indexes.Keys()
 				var ii: I64 = 0
 				for ii < iks.Len() {
@@ -2107,10 +2146,10 @@ def Database {
 				}
 				// Update any child table FKs referencing (tbl.name, oldCol).
 				let walBatch: List[List[U8]] = [
-					try EncodeWalAction(.TxBegin(txId)),
-					try EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
+					try storage.EncodeWalAction(.TxBegin(txId)),
+					try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
 				]
-				let childUpdates: List[TableSchema] = []
+				let childUpdates: List[storage.TableSchema] = []
 				let tKeys = (*st).tables.Keys()
 				var ti: I64 = 0
 				for ti < tKeys.Len() {
@@ -2134,13 +2173,13 @@ def Database {
 								newSchema.foreignKeys = oCopy.foreignKeys
 							} else {
 								childUpdates.Push(oCopy)
-								walBatch.Push(try EncodeWalAction(.AlterTable(txId, oCopy.name, oCopy, [])))
+								walBatch.Push(try storage.EncodeWalAction(.AlterTable(txId, oCopy.name, oCopy, [])))
 							}
 						}
 					}
 					ti += 1
 				}
-				walBatch.Push(try EncodeWalAction(.TxCommit(txId)))
+				walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
 				_ = try (*st).storage.AppendWalBatch(walBatch)
 				(*st).obs.RecordWalCommit()
 
@@ -2165,7 +2204,7 @@ def Database {
 			.RenameTable(newName) => {
 				let newLo = newName.ToAsciiLower()
 				if (*st).tables.Has(newLo) {
-					return .Err(DbError.WithState(.Constraint, "42P07", "relation already exists: " + newName))
+					return .Err(storage.DbError.WithState(.Constraint, "42P07", "relation already exists: " + newName))
 				}
 				var newSchema = tbl
 				newSchema.name = newName
@@ -2180,7 +2219,7 @@ def Database {
 					sfi += 1
 				}
 				// Update indexes pointing to this table.
-				let updatedIdxs: List[IndexDef] = []
+				let updatedIdxs: List[storage.IndexDef] = []
 				let iks = (*st).indexes.Keys()
 				var ii: I64 = 0
 				for ii < iks.Len() {
@@ -2194,10 +2233,10 @@ def Database {
 					ii += 1
 				}
 				let walBatch: List[List[U8]] = [
-					try EncodeWalAction(.TxBegin(txId)),
-					try EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
+					try storage.EncodeWalAction(.TxBegin(txId)),
+					try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
 				]
-				let childUpdates: List[TableSchema] = []
+				let childUpdates: List[storage.TableSchema] = []
 				let tKeys = (*st).tables.Keys()
 				var ti: I64 = 0
 				for ti < tKeys.Len() {
@@ -2218,13 +2257,13 @@ def Database {
 							}
 							if changed {
 								childUpdates.Push(oCopy)
-								walBatch.Push(try EncodeWalAction(.AlterTable(txId, oCopy.name, oCopy, [])))
+								walBatch.Push(try storage.EncodeWalAction(.AlterTable(txId, oCopy.name, oCopy, [])))
 							}
 						}
 					}
 					ti += 1
 				}
-				walBatch.Push(try EncodeWalAction(.TxCommit(txId)))
+				walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
 				_ = try (*st).storage.AppendWalBatch(walBatch)
 				(*st).obs.RecordWalCommit()
 
@@ -2250,29 +2289,29 @@ def Database {
 		}
 	}
 
-	fun ExecCreateIndexLocked(
+	internal fun ExecCreateIndexLocked(
 		self,
 		ifNotExists: Bool,
 		unique: Bool,
 		idxName: String,
 		tblName: String,
 		colNames: List[String],
-	) -> QueryResult ! DbError {
+	) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let ilo = idxName.ToAsciiLower()
 		if (*st).indexes.Has(ilo) {
 			if ifNotExists {
 				return .Ok(QueryResult.Command("CREATE INDEX", 0))
 			}
-			return .Err(DbError.WithState(.Constraint, "42P07", "index already exists: " + idxName))
+			return .Err(storage.DbError.WithState(.Constraint, "42P07", "index already exists: " + idxName))
 		}
 		let tlo = tblName.ToAsciiLower()
 		let tbl = match (*st).tables.Get(tlo) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 		}
 		if colNames.Len() == 0 || colNames.Len() > 16 {
-			return .Err(DbError.New(.Syntax, "CREATE INDEX column count must be between 1 and 16"))
+			return .Err(storage.DbError.New(.Syntax, "CREATE INDEX column count must be between 1 and 16"))
 		}
 		let resolvedNames = List[String].WithCapacity(colNames.Len())
 		let resolvedIdxs = List[I64].WithCapacity(colNames.Len())
@@ -2280,7 +2319,7 @@ def Database {
 		for ci < colNames.Len() {
 			let colIdx = tbl.FindColumn(colNames[ci])
 			if colIdx < 0 {
-				return .Err(DbError.WithState(.Semantic, "42703", "column does not exist: " + colNames[ci]))
+				return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + colNames[ci]))
 			}
 			resolvedNames.Push(tbl.columns[colIdx].name)
 			resolvedIdxs.Push(colIdx)
@@ -2292,24 +2331,28 @@ def Database {
 		let seenUniq: Map[String, Bool] = [:]
 		var i: I64 = 0
 		for i < pairs.Len() {
-			let vr = try DecodeVersionedRow(pairs[i].value.AsSlice())
+			let vr = try storage.DecodeVersionedRow(pairs[i].value.AsSlice())
 			if vr.xmax == 0 {
 				let vals = ExtractIndexTuple(resolvedIdxs, vr.values)
 				if vals.Len() == resolvedIdxs.Len() {
 					if unique && AllValuesNonNull(vals) {
-						let vk = BytesToHexKey(EncodeCompositeOrderKey(vals).AsSlice())
+						let vk = storage.BytesToHexKey(storage.EncodeCompositeOrderKey(vals).AsSlice())
 						if seenUniq.Has(vk) {
-							return .Err(DbError.WithState(.Constraint, "23505", "duplicate key violates unique index " + idxName))
+							return .Err(storage.DbError.WithState(
+								.Constraint,
+								"23505",
+								"duplicate key violates unique index " + idxName,
+							))
 						}
 						seenUniq.Set(vk, true)
 					}
-					let sk = EncodeCompositeSecondaryIndexKey(vals, pairs[i].key.AsSlice())
+					let sk = storage.EncodeCompositeSecondaryIndexKey(vals, pairs[i].key.AsSlice())
 					rootId = try (*st).storage.Put(rootId, sk.AsSlice(), pairs[i].key.AsSlice())
 				}
 			}
 			i += 1
 		}
-		let idxDef = IndexDef{
+		let idxDef = storage.IndexDef{
 			name: idxName
 			tableName: tbl.name
 			columnName: resolvedNames[0]
@@ -2322,9 +2365,9 @@ def Database {
 		let txId = (*st).nextTxId
 		(*st).nextTxId += 1
 		let walBatch: List[List[U8]] = [
-			try EncodeWalAction(.TxBegin(txId)),
-			try EncodeWalAction(.CreateIndex(txId, idxDef)),
-			try EncodeWalAction(.TxCommit(txId)),
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.CreateIndex(txId, idxDef)),
+			try storage.EncodeWalAction(.TxCommit(txId)),
 		]
 		_ = try (*st).storage.AppendWalBatch(walBatch)
 		(*st).obs.RecordWalCommit()
@@ -2336,7 +2379,12 @@ def Database {
 
 	// --- Secondary & Composite Index Maintenance ---
 
-	fun InsertRowIntoIndexesLocked(self, tableLower: String, pkKey: Slice[U8], row: List[SqlValue]) -> Unit ! DbError {
+	internal fun InsertRowIntoIndexesLocked(
+		self,
+		tableLower: String,
+		pkKey: Slice[U8],
+		row: List[storage.SqlValue],
+	) -> Unit ! storage.DbError {
 		let st = self.inner
 		let iks = (*st).indexes.Keys()
 		var i: I64 = 0
@@ -2346,7 +2394,7 @@ def Database {
 					let idxs = idx.EffectiveColIndices()
 					let vals = ExtractIndexTuple(idxs, row)
 					if vals.Len() == idxs.Len() {
-						let sk = EncodeCompositeSecondaryIndexKey(vals, pkKey)
+						let sk = storage.EncodeCompositeSecondaryIndexKey(vals, pkKey)
 						var updated = idx
 						updated.rootPageId = try (*st).storage.Put(updated.rootPageId, sk.AsSlice(), pkKey)
 						(*st).indexes.Set(iks[i], updated)
@@ -2358,7 +2406,12 @@ def Database {
 		.Ok(.())
 	}
 
-	fun RemoveRowFromIndexesLocked(self, tableLower: String, pkKey: Slice[U8], row: List[SqlValue]) -> Unit ! DbError {
+	internal fun RemoveRowFromIndexesLocked(
+		self,
+		tableLower: String,
+		pkKey: Slice[U8],
+		row: List[storage.SqlValue],
+	) -> Unit ! storage.DbError {
 		let st = self.inner
 		let iks = (*st).indexes.Keys()
 		var i: I64 = 0
@@ -2368,7 +2421,7 @@ def Database {
 					let idxs = idx.EffectiveColIndices()
 					let vals = ExtractIndexTuple(idxs, row)
 					if vals.Len() == idxs.Len() {
-						let sk = EncodeCompositeSecondaryIndexKey(vals, pkKey)
+						let sk = storage.EncodeCompositeSecondaryIndexKey(vals, pkKey)
 						_ = try (*st).storage.Delete(idx.rootPageId, sk.AsSlice())
 					}
 				}
@@ -2380,14 +2433,14 @@ def Database {
 
 	// --- MVCC Visible Row Scanning ---
 
-	fun ResolveVisibleRowForKeyLocked(
+	internal fun ResolveVisibleRowForKeyLocked(
 		self,
 		tableLower: String,
-		tbl: TableSchema,
+		tbl: storage.TableSchema,
 		pkKey: Slice[U8],
 		pkHex: String,
-		txPtr: ^TxState,
-	) -> ?List[SqlValue] ! DbError {
+		txPtr: ^storage.TxState,
+	) -> ?List[storage.SqlValue] ! storage.DbError {
 		let st = self.inner
 		let rk = MakeRowKey(tableLower, pkHex)
 		// 1. Check transaction's own uncommitted staged writes first.
@@ -2400,7 +2453,7 @@ def Database {
 		let snap = (*txPtr).snapshot
 		// 2. Check latest version in the 4KB Slotted-Page B+Tree.
 		if let .Some(raw) = try (*st).storage.Get(tbl.rootPageId, pkKey) {
-			let vr = try DecodeVersionedRow(raw.AsSlice())
+			let vr = try storage.DecodeVersionedRow(raw.AsSlice())
 			if snap.IsVersionVisible(vr, (*st).committedTxs) {
 				return .Ok(.Some(vr.values))
 			}
@@ -2418,25 +2471,25 @@ def Database {
 		.Ok(.None)
 	}
 
-	fun ScanTableVisibleLocked(
+	internal fun ScanTableVisibleLocked(
 		self,
-		tbl: TableSchema,
+		tbl: storage.TableSchema,
 		plan: ScanPlan,
-		txPtr: ^TxState,
-	) -> List[struct(List[U8], List[SqlValue])] ! DbError {
+		txPtr: ^storage.TxState,
+	) -> List[struct(List[U8], List[storage.SqlValue])] ! storage.DbError {
 		let st = self.inner
 		let tlo = tbl.name.ToAsciiLower()
 		let snap = (*txPtr).snapshot
-		let out: List[struct(List[U8], List[SqlValue])] = []
+		let out: List[struct(List[U8], List[storage.SqlValue])] = []
 		let seenPk: Map[String, Bool] = [:]
 
 		if plan.isIndex && (*st).mvccHistory.Len() == 0 && (*txPtr).writes.Len() == 0 {
 			// Fast indexed B+Tree lookup / range scan (zero hex-key allocation on PK point lookup!).
 			if plan.isPrimary {
 				if let .Some(eqv) = plan.eqVal {
-					let k = EncodeOrderKey(eqv)
+					let k = storage.EncodeOrderKey(eqv)
 					if let .Some(raw) = try (*st).storage.Get(tbl.rootPageId, k.AsSlice()) {
-						let vr = try DecodeVersionedRow(raw.AsSlice())
+						let vr = try storage.DecodeVersionedRow(raw.AsSlice())
 						if snap.IsVersionVisible(vr, (*st).committedTxs) {
 							out.Push(.(k, vr.values))
 						}
@@ -2444,17 +2497,17 @@ def Database {
 					return .Ok(out)
 				}
 				let sk: ?List[U8] = match plan.lowVal {
-					.Some(v) => .Some(EncodeOrderKey(v))
+					.Some(v) => .Some(storage.EncodeOrderKey(v))
 					.None => .None
 				}
 				let ek: ?List[U8] = match plan.highVal {
-					.Some(v) => .Some(EncodeOrderKey(v))
+					.Some(v) => .Some(storage.EncodeOrderKey(v))
 					.None => .None
 				}
 				let pairs = try (*st).storage.RangeScan(tbl.rootPageId, sk, plan.lowInc, ek, plan.highInc)
 				var i: I64 = 0
 				for i < pairs.Len() {
-					let vr = try DecodeVersionedRow(pairs[i].value.AsSlice())
+					let vr = try storage.DecodeVersionedRow(pairs[i].value.AsSlice())
 					if snap.IsVersionVisible(vr, (*st).committedTxs) {
 						out.Push(.(pairs[i].key, vr.values))
 					}
@@ -2469,14 +2522,14 @@ def Database {
 			var ek: ?List[U8] = .None
 			var eInc = false
 			if plan.prefixVals.Len() > 0 {
-				let basePref = EncodeCompositeOrderKey(plan.prefixVals)
+				let basePref = storage.EncodeCompositeOrderKey(plan.prefixVals)
 				if let .Some(lv) = plan.lowVal {
 					let startBuf = List[U8].WithCapacity(basePref.Len() + 16)
 					startBuf.AppendSlice(basePref.AsSlice())
 					let tail = if plan.lowInc {
-						EncodeOrderKey(lv)
+						storage.EncodeOrderKey(lv)
 					} else {
-						EncodeOrderKeyPrefixEnd(lv)
+						storage.EncodeOrderKeyPrefixEnd(lv)
 					}
 					startBuf.AppendSlice(tail.AsSlice())
 					sk = .Some(startBuf)
@@ -2488,35 +2541,35 @@ def Database {
 					let endBuf = List[U8].WithCapacity(basePref.Len() + 16)
 					endBuf.AppendSlice(basePref.AsSlice())
 					let tail = if plan.highInc {
-						EncodeOrderKeyPrefixEnd(hv)
+						storage.EncodeOrderKeyPrefixEnd(hv)
 					} else {
-						EncodeOrderKey(hv)
+						storage.EncodeOrderKey(hv)
 					}
 					endBuf.AppendSlice(tail.AsSlice())
 					ek = .Some(endBuf)
 				} else {
-					ek = .Some(EncodeBytesPrefixEnd(basePref.AsSlice()))
+					ek = .Some(storage.EncodeBytesPrefixEnd(basePref.AsSlice()))
 				}
 				eInc = false
 			} else if let .Some(eqv) = plan.eqVal {
-				sk = .Some(EncodeOrderKey(eqv))
+				sk = .Some(storage.EncodeOrderKey(eqv))
 				sInc = true
-				ek = .Some(EncodeOrderKeyPrefixEnd(eqv))
+				ek = .Some(storage.EncodeOrderKeyPrefixEnd(eqv))
 				eInc = false
 			} else {
 				if let .Some(lv) = plan.lowVal {
 					sk = .Some(if plan.lowInc {
-						EncodeOrderKey(lv)
+						storage.EncodeOrderKey(lv)
 					} else {
-						EncodeOrderKeyPrefixEnd(lv)
+						storage.EncodeOrderKeyPrefixEnd(lv)
 					})
 					sInc = true
 				}
 				if let .Some(hv) = plan.highVal {
 					ek = .Some(if plan.highInc {
-						EncodeOrderKeyPrefixEnd(hv)
+						storage.EncodeOrderKeyPrefixEnd(hv)
 					} else {
-						EncodeOrderKey(hv)
+						storage.EncodeOrderKey(hv)
 					})
 					eInc = false
 				}
@@ -2525,7 +2578,7 @@ def Database {
 			var i: I64 = 0
 			for i < idxPairs.Len() {
 				let pkBytes = idxPairs[i].value
-				let pkHex = BytesToHexKey(pkBytes.AsSlice())
+				let pkHex = storage.BytesToHexKey(pkBytes.AsSlice())
 				if !seenPk.Has(pkHex) {
 					seenPk.Set(pkHex, true)
 					if let .Some(row) = try self.ResolveVisibleRowForKeyLocked(tlo, tbl, pkBytes.AsSlice(), pkHex, txPtr) {
@@ -2541,7 +2594,7 @@ def Database {
 		let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
 		var i: I64 = 0
 		for i < pairs.Len() {
-			let pkHex = BytesToHexKey(pairs[i].key.AsSlice())
+			let pkHex = storage.BytesToHexKey(pairs[i].key.AsSlice())
 			seenPk.Set(pkHex, true)
 			let rk = MakeRowKey(tlo, pkHex)
 			if let .Some(staged) = (*txPtr).writeMap.Get(rk) {
@@ -2552,7 +2605,7 @@ def Database {
 				i += 1
 				continue
 			}
-			let vr = try DecodeVersionedRow(pairs[i].value.AsSlice())
+			let vr = try storage.DecodeVersionedRow(pairs[i].value.AsSlice())
 			if snap.IsVersionVisible(vr, (*st).committedTxs) {
 				out.Push(.(pairs[i].key, vr.values))
 			} else if let .Some(hist) = (*st).mvccHistory.Get(rk) {
@@ -2614,12 +2667,17 @@ def Database {
 
 	// --- DML: INSERT / UPDATE / DELETE ---
 
-	fun CheckWriteConflictLocked(self, tableLower: String, pkHex: String, txPtr: ^TxState) -> Unit ! DbError {
+	internal fun CheckWriteConflictLocked(
+		self,
+		tableLower: String,
+		pkHex: String,
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
 		let st = self.inner
 		let rk = MakeRowKey(tableLower, pkHex)
 		if let .Some(lastTx) = (*st).lastWriteTx.Get(rk) {
 			if lastTx != (*txPtr).snapshot.txId && !(*txPtr).snapshot.IsTxVisible(lastTx, (*st).committedTxs) {
-				return .Err(DbError.WithState(
+				return .Err(storage.DbError.WithState(
 					.TxConflict,
 					"40001",
 					"could not serialize access due to concurrent update on " + tableLower,
@@ -2629,20 +2687,20 @@ def Database {
 		.Ok(.())
 	}
 
-	fun ValidateRowConstraintsLocked(
+	internal fun ValidateRowConstraintsLocked(
 		self,
-		tbl: TableSchema,
-		row: List[SqlValue],
+		tbl: storage.TableSchema,
+		row: List[storage.SqlValue],
 		excludePkHex: String,
-		txPtr: ^TxState,
-	) -> Unit ! DbError {
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
 		let st = self.inner
 		let tlo = tbl.name.ToAsciiLower()
 		var ci: I64 = 0
 		for ci < tbl.columns.Len() {
 			let col = tbl.columns[ci]
 			if col.notNull && row[ci].IsNull() {
-				return .Err(DbError.WithState(
+				return .Err(storage.DbError.WithState(
 					.Constraint,
 					"23502",
 					"null value in column \"" + col.name + "\" violates NOT NULL constraint",
@@ -2680,14 +2738,14 @@ def Database {
 			let existing = try self.ScanTableVisibleLocked(tbl, ScanPlan.Seq(tbl.rootPageId), txPtr)
 			var ei: I64 = 0
 			for ei < existing.Len() {
-				let exPkHex = BytesToHexKey(existing[ei].0.AsSlice())
+				let exPkHex = storage.BytesToHexKey(existing[ei].0.AsSlice())
 				if exPkHex != excludePkHex {
 					let exRow = existing[ei].1
 					var c: I64 = 0
 					for c < tbl.columns.Len() {
 						if tbl.columns[c].unique && !tbl.columns[c].primaryKey && !row[c].IsNull() {
-							if CompareSqlValues(exRow[c], row[c]) == 0 {
-								return .Err(DbError.WithState(
+							if storage.CompareSqlValues(exRow[c], row[c]) == 0 {
+								return .Err(storage.DbError.WithState(
 									.Constraint,
 									"23505",
 									"duplicate key value violates unique constraint on \"" + tbl.columns[c].name + "\"",
@@ -2710,14 +2768,14 @@ def Database {
 									var allEq = true
 									var k: I64 = 0
 									for k < cIdxs.Len() {
-										if CompareSqlValues(exVals[k], newVals[k]) != 0 {
+										if storage.CompareSqlValues(exVals[k], newVals[k]) != 0 {
 											allEq = false
 											break
 										}
 										k += 1
 									}
 									if allEq {
-										return .Err(DbError.WithState(
+										return .Err(storage.DbError.WithState(
 											.Constraint,
 											"23505",
 											"duplicate key value violates unique index \"" + idx.name + "\"",
@@ -2737,12 +2795,12 @@ def Database {
 		.Ok(.())
 	}
 
-	fun ValidateForeignKeysForRowLocked(
+	internal fun ValidateForeignKeysForRowLocked(
 		self,
-		tbl: TableSchema,
-		row: List[SqlValue],
-		txPtr: ^TxState,
-	) -> Unit ! DbError {
+		tbl: storage.TableSchema,
+		row: List[storage.SqlValue],
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
 		if tbl.foreignKeys.Len() == 0 {
 			return .Ok(.())
 		}
@@ -2754,7 +2812,7 @@ def Database {
 			if cIdx >= 0 && cIdx < row.Len() && !row[cIdx].IsNull() {
 				let parentTbl = match (*st).tables.Get(fk.refTable.ToAsciiLower()) {
 					.Some(pt) => pt
-					.None => return .Err(DbError.WithState(
+					.None => return .Err(storage.DbError.WithState(
 						.Constraint,
 						"23503",
 						"foreign key violation: parent table \"" + fk.refTable + "\" not found",
@@ -2762,26 +2820,26 @@ def Database {
 				}
 				let pIdx = parentTbl.FindColumn(fk.refColumn)
 				if pIdx < 0 {
-					return .Err(DbError.WithState(
+					return .Err(storage.DbError.WithState(
 						.Constraint,
 						"23503",
 						"foreign key violation: parent column \"" + fk.refColumn + "\" not found",
 					))
 				}
-				let targetVal = try CoerceValueToType(row[cIdx], parentTbl.columns[pIdx].sqlType)
+				let targetVal = try storage.CoerceValueToType(row[cIdx], parentTbl.columns[pIdx].sqlType)
 				let parentRows = try self.ScanTableVisibleLocked(parentTbl, ScanPlan.Seq(parentTbl.rootPageId), txPtr)
 				var found = false
 				var pi: I64 = 0
 				for pi < parentRows.Len() {
 					if pIdx < parentRows[pi].1.Len() && !parentRows[pi].1[pIdx].IsNull() &&
-							CompareSqlValues(parentRows[pi].1[pIdx], targetVal) == 0 {
+							storage.CompareSqlValues(parentRows[pi].1[pIdx], targetVal) == 0 {
 						found = true
 						break
 					}
 					pi += 1
 				}
 				if !found {
-					return .Err(DbError.WithState(.Constraint, "23503", "insert or update on table \"" + tbl.name +
+					return .Err(storage.DbError.WithState(.Constraint, "23503", "insert or update on table \"" + tbl.name +
 						#"" violates foreign key constraint ""# + fk.name + #"" referencing ""# +
 						fk.refTable + "(" + fk.refColumn + ")\""))
 				}
@@ -2791,13 +2849,13 @@ def Database {
 		.Ok(.())
 	}
 
-	fun CheckParentUpdateForeignKeysLocked(
+	internal fun CheckParentUpdateForeignKeysLocked(
 		self,
-		parentTbl: TableSchema,
-		oldRow: List[SqlValue],
-		newRow: List[SqlValue],
-		txPtr: ^TxState,
-	) -> Unit ! DbError {
+		parentTbl: storage.TableSchema,
+		oldRow: List[storage.SqlValue],
+		newRow: List[storage.SqlValue],
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
 		let st = self.inner
 		let parentLo = parentTbl.name.ToAsciiLower()
 		let tKeys = (*st).tables.Keys()
@@ -2811,7 +2869,7 @@ def Database {
 						let pIdx = parentTbl.FindColumn(fk.refColumn)
 						let cIdx = childTbl.FindColumn(fk.columnName)
 						if pIdx >= 0 && cIdx >= 0 &&
-								CompareSqlValues(oldRow[pIdx], newRow[pIdx]) != 0 &&
+								storage.CompareSqlValues(oldRow[pIdx], newRow[pIdx]) != 0 &&
 								!oldRow[pIdx].IsNull() {
 							let childRows = try self.ScanTableVisibleLocked(
 								childTbl,
@@ -2822,10 +2880,14 @@ def Database {
 							for cri < childRows.Len() {
 								if cIdx < childRows[cri].1.Len() &&
 										!childRows[cri].1[cIdx].IsNull() &&
-										CompareSqlValues(childRows[cri].1[cIdx], oldRow[pIdx]) == 0 {
-									return .Err(DbError.WithState(.Constraint, "23503", "update on table \"" + parentTbl.name +
-										#"" violates foreign key constraint ""# + fk.name +
-										#"" on table ""# + childTbl.name + "\""))
+										storage.CompareSqlValues(childRows[cri].1[cIdx], oldRow[pIdx]) == 0 {
+									return .Err(storage.DbError.WithState(
+										.Constraint,
+										"23503",
+										"update on table \"" + parentTbl.name +
+											#"" violates foreign key constraint ""# + fk.name +
+											#"" on table ""# + childTbl.name + "\"",
+									))
 								}
 								cri += 1
 							}
@@ -2839,15 +2901,15 @@ def Database {
 		.Ok(.())
 	}
 
-	fun EnforceParentDeleteForeignKeysLocked(
+	internal fun EnforceParentDeleteForeignKeysLocked(
 		self,
-		parentTbl: TableSchema,
-		oldRow: List[SqlValue],
-		txPtr: ^TxState,
+		parentTbl: storage.TableSchema,
+		oldRow: List[storage.SqlValue],
+		txPtr: ^storage.TxState,
 		depth: I64,
-	) -> Unit ! DbError {
+	) -> Unit ! storage.DbError {
 		if depth > MAX_FK_CASCADE_DEPTH {
-			return .Err(DbError.New(.DepthExceeded, "foreign key ON DELETE CASCADE depth exceeded (16)"))
+			return .Err(storage.DbError.New(.DepthExceeded, "foreign key ON DELETE CASCADE depth exceeded (16)"))
 		}
 		let st = self.inner
 		let parentLo = parentTbl.name.ToAsciiLower()
@@ -2873,11 +2935,11 @@ def Database {
 								let cPk = childRows[cri].0
 								let cRow = childRows[cri].1
 								if cIdx < cRow.Len() && !cRow[cIdx].IsNull() &&
-										CompareSqlValues(cRow[cIdx], oldRow[pIdx]) == 0 {
-									let cPkHex = BytesToHexKey(cPk.AsSlice())
+										storage.CompareSqlValues(cRow[cIdx], oldRow[pIdx]) == 0 {
+									let cPkHex = storage.BytesToHexKey(cPk.AsSlice())
 									match fk.onDelete {
 										.Restrict => {
-											return .Err(DbError.WithState(
+											return .Err(storage.DbError.WithState(
 												.Constraint,
 												"23503",
 												"delete on table \"" + parentTbl.name +
@@ -2888,7 +2950,7 @@ def Database {
 										.Cascade => {
 											try self.CheckWriteConflictLocked(childLo, cPkHex, txPtr)
 											// Stage child delete first to prevent infinite self-FK recursion.
-											Database.StageWrite(txPtr, StagedWrite{
+											Database.StageWrite(txPtr, storage.StagedWrite{
 												tableName: childLo
 												pkHex: cPkHex
 												pkBytes: cPk
@@ -2898,7 +2960,7 @@ def Database {
 										}
 										.SetNull => {
 											if childTbl.columns[cIdx].notNull || cIdx == childTbl.pkIndex {
-												return .Err(DbError.WithState(
+												return .Err(storage.DbError.WithState(
 													.Constraint,
 													"23502",
 													"ON DELETE SET NULL failed: column \"" +
@@ -2906,10 +2968,10 @@ def Database {
 												))
 											}
 											try self.CheckWriteConflictLocked(childLo, cPkHex, txPtr)
-											let updatedChild = CloneRow(cRow)
+											let updatedChild = storage.CloneRow(cRow)
 											updatedChild[cIdx] = .Null
 											try self.ValidateRowConstraintsLocked(childTbl, updatedChild, cPkHex, txPtr)
-											Database.StageWrite(txPtr, StagedWrite{
+											Database.StageWrite(txPtr, storage.StagedWrite{
 												tableName: childLo
 												pkHex: cPkHex
 												pkBytes: cPk
@@ -2932,28 +2994,28 @@ def Database {
 
 	// --- Subquery Materialization (`WHERE col [NOT] IN (SELECT ...)` & Scalar `= (SELECT ...)`) ---
 
-	fun ResolveSubqueriesInExprLocked(
+	internal fun ResolveSubqueriesInExprLocked(
 		self,
 		expr: Expr,
-		params: List[SqlValue],
+		params: List[storage.SqlValue],
 		txId: I64,
 		subDepth: I64,
-	) -> Expr ! DbError {
+	) -> Expr ! storage.DbError {
 		match expr {
 			.ScalarSubquery(subPtr) => {
 				if subDepth >= MAX_SUBQUERY_DEPTH {
-					return .Err(DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+					return .Err(storage.DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
 				}
 				let res = try self.ExecSelectLocked(*subPtr, params, txId, subDepth + 1)
 				if res.columns.Len() != 1 {
-					return .Err(DbError.WithState(.Syntax, "42601", "subquery must return only one column"))
+					return .Err(storage.DbError.WithState(.Syntax, "42601", "subquery must return only one column"))
 				}
 				if res.rows.Len() == 0 {
 					.Ok(.Literal(.Null))
 				} else if res.rows.Len() == 1 {
 					.Ok(.Literal(res.rows[0][0].Clone()))
 				} else {
-					.Err(DbError.WithState(
+					.Err(storage.DbError.WithState(
 						.Constraint,
 						"21000",
 						"more than one row returned by a subquery used as an expression",
@@ -2962,12 +3024,12 @@ def Database {
 			}
 			.InSubquery(lhsPtr, subPtr, negated) => {
 				if subDepth >= MAX_SUBQUERY_DEPTH {
-					return .Err(DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+					return .Err(storage.DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
 				}
 				let newLhs = try self.ResolveSubqueriesInExprLocked(*lhsPtr, params, txId, subDepth)
 				let res = try self.ExecSelectLocked(*subPtr, params, txId, subDepth + 1)
 				if res.columns.Len() != 1 {
-					return .Err(DbError.WithState(.Syntax, "42601", "IN subquery must return only one column"))
+					return .Err(storage.DbError.WithState(.Syntax, "42601", "IN subquery must return only one column"))
 				}
 				let items = List[Expr].WithCapacity(res.rows.Len())
 				var i: I64 = 0
@@ -3019,7 +3081,7 @@ def Database {
 		}
 	}
 
-	fun StageWrite(txPtr: ^TxState, w: StagedWrite) {
+	internal fun StageWrite(txPtr: ^storage.TxState, w: storage.StagedWrite) {
 		let rk = MakeRowKey(w.tableName, w.pkHex)
 		(*txPtr).writeMap.Set(rk, w)
 		// Replace existing entry in `writes` if same key staged twice in one tx.
@@ -3034,23 +3096,23 @@ def Database {
 		(*txPtr).writes.Push(w)
 	}
 
-	fun ExecInsertLocked(
+	internal fun ExecInsertLocked(
 		self,
 		tblName: String,
 		colNames: List[String],
 		valueRows: List[List[Expr]],
-		params: List[SqlValue],
+		params: List[storage.SqlValue],
 		txId: I64,
-	) -> QueryResult ! DbError {
+	) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let tlo = tblName.ToAsciiLower()
 		var tbl = match (*st).tables.Get(tlo) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 		}
 		let txPtr = match (*st).activeTxs.Get(txId) {
 			.Some(p) => p
-			.None => return .Err(DbError.New(.Internal, "missing tx state"))
+			.None => return .Err(storage.DbError.New(.Internal, "missing tx state"))
 		}
 
 		// Map target columns.
@@ -3066,7 +3128,7 @@ def Database {
 			for i < colNames.Len() {
 				let idx = tbl.FindColumn(colNames[i])
 				if idx < 0 {
-					return .Err(DbError.WithState(.Semantic, "42703", "column does not exist: " + colNames[i]))
+					return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + colNames[i]))
 				}
 				colMap.Push(idx)
 				i += 1
@@ -3078,14 +3140,14 @@ def Database {
 		for ri < valueRows.Len() {
 			let exprs = valueRows[ri]
 			if exprs.Len() != colMap.Len() {
-				return .Err(DbError.New(.Syntax, "INSERT value count does not match column count"))
+				return .Err(storage.DbError.New(.Syntax, "INSERT value count does not match column count"))
 			}
-			let row = List[SqlValue].WithCapacity(tbl.columns.Len())
+			let row = List[storage.SqlValue].WithCapacity(tbl.columns.Len())
 			var ci: I64 = 0
 			for ci < tbl.columns.Len() {
 				let defv = match tbl.columns[ci].defaultVal {
 					.Some(dv) => dv.Clone()
-					.None => SqlValue.Null
+					.None => storage.SqlValue.Null
 				}
 				row.Push(defv)
 				ci += 1
@@ -3094,29 +3156,33 @@ def Database {
 			for ei < exprs.Len() {
 				let rawVal = try EvalExpr(exprs[ei], .None, params)
 				let targetCol = colMap[ei]
-				row[targetCol] = try CoerceValueToType(rawVal, tbl.columns[targetCol].sqlType)
+				row[targetCol] = try storage.CoerceValueToType(rawVal, tbl.columns[targetCol].sqlType)
 				ei += 1
 			}
 			let pkBytes = if tbl.pkIndex >= 0 {
 				if row[tbl.pkIndex].IsNull() {
-					return .Err(DbError.WithState(.Constraint, "23502", "PRIMARY KEY cannot be NULL"))
+					return .Err(storage.DbError.WithState(.Constraint, "23502", "PRIMARY KEY cannot be NULL"))
 				}
-				EncodeOrderKey(row[tbl.pkIndex])
+				storage.EncodeOrderKey(row[tbl.pkIndex])
 			} else {
 				let rid = tbl.nextRowId
 				tbl.nextRowId += 1
 				(*st).tables.Set(tlo, tbl)
-				EncodeOrderKey(.Int(rid))
+				storage.EncodeOrderKey(.Int(rid))
 			}
-			let pkHex = BytesToHexKey(pkBytes.AsSlice())
+			let pkHex = storage.BytesToHexKey(pkBytes.AsSlice())
 			try self.CheckWriteConflictLocked(tlo, pkHex, txPtr)
 			if tbl.pkIndex >= 0 {
 				if let .Some(_) = try self.ResolveVisibleRowForKeyLocked(tlo, tbl, pkBytes.AsSlice(), pkHex, txPtr) {
-					return .Err(DbError.WithState(.Constraint, "23505", "duplicate key value violates primary key constraint"))
+					return .Err(storage.DbError.WithState(
+						.Constraint,
+						"23505",
+						"duplicate key value violates primary key constraint",
+					))
 				}
 			}
 			try self.ValidateRowConstraintsLocked(tbl, row, "", txPtr)
-			Database.StageWrite(txPtr, StagedWrite{
+			Database.StageWrite(txPtr, storage.StagedWrite{
 				tableName: tlo
 				pkHex: pkHex
 				pkBytes: pkBytes
@@ -3128,23 +3194,23 @@ def Database {
 		.Ok(QueryResult.Command("INSERT 0 " + inserted.ToString(), inserted))
 	}
 
-	fun ExecUpdateLocked(
+	internal fun ExecUpdateLocked(
 		self,
 		tblName: String,
 		assigns: List[Assignment],
 		whereExpr: ?Expr,
-		params: List[SqlValue],
+		params: List[storage.SqlValue],
 		txId: I64,
-	) -> QueryResult ! DbError {
+	) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let tlo = tblName.ToAsciiLower()
 		let tbl = match (*st).tables.Get(tlo) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 		}
 		let txPtr = match (*st).activeTxs.Get(txId) {
 			.Some(p) => p
-			.None => return .Err(DbError.New(.Internal, "missing tx state"))
+			.None => return .Err(storage.DbError.New(.Internal, "missing tx state"))
 		}
 
 		let resolvedWhere: ?Expr = match whereExpr {
@@ -3155,7 +3221,7 @@ def Database {
 		let rows = try self.ScanTableVisibleLocked(tbl, plan, txPtr)
 		let aliases = List[String].WithCapacity(tbl.columns.Len())
 		let cnames = List[String].WithCapacity(tbl.columns.Len())
-		let ctypes = List[SqlType].WithCapacity(tbl.columns.Len())
+		let ctypes = List[storage.SqlType].WithCapacity(tbl.columns.Len())
 		var ci: I64 = 0
 		for ci < tbl.columns.Len() {
 			aliases.Push(tlo)
@@ -3181,41 +3247,41 @@ def Database {
 				keep = !cond.IsNull() && ValueIsTruthy(cond)
 			}
 			if keep {
-				let oldPkHex = BytesToHexKey(oldPk.AsSlice())
+				let oldPkHex = storage.BytesToHexKey(oldPk.AsSlice())
 				try self.CheckWriteConflictLocked(tlo, oldPkHex, txPtr)
-				let newRow = CloneRow(oldRow)
+				let newRow = storage.CloneRow(oldRow)
 				var ai: I64 = 0
 				for ai < assigns.Len() {
 					let cIdx = tbl.FindColumn(assigns[ai].colName)
 					if cIdx < 0 {
-						return .Err(DbError.WithState(.Semantic, "42703", "column does not exist: " + assigns[ai].colName))
+						return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + assigns[ai].colName))
 					}
 					let resolvedValExpr = try self.ResolveSubqueriesInExprLocked(assigns[ai].value, params, txId, 0)
 					let val = try EvalExpr(resolvedValExpr, .Some(scope), params)
-					newRow[cIdx] = try CoerceValueToType(val, tbl.columns[cIdx].sqlType)
+					newRow[cIdx] = try storage.CoerceValueToType(val, tbl.columns[cIdx].sqlType)
 					ai += 1
 				}
 				try self.ValidateRowConstraintsLocked(tbl, newRow, oldPkHex, txPtr)
 				try self.CheckParentUpdateForeignKeysLocked(tbl, oldRow, newRow, txPtr)
 				let newPk = if tbl.pkIndex >= 0 {
-					EncodeOrderKey(newRow[tbl.pkIndex])
+					storage.EncodeOrderKey(newRow[tbl.pkIndex])
 				} else {
 					oldPk
 				}
-				let newPkHex = BytesToHexKey(newPk.AsSlice())
+				let newPkHex = storage.BytesToHexKey(newPk.AsSlice())
 				if newPkHex != oldPkHex {
 					try self.CheckWriteConflictLocked(tlo, newPkHex, txPtr)
 					if let .Some(_) = try self.ResolveVisibleRowForKeyLocked(tlo, tbl, newPk.AsSlice(), newPkHex, txPtr) {
-						return .Err(DbError.WithState(.Constraint, "23505", "duplicate key violates primary key"))
+						return .Err(storage.DbError.WithState(.Constraint, "23505", "duplicate key violates primary key"))
 					}
-					Database.StageWrite(txPtr, StagedWrite{
+					Database.StageWrite(txPtr, storage.StagedWrite{
 						tableName: tlo
 						pkHex: oldPkHex
 						pkBytes: oldPk
 						kind: .Delete
 					})
 				}
-				Database.StageWrite(txPtr, StagedWrite{
+				Database.StageWrite(txPtr, storage.StagedWrite{
 					tableName: tlo
 					pkHex: newPkHex
 					pkBytes: newPk
@@ -3228,22 +3294,22 @@ def Database {
 		.Ok(QueryResult.Command("UPDATE " + updated.ToString(), updated))
 	}
 
-	fun ExecDeleteLocked(
+	internal fun ExecDeleteLocked(
 		self,
 		tblName: String,
 		whereExpr: ?Expr,
-		params: List[SqlValue],
+		params: List[storage.SqlValue],
 		txId: I64,
-	) -> QueryResult ! DbError {
+	) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let tlo = tblName.ToAsciiLower()
 		let tbl = match (*st).tables.Get(tlo) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 		}
 		let txPtr = match (*st).activeTxs.Get(txId) {
 			.Some(p) => p
-			.None => return .Err(DbError.New(.Internal, "missing tx state"))
+			.None => return .Err(storage.DbError.New(.Internal, "missing tx state"))
 		}
 
 		let resolvedWhere: ?Expr = match whereExpr {
@@ -3254,7 +3320,7 @@ def Database {
 		let rows = try self.ScanTableVisibleLocked(tbl, plan, txPtr)
 		let aliases = List[String].WithCapacity(tbl.columns.Len())
 		let cnames = List[String].WithCapacity(tbl.columns.Len())
-		let ctypes = List[SqlType].WithCapacity(tbl.columns.Len())
+		let ctypes = List[storage.SqlType].WithCapacity(tbl.columns.Len())
 		var ci: I64 = 0
 		for ci < tbl.columns.Len() {
 			aliases.Push(tlo)
@@ -3280,10 +3346,10 @@ def Database {
 				keep = !cond.IsNull() && ValueIsTruthy(cond)
 			}
 			if keep {
-				let pkHex = BytesToHexKey(oldPk.AsSlice())
+				let pkHex = storage.BytesToHexKey(oldPk.AsSlice())
 				try self.CheckWriteConflictLocked(tlo, pkHex, txPtr)
 				try self.EnforceParentDeleteForeignKeysLocked(tbl, oldRow, txPtr, 0)
-				Database.StageWrite(txPtr, StagedWrite{
+				Database.StageWrite(txPtr, storage.StagedWrite{
 					tableName: tlo
 					pkHex: pkHex
 					pkBytes: oldPk
@@ -3298,13 +3364,13 @@ def Database {
 
 	// --- SELECT Volcano Execution (Scan -> Join -> Filter -> Group/Having -> Project -> Distinct -> Sort -> Limit) ---
 
-	fun ExecSelectLocked(
+	internal fun ExecSelectLocked(
 		self,
 		sel0: SelectStmt,
-		params: List[SqlValue],
+		params: List[storage.SqlValue],
 		txId: I64,
 		subDepth: I64,
-	) -> QueryResult ! DbError {
+	) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		// Materialize any IN/NOT IN or scalar subqueries within the same MVCC snapshot!
 		let resolvedItems = List[SelectItem].WithCapacity(sel0.items.Len())
@@ -3338,13 +3404,13 @@ def Database {
 		}
 		// Constant SELECT without FROM (e.g. `SELECT 1`, `SELECT $1 + $2`).
 		if sel.fromTable.Len() == 0 {
-			let cols: List[ResultColumn] = []
-			let row: List[SqlValue] = []
+			let cols: List[storage.ResultColumn] = []
+			let row: List[storage.SqlValue] = []
 			var i: I64 = 0
 			for i < sel.items.Len() {
 				let v = try EvalExpr(sel.items[i].expr, .None, params)
 				let ty = v.SqlTypeOf()
-				cols.Push(ResultColumn{ name: ExprDisplayName(sel.items[i], i); sqlType: ty; oid: ty.PgOid() })
+				cols.Push(storage.ResultColumn{ name: ExprDisplayName(sel.items[i], i); sqlType: ty; oid: ty.PgOid() })
 				row.Push(v)
 				i += 1
 			}
@@ -3358,11 +3424,11 @@ def Database {
 
 		let txPtr = match (*st).activeTxs.Get(txId) {
 			.Some(p) => p
-			.None => return .Err(DbError.New(.Internal, "missing tx state"))
+			.None => return .Err(storage.DbError.New(.Internal, "missing tx state"))
 		}
 		let baseTbl = match (*st).tables.Get(sel.fromTable.ToAsciiLower()) {
 			.Some(t) => t
-			.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
 		}
 		let baseAlias = if sel.fromAlias.Len() > 0 {
 			sel.fromAlias.ToAsciiLower()
@@ -3381,7 +3447,7 @@ def Database {
 		var scopeAliases = List[String].WithCapacity(baseTbl.columns.Len())
 		var scopeCols = List[String].WithCapacity(baseTbl.columns.Len())
 		var scopeOrigCols = List[String].WithCapacity(baseTbl.columns.Len())
-		var scopeTypes = List[SqlType].WithCapacity(baseTbl.columns.Len())
+		var scopeTypes = List[storage.SqlType].WithCapacity(baseTbl.columns.Len())
 		var bi: I64 = 0
 		for bi < baseTbl.columns.Len() {
 			scopeAliases.Push(baseAlias)
@@ -3409,7 +3475,7 @@ def Database {
 			let jc = sel.joins[ji]
 			let rightTbl = match (*st).tables.Get(jc.tableName.ToAsciiLower()) {
 				.Some(t) => t
-				.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + jc.tableName))
+				.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + jc.tableName))
 			}
 			let rightAlias = if jc.alias.Len() > 0 {
 				jc.alias.ToAsciiLower()
@@ -3421,7 +3487,7 @@ def Database {
 			let nextAliases = List[String].WithCapacity(scopeAliases.Len() + rightTbl.columns.Len())
 			let nextCols = List[String].WithCapacity(scopeCols.Len() + rightTbl.columns.Len())
 			let nextOrigCols = List[String].WithCapacity(scopeOrigCols.Len() + rightTbl.columns.Len())
-			let nextTypes = List[SqlType].WithCapacity(scopeTypes.Len() + rightTbl.columns.Len())
+			let nextTypes = List[storage.SqlType].WithCapacity(scopeTypes.Len() + rightTbl.columns.Len())
 			var k: I64 = 0
 			for k < scopeAliases.Len() {
 				nextAliases.Push(scopeAliases[k])
@@ -3446,7 +3512,7 @@ def Database {
 				var matchedAny = false
 				var ri: I64 = 0
 				for ri < rightRows.Len() {
-					let merged = List[SqlValue].WithCapacity(lw.values.Len() + rightRows[ri].1.Len())
+					let merged = List[storage.SqlValue].WithCapacity(lw.values.Len() + rightRows[ri].1.Len())
 					var a: I64 = 0
 					for a < lw.values.Len() {
 						merged.Push(lw.values[a])
@@ -3471,7 +3537,7 @@ def Database {
 					ri += 1
 				}
 				if !matchedAny && jc.kind as I64 == JoinKind.Left as I64 {
-					let merged = List[SqlValue].WithCapacity(lw.values.Len() + rightTbl.columns.Len())
+					let merged = List[storage.SqlValue].WithCapacity(lw.values.Len() + rightTbl.columns.Len())
 					var a: I64 = 0
 					for a < lw.values.Len() {
 						merged.Push(lw.values[a])
@@ -3531,9 +3597,9 @@ def Database {
 			}
 		}
 
-		let resultCols: List[ResultColumn] = []
-		var outRows: List[List[SqlValue]] = []
-		var sortKeysList: List[List[SqlValue]] = []
+		let resultCols: List[storage.ResultColumn] = []
+		var outRows: List[List[storage.SqlValue]] = []
+		var sortKeysList: List[List[storage.SqlValue]] = []
 
 		if hasAgg {
 			// Hash aggregation.
@@ -3549,10 +3615,10 @@ def Database {
 					var gi: I64 = 0
 					for gi < sel.groupBy.Len() {
 						let gv = try EvalExpr(sel.groupBy[gi], .Some(filtered[fi]), params)
-						EncodeOrderKeyInto(gkBuf, gv)
+						storage.EncodeOrderKeyInto(gkBuf, gv)
 						gi += 1
 					}
-					let gk = BytesToHexKey(gkBuf.AsSlice())
+					let gk = storage.BytesToHexKey(gkBuf.AsSlice())
 					if let .Some(bucket) = groupMap.Get(gk) {
 						bucket.Push(filtered[fi])
 					} else {
@@ -3565,10 +3631,10 @@ def Database {
 
 			var ii: I64 = 0
 			for ii < sel.items.Len() {
-				resultCols.Push(ResultColumn{
+				resultCols.Push(storage.ResultColumn{
 					name: ExprDisplayName(sel.items[ii], ii)
 					sqlType: .Text
-					oid: SqlType.Text.PgOid()
+					oid: storage.SqlType.Text.PgOid()
 				})
 				ii += 1
 			}
@@ -3583,18 +3649,18 @@ def Database {
 							continue
 						}
 					}
-					let row = List[SqlValue].WithCapacity(sel.items.Len())
+					let row = List[storage.SqlValue].WithCapacity(sel.items.Len())
 					var si: I64 = 0
 					for si < sel.items.Len() {
 						let v = try EvalAggregateExpr(sel.items[si].expr, gRows, params)
 						if outRows.Len() == 0 && !v.IsNull() {
 							let ty = v.SqlTypeOf()
-							resultCols[si] = ResultColumn{ name: resultCols[si].name; sqlType: ty; oid: ty.PgOid() }
+							resultCols[si] = storage.ResultColumn{ name: resultCols[si].name; sqlType: ty; oid: ty.PgOid() }
 						}
 						row.Push(v)
 						si += 1
 					}
-					let skeys = List[SqlValue].WithCapacity(sel.orderBy.Len())
+					let skeys = List[storage.SqlValue].WithCapacity(sel.orderBy.Len())
 					var oi: I64 = 0
 					for oi < sel.orderBy.Len() {
 						let obExpr = sel.orderBy[oi].expr
@@ -3641,7 +3707,7 @@ def Database {
 									expr: .Column(scopeAliases[sc], scopeOrigCols[sc])
 									alias: scopeOrigCols[sc]
 								})
-								resultCols.Push(ResultColumn{
+								resultCols.Push(storage.ResultColumn{
 									name: scopeOrigCols[sc]
 									sqlType: scopeTypes[sc]
 									oid: scopeTypes[sc].PgOid()
@@ -3652,7 +3718,7 @@ def Database {
 					}
 					_ => {
 						expandedItems.Push(sel.items[ii])
-						var ty = SqlType.Text
+						var ty = storage.SqlType.Text
 						match sel.items[ii].expr {
 							.Column(ta, cn) => {
 								let cLo = cn.ToAsciiLower()
@@ -3668,7 +3734,7 @@ def Database {
 							}
 							_ => {}
 						}
-						resultCols.Push(ResultColumn{
+						resultCols.Push(storage.ResultColumn{
 							name: ExprDisplayName(sel.items[ii], ii)
 							sqlType: ty
 							oid: ty.PgOid()
@@ -3681,20 +3747,20 @@ def Database {
 			var fi: I64 = 0
 			for fi < filtered.Len() {
 				let sc = filtered[fi]
-				let row = List[SqlValue].WithCapacity(expandedItems.Len())
+				let row = List[storage.SqlValue].WithCapacity(expandedItems.Len())
 				var ei: I64 = 0
 				for ei < expandedItems.Len() {
 					let v = try EvalExpr(expandedItems[ei].expr, .Some(sc), params)
 					if outRows.Len() == 0 && !v.IsNull() && resultCols[ei].sqlType == .Text {
 						let ty = v.SqlTypeOf()
 						if ty != .Text {
-							resultCols[ei] = ResultColumn{ name: resultCols[ei].name; sqlType: ty; oid: ty.PgOid() }
+							resultCols[ei] = storage.ResultColumn{ name: resultCols[ei].name; sqlType: ty; oid: ty.PgOid() }
 						}
 					}
 					row.Push(v)
 					ei += 1
 				}
-				let skeys = List[SqlValue].WithCapacity(sel.orderBy.Len())
+				let skeys = List[storage.SqlValue].WithCapacity(sel.orderBy.Len())
 				var oi: I64 = 0
 				for oi < sel.orderBy.Len() {
 					let obExpr = sel.orderBy[oi].expr
@@ -3729,18 +3795,18 @@ def Database {
 
 		// DISTINCT deduplication.
 		if sel.distinct {
-			let dedupRows: List[List[SqlValue]] = []
-			let dedupKeys: List[List[SqlValue]] = []
+			let dedupRows: List[List[storage.SqlValue]] = []
+			let dedupKeys: List[List[storage.SqlValue]] = []
 			let seen: Map[String, Bool] = [:]
 			var i: I64 = 0
 			for i < outRows.Len() {
 				let kb = List[U8].WithCapacity(32)
 				var c: I64 = 0
 				for c < outRows[i].Len() {
-					EncodeOrderKeyInto(kb, outRows[i][c])
+					storage.EncodeOrderKeyInto(kb, outRows[i][c])
 					c += 1
 				}
-				let kh = BytesToHexKey(kb.AsSlice())
+				let kh = storage.BytesToHexKey(kb.AsSlice())
 				if !seen.Has(kh) {
 					seen.Set(kh, true)
 					dedupRows.Push(outRows[i])
@@ -3763,11 +3829,11 @@ def Database {
 			let v = try EvalExpr(oe, .None, params)
 			match v.AsInt() {
 				.Some(n) => if n < 0 {
-					return .Err(DbError.New(.Semantic, "OFFSET must not be negative"))
+					return .Err(storage.DbError.New(.Semantic, "OFFSET must not be negative"))
 				} else {
 					offsetVal = n
 				}
-				.None => return .Err(DbError.New(.Semantic, "OFFSET must evaluate to integer"))
+				.None => return .Err(storage.DbError.New(.Semantic, "OFFSET must evaluate to integer"))
 			}
 		}
 		var limitVal: I64 = outRows.Len()
@@ -3775,15 +3841,15 @@ def Database {
 			let v = try EvalExpr(le, .None, params)
 			match v.AsInt() {
 				.Some(n) => if n < 0 {
-					return .Err(DbError.New(.Semantic, "LIMIT must not be negative"))
+					return .Err(storage.DbError.New(.Semantic, "LIMIT must not be negative"))
 				} else {
 					limitVal = n
 				}
-				.None => return .Err(DbError.New(.Semantic, "LIMIT must evaluate to integer"))
+				.None => return .Err(storage.DbError.New(.Semantic, "LIMIT must evaluate to integer"))
 			}
 		}
 		if offsetVal > 0 || limitVal < outRows.Len() {
-			let sliced: List[List[SqlValue]] = []
+			let sliced: List[List[storage.SqlValue]] = []
 			var idx = offsetVal
 			var taken: I64 = 0
 			for idx < outRows.Len() && taken < limitVal {
@@ -3804,7 +3870,7 @@ def Database {
 
 	// --- EXPLAIN Physical Plan Generator ---
 
-	fun ExecExplainLocked(self, inner: Stmt, params: List[SqlValue]) -> QueryResult ! DbError {
+	internal fun ExecExplainLocked(self, inner: Stmt, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
 		let st = self.inner
 		let lines: List[String] = []
 		match inner {
@@ -3814,7 +3880,7 @@ def Database {
 				} else {
 					let tbl = match (*st).tables.Get(sel.fromTable.ToAsciiLower()) {
 						.Some(t) => t
-						.None => return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
+						.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
 					}
 					let baseAlias = if sel.fromAlias.Len() > 0 {
 						sel.fromAlias
@@ -3882,7 +3948,7 @@ def Database {
 						lines.Push("  -> SeqScan on " + tbl.name)
 					}
 				} else {
-					return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+					return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 				}
 			}
 			.Delete(tblName, whereExpr) => {
@@ -3895,19 +3961,25 @@ def Database {
 						lines.Push("  -> SeqScan on " + tbl.name)
 					}
 				} else {
-					return .Err(DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+					return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
 				}
 			}
 			_ => lines.Push("UtilityCommand")
 		}
-		let rows: List[List[SqlValue]] = []
+		let rows: List[List[storage.SqlValue]] = []
 		var i: I64 = 0
 		for i < lines.Len() {
-			rows.Push([SqlValue.Text(lines[i])])
+			rows.Push([storage.SqlValue.Text(lines[i])])
 			i += 1
 		}
 		.Ok(QueryResult{
-			columns: [ResultColumn{ name: "QUERY PLAN"; sqlType: .Text; oid: SqlType.Text.PgOid() }]
+			columns: [
+				storage.ResultColumn{
+					name: "QUERY PLAN"
+					sqlType: .Text
+					oid: storage.SqlType.Text.PgOid()
+				},
+			]
 			rows: rows
 			commandTag: "EXPLAIN"
 			rowsAffected: rows.Len()
@@ -3922,24 +3994,24 @@ def TxHandle {
 		self.txId
 	}
 
-	pub fun Exec(self, sql: String) -> QueryResult ! DbError {
+	pub fun Exec(self, sql: String) -> QueryResult ! storage.DbError {
 		self.ExecParams(sql, [])
 	}
 
-	pub fun Query(self, sql: String) -> QueryResult ! DbError {
+	pub fun Query(self, sql: String) -> QueryResult ! storage.DbError {
 		self.ExecParams(sql, [])
 	}
 
-	pub fun ExecParams(self, sql: String, params: List[SqlValue]) -> QueryResult ! DbError {
+	pub fun ExecParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
 		let stmt = try ParseSql(sql)
 		self.db.ExecParsed(stmt, params, self.txId)
 	}
 
-	pub fun QueryParams(self, sql: String, params: List[SqlValue]) -> QueryResult ! DbError {
+	pub fun QueryParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
 		self.ExecParams(sql, params)
 	}
 
-	pub fun Commit(self) -> Unit ! DbError {
+	pub fun Commit(self) -> Unit ! storage.DbError {
 		self.db.lock.Lock()
 		defer self.db.lock.Unlock()
 		self.db.CommitTxIdLocked(self.txId)
@@ -3954,10 +4026,10 @@ def TxHandle {
 
 // --- In-Place HeapSort for ORDER BY (O(N log N) worst-case, zero recursion stack risk) ---
 
-fun CompareOrderKeys(a: List[SqlValue], b: List[SqlValue], orderBy: List[OrderByItem]) -> I64 {
+fun CompareOrderKeys(a: List[storage.SqlValue], b: List[storage.SqlValue], orderBy: List[OrderByItem]) -> I64 {
 	var i: I64 = 0
 	for i < orderBy.Len() {
-		let cmp = CompareSqlValues(a[i], b[i])
+		let cmp = storage.CompareSqlValues(a[i], b[i])
 		if cmp != 0 {
 			return if orderBy[i].desc { -cmp } else { cmp }
 		}
@@ -3967,8 +4039,8 @@ fun CompareOrderKeys(a: List[SqlValue], b: List[SqlValue], orderBy: List[OrderBy
 }
 
 fun SiftDownRows(
-	rows: List[List[SqlValue]],
-	keys: List[List[SqlValue]],
+	rows: List[List[storage.SqlValue]],
+	keys: List[List[storage.SqlValue]],
 	orderBy: List[OrderByItem],
 	start: I64,
 	end: I64,
@@ -3996,7 +4068,7 @@ fun SiftDownRows(
 	}
 }
 
-fun SortRowsByKeys(rows: List[List[SqlValue]], keys: List[List[SqlValue]], orderBy: List[OrderByItem]) {
+fun SortRowsByKeys(rows: List[List[storage.SqlValue]], keys: List[List[storage.SqlValue]], orderBy: List[OrderByItem]) {
 	let n = rows.Len()
 	var start = (n - 2) / 2
 	for start >= 0 {
@@ -4013,5 +4085,25 @@ fun SortRowsByKeys(rows: List[List[SqlValue]], keys: List[List[SqlValue]], order
 		keys[0] = tk
 		end -= 1
 		SiftDownRows(rows, keys, orderBy, 0, end)
+	}
+}
+
+/// Low-cardinality SQL operation category (prevents high-cardinality metric explosion & PII leaks).
+pub fun ClassifyStmtOp(stmt: Stmt) -> String {
+	match stmt {
+		.Select(_) => "select"
+		.Insert(_, _, _) => "insert"
+		.Update(_, _, _) => "update"
+		.Delete(_, _) => "delete"
+		.CreateTable(_, _, _, _) => "ddl"
+		.DropTable(_, _) => "ddl"
+		.CreateIndex(_, _, _, _, _) => "ddl"
+		.AlterTable(_, _) => "ddl"
+		.Begin => "tx"
+		.Commit => "tx"
+		.Rollback => "tx"
+		.Checkpoint => "checkpoint"
+		.Explain(_) => "explain"
+		_ => "other"
 	}
 }

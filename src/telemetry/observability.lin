@@ -4,44 +4,25 @@
 //! `update`, `delete`, `ddl`, `tx`, `other`), active connections, WAL commits, and TLS handshakes,
 //! plus optional W3C `traceparent` span tracing and OTLP JSON export hook.
 
+import lindb.storage
 import otel
 import prometheus
 import std.strings
 
 pub const MAX_OBSERVED_SPANS: I64 = 1024
 
-/// Low-cardinality SQL operation category (prevents high-cardinality metric explosion & PII leaks).
-pub fun ClassifyStmtOp(stmt: Stmt) -> String {
-	match stmt {
-		.Select(_) => "select"
-		.Insert(_, _, _) => "insert"
-		.Update(_, _, _) => "update"
-		.Delete(_, _) => "delete"
-		.CreateTable(_, _, _, _) => "ddl"
-		.DropTable(_, _) => "ddl"
-		.CreateIndex(_, _, _, _, _) => "ddl"
-		.AlterTable(_, _) => "ddl"
-		.Begin => "tx"
-		.Commit => "tx"
-		.Rollback => "tx"
-		.Checkpoint => "checkpoint"
-		.Explain(_) => "explain"
-		_ => "other"
-	}
-}
-
 /// Thread-safe Prometheus + OpenTelemetry observability hub attached to `Database` / `PgServer`.
 pub struct DbObservability {
-	registry: prometheus.Registry
-	queriesTotal: prometheus.Counter
-	queryDurationSec: prometheus.Histogram
-	activeConnections: prometheus.Gauge
-	walCommitsTotal: prometheus.Counter
-	tlsHandshakesTotal: prometheus.Counter
-	tracerProvider: otel.TracerProvider
-	spanExporter: otel.MemorySpanExporter
-	onSpanExport: ^?((otel.SpanData) -> Unit)
-	lock: DbLock
+	internal registry: prometheus.Registry
+	internal queriesTotal: prometheus.Counter
+	internal queryDurationSec: prometheus.Histogram
+	internal activeConnections: prometheus.Gauge
+	internal walCommitsTotal: prometheus.Counter
+	internal tlsHandshakesTotal: prometheus.Counter
+	internal tracerProvider: otel.TracerProvider
+	internal spanExporter: otel.MemorySpanExporter
+	internal onSpanExport: ^?((otel.SpanData) -> Unit)
+	internal lock: storage.DbLock
 }
 
 def DbObservability {
@@ -89,7 +70,7 @@ def DbObservability {
 			tracerProvider: tp
 			spanExporter: memExp
 			onSpanExport: box hookOpt
-			lock: DbLock.New()
+			lock: storage.DbLock.New()
 		}
 	}
 

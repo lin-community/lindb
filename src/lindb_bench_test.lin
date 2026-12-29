@@ -3,6 +3,7 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import lindb.wire
 import storage_kit
 import std.testing
 
@@ -153,9 +154,9 @@ pub fun BenchWalCommitBatch(b: ^testing.Bench) {
 @Bench
 pub fun BenchPgWireFrameParse(b: ^testing.Bench) {
 	let frame = List[U8].WithCapacity(128)
-	let lp = BeginPgMsg(frame, b'Q')
-	PushCString(frame, "SELECT id, name, price FROM items WHERE id = 250")
-	FinishPgMsg(frame, lp)
+	let lp = wire.BeginPgMsg(frame, b'Q')
+	wire.PushCString(frame, "SELECT id, name, price FROM items WHERE id = 250")
+	wire.FinishPgMsg(frame, lp)
 	let sl = frame.AsSlice()
 	b.SetBytes(sl.Len())
 	b.Iter { =>

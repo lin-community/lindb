@@ -1,6 +1,7 @@
 //! Recursive-descent SQL lexer and parser with hard expression depth limit (`MAX_EXPR_DEPTH = 64`),
 //! positional `$1..$N` parameter placeholders, DDL/DML/TCL, JOINs, GROUP BY/HAVING, and EXPLAIN.
 
+import lindb.storage
 import std.strings
 
 /// Hard AST recursion depth cap preventing stack overflow on pathological nested expressions.
@@ -38,7 +39,7 @@ pub enum BinaryOp {
 }
 
 pub enum Expr {
-	Literal(SqlValue)
+	Literal(storage.SqlValue)
 	Param(I64)
 	Column(String, String) // (tableAliasOrEmpty, colName)
 	Star(String) // optional table alias
@@ -94,14 +95,14 @@ pub struct Assignment {
 }
 
 pub enum AlterAction {
-	AddColumn(ColumnDef)
+	AddColumn(storage.ColumnDef)
 	DropColumn(String)
 	RenameColumn(String, String)
 	RenameTable(String)
 }
 
 pub enum Stmt {
-	CreateTable(Bool, String, List[ColumnDef], List[ForeignKeyDef]) // (ifNotExists, name, cols, fks)
+	CreateTable(Bool, String, List[storage.ColumnDef], List[storage.ForeignKeyDef]) // (ifNotExists, name, cols, fks)
 	DropTable(Bool, String) // (ifExists, name)
 	AlterTable(String, AlterAction)
 	CreateIndex(Bool, Bool, String, String, List[String]) // (ifNotExists, unique, idxName, tblName, colNames)
@@ -167,11 +168,11 @@ fun IsIdentCont(b: U8) -> Bool {
 	IsIdentStart(b) || (b >= b'0' && b <= b'9')
 }
 
-fun TokenizeSql(sql: String) -> List[Token] ! DbError {
+fun TokenizeSql(sql: String) -> List[Token] ! storage.DbError {
 	let raw = sql.Bytes()
 	let n = raw.Len()
 	if n > MAX_SQL_BYTES {
-		return .Err(DbError.New(.Syntax, "SQL statement exceeds MAX_SQL_BYTES (1 MiB)"))
+		return .Err(storage.DbError.New(.Syntax, "SQL statement exceeds MAX_SQL_BYTES (1 MiB)"))
 	}
 	let toks: List[Token] = []
 	var i: I64 = 0
@@ -203,7 +204,7 @@ fun TokenizeSql(sql: String) -> List[Token] ! DbError {
 				i += 1
 			}
 			if !closed {
-				return .Err(DbError.New(.Syntax, "unterminated block comment"))
+				return .Err(storage.DbError.New(.Syntax, "unterminated block comment"))
 			}
 			continue
 		}
@@ -230,7 +231,7 @@ fun TokenizeSql(sql: String) -> List[Token] ! DbError {
 				}
 			}
 			if !closed {
-				return .Err(DbError.New(.Syntax, "unterminated string literal"))
+				return .Err(storage.DbError.New(.Syntax, "unterminated string literal"))
 			}
 			let val = sb.Build()
 			toks.Push(Token{
@@ -263,7 +264,7 @@ fun TokenizeSql(sql: String) -> List[Token] ! DbError {
 				}
 			}
 			if !closed {
-				return .Err(DbError.New(.Syntax, "unterminated quoted identifier"))
+				return .Err(storage.DbError.New(.Syntax, "unterminated quoted identifier"))
 			}
 			let id = sb.Build()
 			toks.Push(Token{
@@ -282,7 +283,7 @@ fun TokenizeSql(sql: String) -> List[Token] ! DbError {
 				i += 1
 			}
 			if i == dStart {
-				return .Err(DbError.New(.Syntax, "expected parameter index after '$'"))
+				return .Err(storage.DbError.New(.Syntax, "expected parameter index after '$'"))
 			}
 			let numStr = String.FromBytes(raw[dStart..i])
 			toks.Push(Token{
@@ -472,7 +473,7 @@ fun TokenizeSql(sql: String) -> List[Token] ! DbError {
 				pos: start
 			})
 		} else {
-			return .Err(DbError.New(.Syntax, "unexpected character in SQL at byte " + start.ToString()))
+			return .Err(storage.DbError.New(.Syntax, "unexpected character in SQL at byte " + start.ToString()))
 		}
 	}
 	toks.Push(Token{
@@ -493,11 +494,11 @@ struct SqlParser {
 }
 
 def SqlParser {
-	fun Peek(self) -> Token {
+	internal fun Peek(self) -> Token {
 		self.toks[self.pos]
 	}
 
-	fun PeekAt(self, delta: I64) -> Token {
+	internal fun PeekAt(self, delta: I64) -> Token {
 		let idx = self.pos + delta
 		if idx < self.toks.Len() {
 			self.toks[idx]
@@ -506,7 +507,7 @@ def SqlParser {
 		}
 	}
 
-	fun Next(var self) -> Token {
+	internal fun Next(var self) -> Token {
 		let t = self.toks[self.pos]
 		if self.pos + 1 < self.toks.Len() {
 			self.pos += 1
@@ -514,12 +515,12 @@ def SqlParser {
 		t
 	}
 
-	fun IsKw(self, kw: String) -> Bool {
+	internal fun IsKw(self, kw: String) -> Bool {
 		let t = self.Peek()
 		t.kind == .Ident && t.upper == kw
 	}
 
-	fun EatKw(var self, kw: String) -> Bool {
+	internal fun EatKw(var self, kw: String) -> Bool {
 		if self.IsKw(kw) {
 			_ = self.Next()
 			true
@@ -528,33 +529,33 @@ def SqlParser {
 		}
 	}
 
-	fun ExpectKw(var self, kw: String) -> Unit ! DbError {
+	internal fun ExpectKw(var self, kw: String) -> Unit ! storage.DbError {
 		if !self.EatKw(kw) {
-			return .Err(DbError.New(.Syntax, "expected keyword " + kw + ", got '" + self.Peek().text + "'"))
+			return .Err(storage.DbError.New(.Syntax, "expected keyword " + kw + ", got '" + self.Peek().text + "'"))
 		}
 		.Ok(.())
 	}
 
-	fun ExpectKind(var self, kind: TokKind, label: String) -> Token ! DbError {
+	internal fun ExpectKind(var self, kind: TokKind, label: String) -> Token ! storage.DbError {
 		let t = self.Peek()
 		if t.kind != kind {
-			return .Err(DbError.New(.Syntax, "expected " + label + ", got '" + t.text + "'"))
+			return .Err(storage.DbError.New(.Syntax, "expected " + label + ", got '" + t.text + "'"))
 		}
 		.Ok(self.Next())
 	}
 
-	fun ExpectIdent(var self) -> String ! DbError {
+	internal fun ExpectIdent(var self) -> String ! storage.DbError {
 		let t = self.Peek()
 		if t.kind != .Ident {
-			return .Err(DbError.New(.Syntax, "expected identifier, got '" + t.text + "'"))
+			return .Err(storage.DbError.New(.Syntax, "expected identifier, got '" + t.text + "'"))
 		}
 		_ = self.Next()
 		.Ok(t.text)
 	}
 
-	fun ParseStmt(var self, depth: I64) -> Stmt ! DbError {
+	internal fun ParseStmt(var self, depth: I64) -> Stmt ! storage.DbError {
 		if depth > 8 {
-			return .Err(DbError.New(.DepthExceeded, "nested EXPLAIN depth exceeded"))
+			return .Err(storage.DbError.New(.DepthExceeded, "nested EXPLAIN depth exceeded"))
 		}
 		if self.EatKw("EXPLAIN") {
 			let inner = try self.ParseStmt(depth + 1)
@@ -620,10 +621,10 @@ def SqlParser {
 		if self.EatKw("DELETE") {
 			return self.ParseDelete()
 		}
-		.Err(DbError.New(.Syntax, "unexpected SQL token: '" + self.Peek().text + "'"))
+		.Err(storage.DbError.New(.Syntax, "unexpected SQL token: '" + self.Peek().text + "'"))
 	}
 
-	fun ParseColumnSpec(var self) -> struct(ColumnDef, ?ForeignKeyDef) ! DbError {
+	internal fun ParseColumnSpec(var self) -> struct(storage.ColumnDef, ?storage.ForeignKeyDef) ! storage.DbError {
 		let colName = try self.ExpectIdent()
 		let typeTok = try self.ExpectIdent()
 		let tu = typeTok.ToAsciiUpper()
@@ -636,17 +637,17 @@ def SqlParser {
 			_ = try self.ExpectKind(.RParen, "')'")
 		}
 		let sqlType = if tu == "INT" || tu == "INTEGER" || tu == "BIGINT" || tu == "SMALLINT" || tu == "SERIAL" {
-			SqlType.Int
+			storage.SqlType.Int
 		} else if tu == "FLOAT" || tu == "DOUBLE" || tu == "REAL" || tu == "NUMERIC" || tu == "DECIMAL" {
-			SqlType.Float
+			storage.SqlType.Float
 		} else if tu == "BOOL" || tu == "BOOLEAN" {
-			SqlType.Bool
+			storage.SqlType.Bool
 		} else if tu == "BLOB" || tu == "BYTEA" {
-			SqlType.Blob
+			storage.SqlType.Blob
 		} else if tu == "TEXT" || tu == "VARCHAR" || tu == "CHAR" || tu == "CHARACTER" {
-			SqlType.Text
+			storage.SqlType.Text
 		} else {
-			return .Err(DbError.New(.Syntax, "unsupported SQL column type: " + typeTok))
+			return .Err(storage.DbError.New(.Syntax, "unsupported SQL column type: " + typeTok))
 		}
 		if tu == "DOUBLE" {
 			_ = self.EatKw("PRECISION")
@@ -654,8 +655,8 @@ def SqlParser {
 		var isPk = false
 		var isNotNull = false
 		var isUniq = false
-		var defVal: ?SqlValue = .None
-		var inlineFk: ?ForeignKeyDef = .None
+		var defVal: ?storage.SqlValue = .None
+		var inlineFk: ?storage.ForeignKeyDef = .None
 		for true {
 			if self.EatKw("PRIMARY") {
 				try self.ExpectKw("KEY")
@@ -671,14 +672,14 @@ def SqlParser {
 				// explicit nullable
 			} else if self.EatKw("DEFAULT") {
 				let dv = try self.ParseDefaultLiteral()
-				defVal = .Some(try CoerceValueToType(dv, sqlType))
+				defVal = .Some(try storage.CoerceValueToType(dv, sqlType))
 			} else if self.EatKw("REFERENCES") {
 				let refTbl = try self.ExpectIdent()
 				_ = try self.ExpectKind(.LParen, "'('")
 				let refCol = try self.ExpectIdent()
 				_ = try self.ExpectKind(.RParen, "')'")
 				let onDel = try self.ParseOptionalOnDelete()
-				inlineFk = .Some(ForeignKeyDef{
+				inlineFk = .Some(storage.ForeignKeyDef{
 					name: "fk_" + colName + "_" + refTbl
 					columnName: colName
 					refTable: refTbl
@@ -689,7 +690,7 @@ def SqlParser {
 				break
 			}
 		}
-		.Ok(.(ColumnDef{
+		.Ok(.(storage.ColumnDef{
 			name: colName
 			sqlType: sqlType
 			primaryKey: isPk
@@ -699,7 +700,7 @@ def SqlParser {
 		}, inlineFk))
 	}
 
-	fun ParseDefaultLiteral(var self) -> SqlValue ! DbError {
+	internal fun ParseDefaultLiteral(var self) -> storage.SqlValue ! storage.DbError {
 		var neg = false
 		if self.Peek().kind == .Minus {
 			neg = true
@@ -710,7 +711,7 @@ def SqlParser {
 			_ = self.Next()
 			let v = match I64.Parse(t.text) {
 				.Some(n) => if neg { -n } else { n }
-				.None => return .Err(DbError.New(.Syntax, "DEFAULT integer out of range: " + t.text))
+				.None => return .Err(storage.DbError.New(.Syntax, "DEFAULT integer out of range: " + t.text))
 			}
 			return .Ok(.Int(v))
 		}
@@ -718,12 +719,12 @@ def SqlParser {
 			_ = self.Next()
 			let v = match F64.Parse(t.text) {
 				.Some(f) => if neg { -f } else { f }
-				.None => return .Err(DbError.New(.Syntax, "DEFAULT float invalid: " + t.text))
+				.None => return .Err(storage.DbError.New(.Syntax, "DEFAULT float invalid: " + t.text))
 			}
 			return .Ok(.Float(v))
 		}
 		if neg {
-			return .Err(DbError.New(.Syntax, "expected numeric literal after '-' in DEFAULT"))
+			return .Err(storage.DbError.New(.Syntax, "expected numeric literal after '-' in DEFAULT"))
 		}
 		if t.kind == .StrLit {
 			_ = self.Next()
@@ -743,10 +744,10 @@ def SqlParser {
 				return .Ok(.Bool(false))
 			}
 		}
-		.Err(DbError.New(.Syntax, "unsupported DEFAULT literal: '" + t.text + "'"))
+		.Err(storage.DbError.New(.Syntax, "unsupported DEFAULT literal: '" + t.text + "'"))
 	}
 
-	fun ParseOptionalOnDelete(var self) -> FkOnDelete ! DbError {
+	internal fun ParseOptionalOnDelete(var self) -> storage.FkOnDelete ! storage.DbError {
 		if !self.EatKw("ON") {
 			return .Ok(.Restrict)
 		}
@@ -765,17 +766,17 @@ def SqlParser {
 			try self.ExpectKw("NULL")
 			return .Ok(.SetNull)
 		}
-		.Err(DbError.New(.Syntax, "expected RESTRICT, CASCADE, or SET NULL after ON DELETE"))
+		.Err(storage.DbError.New(.Syntax, "expected RESTRICT, CASCADE, or SET NULL after ON DELETE"))
 	}
 
-	fun ParseAlterTable(var self) -> Stmt ! DbError {
+	internal fun ParseAlterTable(var self) -> Stmt ! storage.DbError {
 		try self.ExpectKw("TABLE")
 		let tblName = try self.ExpectIdent()
 		if self.EatKw("ADD") {
 			_ = self.EatKw("COLUMN")
 			let spec = try self.ParseColumnSpec()
 			if spec.1.IsSome() {
-				return .Err(DbError.New(.Syntax, "ALTER TABLE ADD COLUMN does not support inline REFERENCES"))
+				return .Err(storage.DbError.New(.Syntax, "ALTER TABLE ADD COLUMN does not support inline REFERENCES"))
 			}
 			return .Ok(.AlterTable(tblName, .AddColumn(spec.0)))
 		}
@@ -795,10 +796,10 @@ def SqlParser {
 			let newCol = try self.ExpectIdent()
 			return .Ok(.AlterTable(tblName, .RenameColumn(oldCol, newCol)))
 		}
-		.Err(DbError.New(.Syntax, "expected ADD, DROP, or RENAME in ALTER TABLE"))
+		.Err(storage.DbError.New(.Syntax, "expected ADD, DROP, or RENAME in ALTER TABLE"))
 	}
 
-	fun ParseCreate(var self) -> Stmt ! DbError {
+	internal fun ParseCreate(var self) -> Stmt ! storage.DbError {
 		let isUnique = self.EatKw("UNIQUE")
 		if self.EatKw("INDEX") {
 			var ifNotExists = false
@@ -822,12 +823,12 @@ def SqlParser {
 			}
 			_ = try self.ExpectKind(.RParen, "')'")
 			if colNames.Len() == 0 {
-				return .Err(DbError.New(.Syntax, "CREATE INDEX requires at least one column"))
+				return .Err(storage.DbError.New(.Syntax, "CREATE INDEX requires at least one column"))
 			}
 			return .Ok(.CreateIndex(ifNotExists, isUnique, idxName, tblName, colNames))
 		}
 		if isUnique {
-			return .Err(DbError.New(.Syntax, "expected INDEX after CREATE UNIQUE"))
+			return .Err(storage.DbError.New(.Syntax, "expected INDEX after CREATE UNIQUE"))
 		}
 		try self.ExpectKw("TABLE")
 		var ifNotExists = false
@@ -838,8 +839,8 @@ def SqlParser {
 		}
 		let tblName = try self.ExpectIdent()
 		_ = try self.ExpectKind(.LParen, "'('")
-		let cols: List[ColumnDef] = []
-		let fks: List[ForeignKeyDef] = []
+		let cols: List[storage.ColumnDef] = []
+		let fks: List[storage.ForeignKeyDef] = []
 		for true {
 			if self.IsKw("CONSTRAINT") || self.IsKw("FOREIGN") {
 				var fkName = ""
@@ -860,7 +861,7 @@ def SqlParser {
 				if fkName.Len() == 0 {
 					fkName = "fk_" + tblName + "_" + fkCol
 				}
-				fks.Push(ForeignKeyDef{
+				fks.Push(storage.ForeignKeyDef{
 					name: fkName
 					columnName: fkCol
 					refTable: refTbl
@@ -882,12 +883,12 @@ def SqlParser {
 		}
 		_ = try self.ExpectKind(.RParen, "')'")
 		if cols.Len() == 0 {
-			return .Err(DbError.New(.Syntax, "CREATE TABLE requires at least one column"))
+			return .Err(storage.DbError.New(.Syntax, "CREATE TABLE requires at least one column"))
 		}
 		.Ok(.CreateTable(ifNotExists, tblName, cols, fks))
 	}
 
-	fun ParseInsert(var self) -> Stmt ! DbError {
+	internal fun ParseInsert(var self) -> Stmt ! storage.DbError {
 		try self.ExpectKw("INTO")
 		let tblName = try self.ExpectIdent()
 		let colNames: List[String] = []
@@ -927,13 +928,13 @@ def SqlParser {
 		.Ok(.Insert(tblName, colNames, rows))
 	}
 
-	fun IsClauseStarter(self) -> Bool {
+	internal fun IsClauseStarter(self) -> Bool {
 		self.IsKw("FROM") || self.IsKw("WHERE") || self.IsKw("JOIN") || self.IsKw("INNER") ||
 			self.IsKw("LEFT") || self.IsKw("ON") || self.IsKw("GROUP") || self.IsKw("HAVING") ||
 			self.IsKw("ORDER") || self.IsKw("LIMIT") || self.IsKw("OFFSET")
 	}
 
-	fun ParseSelect(var self) -> SelectStmt ! DbError {
+	internal fun ParseSelect(var self) -> SelectStmt ! storage.DbError {
 		let distinct = self.EatKw("DISTINCT")
 		let items: List[SelectItem] = []
 		for true {
@@ -1074,7 +1075,7 @@ def SqlParser {
 		})
 	}
 
-	fun ParseUpdate(var self) -> Stmt ! DbError {
+	internal fun ParseUpdate(var self) -> Stmt ! storage.DbError {
 		let tblName = try self.ExpectIdent()
 		try self.ExpectKw("SET")
 		let assigns: List[Assignment] = []
@@ -1096,7 +1097,7 @@ def SqlParser {
 		.Ok(.Update(tblName, assigns, whereExpr))
 	}
 
-	fun ParseDelete(var self) -> Stmt ! DbError {
+	internal fun ParseDelete(var self) -> Stmt ! storage.DbError {
 		try self.ExpectKw("FROM")
 		let tblName = try self.ExpectIdent()
 		var whereExpr: ?Expr = .None
@@ -1108,19 +1109,19 @@ def SqlParser {
 
 	// --- Expression Precedence Climbing with Hard Depth Limit ---
 
-	fun CheckDepth(depth: I64) -> Unit ! DbError {
+	internal fun CheckDepth(depth: I64) -> Unit ! storage.DbError {
 		if depth > MAX_EXPR_DEPTH {
-			return .Err(DbError.New(.DepthExceeded, "SQL expression nesting depth exceeded MAX_EXPR_DEPTH (64)"))
+			return .Err(storage.DbError.New(.DepthExceeded, "SQL expression nesting depth exceeded MAX_EXPR_DEPTH (64)"))
 		}
 		.Ok(.())
 	}
 
-	fun ParseExpr(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseExpr(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		self.ParseOr(depth + 1)
 	}
 
-	fun ParseOr(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseOr(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		var left = try self.ParseAnd(depth + 1)
 		for self.EatKw("OR") {
@@ -1130,7 +1131,7 @@ def SqlParser {
 		.Ok(left)
 	}
 
-	fun ParseAnd(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseAnd(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		var left = try self.ParseNot(depth + 1)
 		for self.EatKw("AND") {
@@ -1140,7 +1141,7 @@ def SqlParser {
 		.Ok(left)
 	}
 
-	fun ParseNot(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseNot(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		if self.EatKw("NOT") {
 			let inner = try self.ParseNot(depth + 1)
@@ -1149,7 +1150,7 @@ def SqlParser {
 		self.ParseComparison(depth + 1)
 	}
 
-	fun ParseComparison(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseComparison(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		var left = try self.ParseAdd(depth + 1)
 		for true {
@@ -1214,11 +1215,11 @@ def SqlParser {
 		.Ok(left)
 	}
 
-	fun ParseInClause(var self, lhs: Expr, negated: Bool, depth: I64) -> Expr ! DbError {
+	internal fun ParseInClause(var self, lhs: Expr, negated: Bool, depth: I64) -> Expr ! storage.DbError {
 		_ = try self.ExpectKind(.LParen, "'('")
 		if self.EatKw("SELECT") {
 			if self.subqueryDepth >= MAX_SUBQUERY_DEPTH {
-				return .Err(DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+				return .Err(storage.DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
 			}
 			self.subqueryDepth += 1
 			let sub = match self.ParseSelect() {
@@ -1245,7 +1246,7 @@ def SqlParser {
 		.Ok(.InList(box lhs, items, negated))
 	}
 
-	fun ParseAdd(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseAdd(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		var left = try self.ParseMul(depth + 1)
 		for true {
@@ -1269,7 +1270,7 @@ def SqlParser {
 		.Ok(left)
 	}
 
-	fun ParseMul(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseMul(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		var left = try self.ParseUnary(depth + 1)
 		for true {
@@ -1293,7 +1294,7 @@ def SqlParser {
 		.Ok(left)
 	}
 
-	fun ParseUnary(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParseUnary(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		if self.Peek().kind == .Minus {
 			_ = self.Next()
@@ -1307,14 +1308,14 @@ def SqlParser {
 		self.ParsePrimary(depth + 1)
 	}
 
-	fun ParsePrimary(var self, depth: I64) -> Expr ! DbError {
+	internal fun ParsePrimary(var self, depth: I64) -> Expr ! storage.DbError {
 		try SqlParser.CheckDepth(depth)
 		let t = self.Peek()
 		if t.kind == .IntLit {
 			_ = self.Next()
 			let v = match I64.Parse(t.text) {
 				.Some(n) => n
-				.None => return .Err(DbError.New(.Syntax, "integer literal out of range: " + t.text))
+				.None => return .Err(storage.DbError.New(.Syntax, "integer literal out of range: " + t.text))
 			}
 			return .Ok(.Literal(.Int(v)))
 		}
@@ -1322,7 +1323,7 @@ def SqlParser {
 			_ = self.Next()
 			let v = match F64.Parse(t.text) {
 				.Some(f) => f
-				.None => return .Err(DbError.New(.Syntax, "invalid float literal: " + t.text))
+				.None => return .Err(storage.DbError.New(.Syntax, "invalid float literal: " + t.text))
 			}
 			return .Ok(.Literal(.Float(v)))
 		}
@@ -1336,9 +1337,9 @@ def SqlParser {
 				.Some(n) => if n >= 1 && n <= 65535 {
 					n
 				} else {
-					return .Err(DbError.New(.Syntax, "parameter index out of bounds: $" + t.text))
+					return .Err(storage.DbError.New(.Syntax, "parameter index out of bounds: $" + t.text))
 				}
-				.None => return .Err(DbError.New(.Syntax, "invalid parameter index: $" + t.text))
+				.None => return .Err(storage.DbError.New(.Syntax, "invalid parameter index: $" + t.text))
 			}
 			return .Ok(.Param(idx))
 		}
@@ -1346,7 +1347,7 @@ def SqlParser {
 			_ = self.Next()
 			if self.EatKw("SELECT") {
 				if self.subqueryDepth >= MAX_SUBQUERY_DEPTH {
-					return .Err(DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+					return .Err(storage.DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
 				}
 				self.subqueryDepth += 1
 				let sub = match self.ParseSelect() {
@@ -1410,12 +1411,12 @@ def SqlParser {
 			}
 			return .Ok(.Column("", t.text))
 		}
-		.Err(DbError.New(.Syntax, "unexpected token in expression: '" + t.text + "'"))
+		.Err(storage.DbError.New(.Syntax, "unexpected token in expression: '" + t.text + "'"))
 	}
 }
 
 /// Parses a single SQL statement (ignoring optional trailing semicolons).
-pub fun ParseSql(sql: String) -> Stmt ! DbError {
+pub fun ParseSql(sql: String) -> Stmt ! storage.DbError {
 	let toks = try TokenizeSql(sql)
 	var p = SqlParser{ toks: toks; pos: 0; subqueryDepth: 0 }
 	let stmt = try p.ParseStmt(0)
@@ -1423,7 +1424,7 @@ pub fun ParseSql(sql: String) -> Stmt ! DbError {
 		_ = p.Next()
 	}
 	if p.Peek().kind != .Eof {
-		return .Err(DbError.New(.Syntax, "unexpected trailing token: '" + p.Peek().text + "'"))
+		return .Err(storage.DbError.New(.Syntax, "unexpected trailing token: '" + p.Peek().text + "'"))
 	}
 	.Ok(stmt)
 }

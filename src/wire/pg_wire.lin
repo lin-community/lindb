@@ -9,6 +9,9 @@
 //! - Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`) passes typed `SqlValue`
 //!   parameters directly into the AST evaluator (zero string interpolation -> immune to SQL injection).
 
+import lindb.sql
+import lindb.storage
+import lindb.telemetry
 import core.atomic
 import std.crypto
 import std.net
@@ -92,11 +95,11 @@ pub fun Base64Encode(data: Slice[U8]) -> String {
 	String.FromBytes(out.AsSlice())
 }
 
-pub fun Base64Decode(s: String) -> List[U8] ! DbError {
+pub fun Base64Decode(s: String) -> List[U8] ! storage.DbError {
 	let raw = s.Bytes()
 	let n = raw.Len()
 	if n == 0 || n % 4 != 0 {
-		return .Err(DbError.New(.Auth, "invalid base64 length"))
+		return .Err(storage.DbError.New(.Auth, "invalid base64 length"))
 	}
 	let out = List[U8].WithCapacity(n / 4 * 3)
 	var i: I64 = 0
@@ -106,18 +109,18 @@ pub fun Base64Decode(s: String) -> List[U8] ! DbError {
 		let p2 = raw[i + 2] == b'='
 		let p3 = raw[i + 3] == b'='
 		if c0 < 0 || c1 < 0 {
-			return .Err(DbError.New(.Auth, "invalid base64 character"))
+			return .Err(storage.DbError.New(.Auth, "invalid base64 character"))
 		}
 		if p2 && !p3 {
-			return .Err(DbError.New(.Auth, "invalid base64 padding"))
+			return .Err(storage.DbError.New(.Auth, "invalid base64 padding"))
 		}
 		if (p2 || p3) && i + 4 < n {
-			return .Err(DbError.New(.Auth, "non-trailing base64 padding"))
+			return .Err(storage.DbError.New(.Auth, "non-trailing base64 padding"))
 		}
 		let c2 = if p2 { 0 } else { Base64DecodeChar(raw[i + 2]) }
 		let c3 = if p3 { 0 } else { Base64DecodeChar(raw[i + 3]) }
 		if c2 < 0 || c3 < 0 {
-			return .Err(DbError.New(.Auth, "invalid base64 character"))
+			return .Err(storage.DbError.New(.Auth, "invalid base64 character"))
 		}
 		out.Push((((c0 << 2) | (c1 >> 4)) & 0xFF) as U8)
 		if !p2 {
@@ -131,7 +134,7 @@ pub fun Base64Decode(s: String) -> List[U8] ! DbError {
 	.Ok(out)
 }
 
-fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
+internal fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
 	let out = List[U8].WithCapacity(32)
 	var i: I64 = 0
 	for i < 32 {
@@ -177,21 +180,21 @@ pub fun Pbkdf2HmacSha256_32(password: Slice[U8], salt: Slice[U8], iterations: I6
 
 /// Server-side SCRAM-SHA-256 authenticator enforcing `ConstantTimeEq` and `Zeroize()`.
 pub struct ScramServer {
-	expectedUser: String
-	saltedPassword: List[U8]
-	saltB64: String
-	iterations: I64
-	clientFirstBare: String
-	serverFirst: String
-	fullNonce: String
+	internal expectedUser: String
+	internal saltedPassword: List[U8]
+	internal saltB64: String
+	internal iterations: I64
+	internal clientFirstBare: String
+	internal serverFirst: String
+	internal fullNonce: String
 }
 
 def ScramServer {
 	/// Initializes a SCRAM-SHA-256 server verifier using random 16-byte salt and `iterations`.
-	pub fun New(expectedUser: String, password: String, iterations: I64) -> ScramServer ! DbError {
+	pub fun New(expectedUser: String, password: String, iterations: I64) -> ScramServer ! storage.DbError {
 		let salt = match rand.Bytes(16) {
 			.Ok(b) => b
-			.Err(e) => return .Err(DbError.New(.Internal, "csprng failed: " + e.ToString()))
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "csprng failed: " + e.ToString()))
 		}
 		ScramServer.NewWithSalt(expectedUser, password, salt, iterations)
 	}
@@ -202,7 +205,7 @@ def ScramServer {
 		password: String,
 		salt: List[U8],
 		iterations: I64,
-	) -> ScramServer ! DbError {
+	) -> ScramServer ! storage.DbError {
 		let iters = if iterations < 1 {
 			SCRAM_DEFAULT_ITERATIONS
 		} else {
@@ -231,18 +234,22 @@ def ScramServer {
 	}
 
 	/// Processes `client-first-message` (`n,,n=...,r=<cNonce>`) and returns `server-first-message`.
-	pub fun ProcessClientFirst(var self, clientFirst: String) -> String ! DbError {
+	pub fun ProcessClientFirst(var self, clientFirst: String) -> String ! storage.DbError {
 		let sNonceBytes = match rand.Bytes(18) {
 			.Ok(b) => b
-			.Err(e) => return .Err(DbError.New(.Internal, "csprng failed: " + e.ToString()))
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "csprng failed: " + e.ToString()))
 		}
 		let serverNonce = Base64Encode(sNonceBytes.AsSlice())
 		self.ProcessClientFirstWithNonce(clientFirst, serverNonce)
 	}
 
-	pub fun ProcessClientFirstWithNonce(var self, clientFirst: String, serverNonce: String) -> String ! DbError {
+	pub fun ProcessClientFirstWithNonce(
+		var self,
+		clientFirst: String,
+		serverNonce: String,
+	) -> String ! storage.DbError {
 		if !clientFirst.StartsWith("n,,") && !clientFirst.StartsWith("y,,") {
-			return .Err(DbError.New(.Auth, "scram: unsupported GS2 header"))
+			return .Err(storage.DbError.New(.Auth, "scram: unsupported GS2 header"))
 		}
 		let bare = clientFirst.Slice(3, clientFirst.Len())
 		let parts = bare.Split(",")
@@ -256,7 +263,7 @@ def ScramServer {
 			i += 1
 		}
 		if clientNonce.Len() < 4 {
-			return .Err(DbError.New(.Auth, "scram: missing or too short client nonce"))
+			return .Err(storage.DbError.New(.Auth, "scram: missing or too short client nonce"))
 		}
 		let full = clientNonce + serverNonce
 		let sf = "r=" + full + ",s=" + self.saltB64 + ",i=" + self.iterations.ToString()
@@ -268,10 +275,10 @@ def ScramServer {
 
 	/// Verifies `client-final-message` (`c=...,r=...,p=...`) in constant time and returns
 	/// `server-final-message` (`v=<base64-server-sig>`). Scrubs all secret intermediates.
-	pub fun ProcessClientFinal(self, clientFinal: String) -> String ! DbError {
+	pub fun ProcessClientFinal(self, clientFinal: String) -> String ! storage.DbError {
 		let pIdx = match clientFinal.LastIndexOf(",p=") {
 			.Some(idx) => idx
-			.None => return .Err(DbError.New(.Auth, "scram: missing client proof ,p="))
+			.None => return .Err(storage.DbError.New(.Auth, "scram: missing client proof ,p="))
 		}
 		let withoutProof = clientFinal.Slice(0, pIdx)
 		let proofB64 = clientFinal.Slice(pIdx + 3, clientFinal.Len())
@@ -290,16 +297,16 @@ def ScramServer {
 			i += 1
 		}
 		if cVal != "biws" && cVal != "eSws" {
-			return .Err(DbError.New(.Auth, "scram: unsupported channel binding flag"))
+			return .Err(storage.DbError.New(.Auth, "scram: unsupported channel binding flag"))
 		}
 		if rVal != self.fullNonce {
-			return .Err(DbError.New(.Auth, "scram: nonce mismatch"))
+			return .Err(storage.DbError.New(.Auth, "scram: nonce mismatch"))
 		}
 
 		let clientProof = try Base64Decode(proofB64)
 		defer crypto.Zeroize(clientProof.AsSlice())
 		if clientProof.Len() != 32 {
-			return .Err(DbError.New(.Auth, "scram: invalid client proof length"))
+			return .Err(storage.DbError.New(.Auth, "scram: invalid client proof length"))
 		}
 
 		let clientKey = Array32ToList(crypto.HmacSha256(self.saltedPassword.AsSlice(), "Client Key".Bytes()))
@@ -325,7 +332,11 @@ def ScramServer {
 
 		// Mandatory constant-time equality verification!
 		if !crypto.ConstantTimeEq(recoveredStoredKey.AsSlice(), storedKey.AsSlice()) {
-			return .Err(DbError.WithState(.Auth, "28P01", "password authentication failed for user \"" + self.expectedUser + "\""))
+			return .Err(storage.DbError.WithState(
+				.Auth,
+				"28P01",
+				"password authentication failed for user \"" + self.expectedUser + "\"",
+			))
 		}
 
 		let serverKey = Array32ToList(crypto.HmacSha256(self.saltedPassword.AsSlice(), "Server Key".Bytes()))
@@ -349,15 +360,15 @@ pub struct PgFrontendFrame {
 
 /// Parses one tagged PostgreSQL v3.0 frontend message from `buf[off..]` with strict overflow-safe
 /// subtraction bounds and `MAX_PG_MSG_LEN` enforcement. Returns `.Ok(.None)` if more bytes needed.
-pub fun ParsePgFrontendFrame(buf: Slice[U8], off: I64) -> ?PgFrontendFrame ! DbError {
+pub fun ParsePgFrontendFrame(buf: Slice[U8], off: I64) -> ?PgFrontendFrame ! storage.DbError {
 	let rem = buf.Len() - off
 	if rem < 5 {
 		return .Ok(.None)
 	}
 	let tag = buf[off]
-	let msgLen = try ReadI32BEChecked(buf, off + 1) as I64
+	let msgLen = try storage.ReadI32BEChecked(buf, off + 1) as I64
 	if msgLen < 4 || msgLen > MAX_PG_MSG_LEN {
-		return .Err(DbError.New(.Protocol, "invalid PostgreSQL frontend message length"))
+		return .Err(storage.DbError.New(.Protocol, "invalid PostgreSQL frontend message length"))
 	}
 	let totalLen = 1 + msgLen
 	if rem < totalLen {
@@ -371,7 +382,7 @@ pub fun ParsePgFrontendFrame(buf: Slice[U8], off: I64) -> ?PgFrontendFrame ! DbE
 	}))
 }
 
-fun ReadCStringChecked(buf: Slice[U8], pos: I64, end: I64) -> struct(String, I64) ! DbError {
+fun ReadCStringChecked(buf: Slice[U8], pos: I64, end: I64) -> struct(String, I64) ! storage.DbError {
 	var i = pos
 	for i < end {
 		if buf[i] == 0u8 {
@@ -384,17 +395,17 @@ fun ReadCStringChecked(buf: Slice[U8], pos: I64, end: I64) -> struct(String, I64
 		}
 		i += 1
 	}
-	.Err(DbError.New(.Protocol, "unterminated C-string in PostgreSQL message"))
+	.Err(storage.DbError.New(.Protocol, "unterminated C-string in PostgreSQL message"))
 }
 
-fun BeginPgMsg(out: List[U8], tag: U8) -> I64 {
+internal fun BeginPgMsg(out: List[U8], tag: U8) -> I64 {
 	out.Push(tag)
 	let lenPos = out.Len()
-	AppendU32BE(out, 0u32)
+	storage.AppendU32BE(out, 0u32)
 	lenPos
 }
 
-fun FinishPgMsg(out: List[U8], lenPos: I64) {
+internal fun FinishPgMsg(out: List[U8], lenPos: I64) {
 	let msgLen = (out.Len() - lenPos) as U32
 	out[lenPos] = ((msgLen >> 24u32) & 0xFFu32) as U8
 	out[lenPos + 1] = ((msgLen >> 16u32) & 0xFFu32) as U8
@@ -402,7 +413,7 @@ fun FinishPgMsg(out: List[U8], lenPos: I64) {
 	out[lenPos + 3] = (msgLen & 0xFFu32) as U8
 }
 
-fun PushCString(out: List[U8], s: String) {
+internal fun PushCString(out: List[U8], s: String) {
 	if s.Len() > 0 {
 		out.AppendSlice(s.Bytes())
 	}
@@ -411,13 +422,13 @@ fun PushCString(out: List[U8], s: String) {
 
 pub fun WriteAuthOk(out: List[U8]) {
 	let lp = BeginPgMsg(out, b'R')
-	AppendU32BE(out, 0u32)
+	storage.AppendU32BE(out, 0u32)
 	FinishPgMsg(out, lp)
 }
 
 pub fun WriteAuthSasl(out: List[U8]) {
 	let lp = BeginPgMsg(out, b'R')
-	AppendU32BE(out, 10u32)
+	storage.AppendU32BE(out, 10u32)
 	PushCString(out, "SCRAM-SHA-256")
 	out.Push(0u8)
 	FinishPgMsg(out, lp)
@@ -425,14 +436,14 @@ pub fun WriteAuthSasl(out: List[U8]) {
 
 pub fun WriteAuthSaslContinue(out: List[U8], serverFirst: String) {
 	let lp = BeginPgMsg(out, b'R')
-	AppendU32BE(out, 11u32)
+	storage.AppendU32BE(out, 11u32)
 	out.AppendSlice(serverFirst.Bytes())
 	FinishPgMsg(out, lp)
 }
 
 pub fun WriteAuthSaslFinal(out: List[U8], serverFinal: String) {
 	let lp = BeginPgMsg(out, b'R')
-	AppendU32BE(out, 12u32)
+	storage.AppendU32BE(out, 12u32)
 	out.AppendSlice(serverFinal.Bytes())
 	FinishPgMsg(out, lp)
 }
@@ -446,8 +457,8 @@ pub fun WriteParameterStatus(out: List[U8], name: String, val: String) {
 
 pub fun WriteBackendKeyData(out: List[U8], pid: I32, secret: I32) {
 	let lp = BeginPgMsg(out, b'K')
-	AppendU32BE(out, pid as U32)
-	AppendU32BE(out, secret as U32)
+	storage.AppendU32BE(out, pid as U32)
+	storage.AppendU32BE(out, secret as U32)
 	FinishPgMsg(out, lp)
 }
 
@@ -471,34 +482,34 @@ pub fun WriteErrorResponse(out: List[U8], severity: String, sqlState: String, me
 	FinishPgMsg(out, lp)
 }
 
-pub fun WriteRowDescription(out: List[U8], cols: List[ResultColumn]) {
+pub fun WriteRowDescription(out: List[U8], cols: List[storage.ResultColumn]) {
 	let lp = BeginPgMsg(out, b'T')
-	AppendU16BE(out, cols.Len() as U16)
+	storage.AppendU16BE(out, cols.Len() as U16)
 	var i: I64 = 0
 	for i < cols.Len() {
 		let c = cols[i]
 		PushCString(out, c.name)
-		AppendU32BE(out, 0u32) // tableOid
-		AppendU16BE(out, (i + 1) as U16) // attrNum
-		AppendU32BE(out, c.oid as U32) // typeOid
-		AppendU16BE(out, 0xFFFFu16) // typeSize (-1 variable)
-		AppendU32BE(out, 0xFFFFFFFFu32) // typeMod (-1)
-		AppendU16BE(out, 0u16) // text format
+		storage.AppendU32BE(out, 0u32) // tableOid
+		storage.AppendU16BE(out, (i + 1) as U16) // attrNum
+		storage.AppendU32BE(out, c.oid as U32) // typeOid
+		storage.AppendU16BE(out, 0xFFFFu16) // typeSize (-1 variable)
+		storage.AppendU32BE(out, 0xFFFFFFFFu32) // typeMod (-1)
+		storage.AppendU16BE(out, 0u16) // text format
 		i += 1
 	}
 	FinishPgMsg(out, lp)
 }
 
-pub fun WriteDataRow(out: List[U8], row: List[SqlValue]) {
+pub fun WriteDataRow(out: List[U8], row: List[storage.SqlValue]) {
 	let lp = BeginPgMsg(out, b'D')
-	AppendU16BE(out, row.Len() as U16)
+	storage.AppendU16BE(out, row.Len() as U16)
 	var i: I64 = 0
 	for i < row.Len() {
 		match row[i].ToPgText() {
-			.None => AppendU32BE(out, 0xFFFFFFFFu32) // -1 = SQL NULL
+			.None => storage.AppendU32BE(out, 0xFFFFFFFFu32) // -1 = SQL NULL
 			.Some(txt) => {
 				let raw = txt.Bytes()
-				AppendU32BE(out, raw.Len() as U32)
+				storage.AppendU32BE(out, raw.Len() as U32)
 				if raw.Len() > 0 {
 					out.AppendSlice(raw)
 				}
@@ -522,10 +533,10 @@ pub fun WriteSimpleTag(out: List[U8], tag: U8) {
 
 pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
 	let lp = BeginPgMsg(out, b't')
-	AppendU16BE(out, paramOids.Len() as U16)
+	storage.AppendU16BE(out, paramOids.Len() as U16)
 	var i: I64 = 0
 	for i < paramOids.Len() {
-		AppendU32BE(out, paramOids[i] as U32)
+		storage.AppendU32BE(out, paramOids[i] as U32)
 		i += 1
 	}
 	FinishPgMsg(out, lp)
@@ -533,7 +544,7 @@ pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
 
 // --- Extended Query Parameter Decoding ---
 
-fun DecodeBindParam(raw: Slice[U8], fmtCode: I16, oid: I32) -> SqlValue {
+fun DecodeBindParam(raw: Slice[U8], fmtCode: I16, oid: I32) -> storage.SqlValue {
 	if fmtCode == 1 as I16 {
 		// Binary format decoding for common scalar OIDs.
 		if oid == 20 as I32 && raw.Len() == 8 {
@@ -609,45 +620,45 @@ pub struct PgTlsConfig {
 
 /// Validates TLS 1.3 server PEM certificate, Ed25519 private key match, and optional mTLS root CA
 /// bundle fail-closed before binding `PgServer`.
-pub fun BuildValidatedPgTlsConfig(cfg: PgTlsConfig) -> tls.TlsServerConfig ! DbError {
+pub fun BuildValidatedPgTlsConfig(cfg: PgTlsConfig) -> tls.TlsServerConfig ! storage.DbError {
 	if cfg.certPem.Len() == 0 || cfg.keyPem.Len() == 0 {
-		return .Err(DbError.New(.Protocol, "PG TLS requires both certPem and keyPem (fail-closed)"))
+		return .Err(storage.DbError.New(.Protocol, "PG TLS requires both certPem and keyPem (fail-closed)"))
 	}
 	let certs = match tls.ParseX509PemBundle(cfg.certPem) {
 		.Ok(cs) => cs
-		.Err(e) => return .Err(DbError.New(.Protocol, "invalid PG TLS certPem: " + e))
+		.Err(e) => return .Err(storage.DbError.New(.Protocol, "invalid PG TLS certPem: " + e))
 	}
 	if certs.Len() == 0 {
-		return .Err(DbError.New(.Protocol, "PG TLS certPem contains no certificates"))
+		return .Err(storage.DbError.New(.Protocol, "PG TLS certPem contains no certificates"))
 	}
 	let parsedKey = match crypto.PrivateKey.ParsePem(cfg.keyPem.Bytes()) {
 		.Ok(k) => k
-		.Err(e) => return .Err(DbError.New(.Protocol, "invalid PG TLS keyPem: " + e.ToString()))
+		.Err(e) => return .Err(storage.DbError.New(.Protocol, "invalid PG TLS keyPem: " + e.ToString()))
 	}
 	let pkBox = box parsedKey
 	defer {
 		(*pkBox).Zeroize()
 	}
 	if let .Err(e) = tls.ValidateLeafCertMatchesPrivateKey(certs[0], *pkBox) {
-		return .Err(DbError.New(.Protocol, "PG TLS leaf cert does not match private key: " + e))
+		return .Err(storage.DbError.New(.Protocol, "PG TLS leaf cert does not match private key: " + e))
 	}
 	var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(cfg.certPem, cfg.keyPem) {
 		.Ok(c) => c
-		.Err(e) => return .Err(DbError.New(.Protocol, "PG TLS Ed25519 config failed: " + e))
+		.Err(e) => return .Err(storage.DbError.New(.Protocol, "PG TLS Ed25519 config failed: " + e))
 	}
 	srvCfg.enablePostQuantum = cfg.enablePostQuantum
 	srvCfg.readTimeoutMs = 60000
 	srvCfg.writeTimeoutMs = 30000
 	if cfg.requireClientAuth {
 		if cfg.clientRootCaPem.Len() == 0 {
-			return .Err(DbError.New(.Protocol, "PG mTLS requireClientAuth requires non-empty clientRootCaPem"))
+			return .Err(storage.DbError.New(.Protocol, "PG mTLS requireClientAuth requires non-empty clientRootCaPem"))
 		}
 		let roots = match tls.ParseX509PemBundle(cfg.clientRootCaPem) {
 			.Ok(rs) => rs
-			.Err(e) => return .Err(DbError.New(.Protocol, "invalid PG mTLS clientRootCaPem: " + e))
+			.Err(e) => return .Err(storage.DbError.New(.Protocol, "invalid PG mTLS clientRootCaPem: " + e))
 		}
 		if roots.Len() == 0 {
-			return .Err(DbError.New(.Protocol, "PG mTLS clientRootCaPem contains no certificates"))
+			return .Err(storage.DbError.New(.Protocol, "PG mTLS clientRootCaPem contains no certificates"))
 		}
 		srvCfg.requireClientAuth = true
 		srvCfg.clientRootCaPem = cfg.clientRootCaPem
@@ -684,33 +695,33 @@ def PgServerConfig {
 
 struct PreparedStmt {
 	sql: String
-	stmt: Stmt
+	stmt: sql.Stmt
 	paramOids: List[I32]
 }
 
 struct BoundPortal {
-	stmt: Stmt
-	params: List[SqlValue]
+	stmt: sql.Stmt
+	params: List[storage.SqlValue]
 }
 
 /// Multi-connection PostgreSQL Wire Protocol v3.0 server built directly on `std.net.TcpListener`
 /// with optional native RFC 8446 TLS 1.3 (+mTLS) upgrade on `SSLRequest` (`80877103`).
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub struct PgServer {
-	db: Database
-	config: PgServerConfig
-	tlsServerCfg: ?tls.TlsServerConfig
-	requireTls: Bool
-	listener: net.TcpListener
-	boundPort: U16
-	stopped: ^atomic.Bool
-	activeConns: ^atomic.I64
-	nextBackendId: ^atomic.I64
+	internal db: sql.Database
+	internal config: PgServerConfig
+	internal tlsServerCfg: ?tls.TlsServerConfig
+	internal requireTls: Bool
+	internal listener: net.TcpListener
+	internal boundPort: U16
+	internal stopped: ^atomic.Bool
+	internal activeConns: ^atomic.I64
+	internal nextBackendId: ^atomic.I64
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 def PgServer {
-	pub fun Bind(db: Database, config: PgServerConfig) -> PgServer ! DbError {
+	pub fun Bind(db: sql.Database, config: PgServerConfig) -> PgServer ! storage.DbError {
 		var tlsSrvOpt: ?tls.TlsServerConfig = .None
 		var reqTls = config.tlsRequire
 		if let .Some(tcfg) = config.tlsConfig {
@@ -719,15 +730,15 @@ def PgServer {
 				reqTls = true
 			}
 		} else if reqTls {
-			return .Err(DbError.New(.Protocol, "tlsRequire=true requires a valid tlsConfig (fail-closed)"))
+			return .Err(storage.DbError.New(.Protocol, "tlsRequire=true requires a valid tlsConfig (fail-closed)"))
 		}
 		let addr = match net.SocketAddr.Parse(config.listenAddr) {
 			.Some(a) => a
-			.None => return .Err(DbError.New(.Protocol, "invalid listen address: " + config.listenAddr))
+			.None => return .Err(storage.DbError.New(.Protocol, "invalid listen address: " + config.listenAddr))
 		}
 		let ln = match net.TcpListener.Listen(addr) {
 			.Ok(l) => l
-			.Err(e) => return .Err(DbError.New(.Io, "pg listen failed: " + e.ToString()))
+			.Err(e) => return .Err(storage.DbError.New(.Io, "pg listen failed: " + e.ToString()))
 		}
 		let port = ln.Port()
 		.Ok(PgServer{
@@ -747,7 +758,7 @@ def PgServer {
 		self.boundPort
 	}
 
-	pub fun Observability(self) -> DbObservability {
+	pub fun Observability(self) -> telemetry.DbObservability {
 		self.db.Observability()
 	}
 
@@ -825,14 +836,14 @@ enum PgWireStream {
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 def PgWireStream {
-	fun IsTls(self) -> Bool {
+	internal fun IsTls(self) -> Bool {
 		match self {
 			.Tls(_) => true
 			.Plain(_) => false
 		}
 	}
 
-	fun ReadInto(var self, buf: List[U8], want: I64) -> I64 {
+	internal fun ReadInto(var self, buf: List[U8], want: I64) -> I64 {
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
@@ -855,7 +866,7 @@ def PgWireStream {
 		}
 	}
 
-	fun WriteAll(var self, data: Slice[U8]) -> Bool {
+	internal fun WriteAll(var self, data: Slice[U8]) -> Bool {
 		if data.Len() == 0 {
 			return true
 		}
@@ -891,7 +902,7 @@ def PgWireStream {
 		}
 	}
 
-	fun Close(var self) {
+	internal fun Close(var self) {
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
@@ -947,7 +958,7 @@ fun CompactPgBuf(buf: List[U8], pos: I64) -> I64 {
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun HandlePgConnection(
-	db: Database,
+	db: sql.Database,
 	cfg: PgServerConfig,
 	tlsSrvOpt: ?tls.TlsServerConfig,
 	requireTls: Bool,
@@ -972,11 +983,11 @@ fun HandlePgConnection(
 		if !ReadExactAtLeast(var stream, rxBuf, rxPos, 8) {
 			return
 		}
-		let totalLen = match ReadI32BEChecked(rxBuf.AsSlice(), rxPos) {
+		let totalLen = match storage.ReadI32BEChecked(rxBuf.AsSlice(), rxPos) {
 			.Ok(v) => v as I64
 			.Err(_) => return
 		}
-		let code = match ReadI32BEChecked(rxBuf.AsSlice(), rxPos + 4) {
+		let code = match storage.ReadI32BEChecked(rxBuf.AsSlice(), rxPos + 4) {
 			.Ok(v) => v
 			.Err(_) => return
 		}
@@ -1134,7 +1145,7 @@ fun HandlePgConnection(
 			_ = WriteAllPg(var stream, txBuf.AsSlice())
 			return
 		}
-		let cFirstLen = match ReadI32BEChecked(sl, mechPair.1) {
+		let cFirstLen = match storage.ReadI32BEChecked(sl, mechPair.1) {
 			.Ok(v) => v as I64
 			.Err(_) => return
 		}
@@ -1208,7 +1219,7 @@ fun HandlePgConnection(
 	}
 
 	// --- Phase 3: Main Command Loop (Simple Query & Extended Query) ---
-	var activeTx: ?TxHandle = .None
+	var activeTx: ?sql.TxHandle = .None
 	var txFailed = false
 	var skipUntilSync = false
 	let stmts: Map[String, PreparedStmt] = [:]
@@ -1280,13 +1291,13 @@ fun HandlePgConnection(
 					continue
 				}
 			}
-			let parts = SplitSqlStatements(qPair.0)
+			let parts = sql.SplitSqlStatements(qPair.0)
 			if parts.Len() == 0 {
 				WriteSimpleTag(txBuf, b'I') // EmptyQueryResponse
 			} else {
 				var pi: I64 = 0
 				for pi < parts.Len() {
-					match ParseSql(parts[pi]) {
+					match sql.ParseSql(parts[pi]) {
 						.Ok(stmt) => {
 							match ExecConnStmt(db, stmt, [], var activeTx, var txFailed, connTraceparent) {
 								.Ok(res) => {
@@ -1451,7 +1462,7 @@ fun ReadOneFrontendFrame(var stream: PgWireStream, rxBuf: List[U8], rxPos0: I64)
 	.None
 }
 
-fun CurrentTxStatusByte(activeTx: ?TxHandle, txFailed: Bool) -> U8 {
+fun CurrentTxStatusByte(activeTx: ?sql.TxHandle, txFailed: Bool) -> U8 {
 	match activeTx {
 		.None => b'I'
 		.Some(_) => if txFailed { b'E' } else { b'T' }
@@ -1459,13 +1470,13 @@ fun CurrentTxStatusByte(activeTx: ?TxHandle, txFailed: Bool) -> U8 {
 }
 
 fun ExecConnStmt(
-	db: Database,
-	stmt: Stmt,
-	params: List[SqlValue],
-	var activeTx: ?TxHandle,
+	db: sql.Database,
+	stmt: sql.Stmt,
+	params: List[storage.SqlValue],
+	var activeTx: ?sql.TxHandle,
 	var txFailed: Bool,
 	traceparent: String,
-) -> QueryResult ! DbError {
+) -> sql.QueryResult ! storage.DbError {
 	match stmt {
 		.Rollback => {
 			if let .Some(tx) = activeTx {
@@ -1473,12 +1484,12 @@ fun ExecConnStmt(
 			}
 			activeTx = .None
 			txFailed = false
-			return .Ok(QueryResult.Command("ROLLBACK", 0))
+			return .Ok(sql.QueryResult.Command("ROLLBACK", 0))
 		}
 		_ => {}
 	}
 	if txFailed {
-		return .Err(DbError.WithState(
+		return .Err(storage.DbError.WithState(
 			.TxConflict,
 			"25P02",
 			"current transaction is aborted, commands ignored until end of transaction block",
@@ -1487,12 +1498,12 @@ fun ExecConnStmt(
 	match stmt {
 		.Begin => {
 			if let .Some(_) = activeTx {
-				return .Ok(QueryResult.Command("BEGIN", 0))
+				return .Ok(sql.QueryResult.Command("BEGIN", 0))
 			}
 			let tx = try db.BeginTx()
 			activeTx = .Some(tx)
 			txFailed = false
-			return .Ok(QueryResult.Command("BEGIN", 0))
+			return .Ok(sql.QueryResult.Command("BEGIN", 0))
 		}
 		.Commit => {
 			match activeTx {
@@ -1500,9 +1511,9 @@ fun ExecConnStmt(
 					activeTx = .None
 					txFailed = false
 					try tx.Commit()
-					return .Ok(QueryResult.Command("COMMIT", 0))
+					return .Ok(sql.QueryResult.Command("COMMIT", 0))
 				}
-				.None => return .Ok(QueryResult.Command("COMMIT", 0))
+				.None => return .Ok(sql.QueryResult.Command("COMMIT", 0))
 			}
 		}
 		_ => {
@@ -1523,24 +1534,24 @@ fun ExecConnStmt(
 	}
 }
 
-fun HandleParseMsg(payload: Slice[U8], stmts: Map[String, PreparedStmt]) -> Unit ! DbError {
+fun HandleParseMsg(payload: Slice[U8], stmts: Map[String, PreparedStmt]) -> Unit ! storage.DbError {
 	let nPair = try ReadCStringChecked(payload, 0, payload.Len())
 	let qPair = try ReadCStringChecked(payload, nPair.1, payload.Len())
-	let numParams = try ReadI16BEChecked(payload, qPair.1) as I64
+	let numParams = try storage.ReadI16BEChecked(payload, qPair.1) as I64
 	if numParams < 0 || numParams > 4096 {
-		return .Err(DbError.New(.Protocol, "invalid Parse parameter count"))
+		return .Err(storage.DbError.New(.Protocol, "invalid Parse parameter count"))
 	}
 	let oids = List[I32].WithCapacity(numParams)
 	var pos = qPair.1 + 2
 	var i: I64 = 0
 	for i < numParams {
-		oids.Push(try ReadI32BEChecked(payload, pos))
+		oids.Push(try storage.ReadI32BEChecked(payload, pos))
 		pos += 4
 		i += 1
 	}
-	let parsed = try ParseSql(qPair.0)
+	let parsed = try sql.ParseSql(qPair.0)
 	if !stmts.Has(nPair.0) && stmts.Len() >= MAX_PREPARED_STMTS {
-		return .Err(DbError.WithState(.Protocol, "53200", "prepared statement limit exceeded (256)"))
+		return .Err(storage.DbError.WithState(.Protocol, "53200", "prepared statement limit exceeded (256)"))
 	}
 	stmts.Set(nPair.0, PreparedStmt{ sql: qPair.0; stmt: parsed; paramOids: oids })
 	.Ok(.())
@@ -1550,41 +1561,41 @@ fun HandleBindMsg(
 	payload: Slice[U8],
 	stmts: Map[String, PreparedStmt],
 	portals: Map[String, BoundPortal],
-) -> Unit ! DbError {
+) -> Unit ! storage.DbError {
 	let pPair = try ReadCStringChecked(payload, 0, payload.Len())
 	let sPair = try ReadCStringChecked(payload, pPair.1, payload.Len())
 	let prep = match stmts.Get(sPair.0) {
 		.Some(st) => st
-		.None => return .Err(DbError.WithState(.Protocol, "26000", "prepared statement does not exist: " + sPair.0))
+		.None => return .Err(storage.DbError.WithState(.Protocol, "26000", "prepared statement does not exist: " + sPair.0))
 	}
 	var pos = sPair.1
-	let numFmt = try ReadI16BEChecked(payload, pos) as I64
+	let numFmt = try storage.ReadI16BEChecked(payload, pos) as I64
 	pos += 2
 	if numFmt < 0 || numFmt > 4096 {
-		return .Err(DbError.New(.Protocol, "invalid Bind format count"))
+		return .Err(storage.DbError.New(.Protocol, "invalid Bind format count"))
 	}
 	let fmts = List[I16].WithCapacity(numFmt)
 	var fi: I64 = 0
 	for fi < numFmt {
-		fmts.Push(try ReadI16BEChecked(payload, pos))
+		fmts.Push(try storage.ReadI16BEChecked(payload, pos))
 		pos += 2
 		fi += 1
 	}
-	let numVals = try ReadI16BEChecked(payload, pos) as I64
+	let numVals = try storage.ReadI16BEChecked(payload, pos) as I64
 	pos += 2
 	if numVals < 0 || numVals > 4096 {
-		return .Err(DbError.New(.Protocol, "invalid Bind parameter value count"))
+		return .Err(storage.DbError.New(.Protocol, "invalid Bind parameter value count"))
 	}
-	let params = List[SqlValue].WithCapacity(numVals)
+	let params = List[storage.SqlValue].WithCapacity(numVals)
 	var vi: I64 = 0
 	for vi < numVals {
-		let flen = try ReadI32BEChecked(payload, pos) as I64
+		let flen = try storage.ReadI32BEChecked(payload, pos) as I64
 		pos += 4
 		if flen == -1 {
 			params.Push(.Null)
 		} else {
 			if flen < 0 || payload.Len() - pos < flen {
-				return .Err(DbError.New(.Protocol, "truncated Bind parameter value"))
+				return .Err(storage.DbError.New(.Protocol, "truncated Bind parameter value"))
 			}
 			let fmtCode = if numFmt == 0 {
 				0 as I16
@@ -1606,28 +1617,28 @@ fun HandleBindMsg(
 		vi += 1
 	}
 	if !portals.Has(pPair.0) && portals.Len() >= MAX_PORTALS {
-		return .Err(DbError.WithState(.Protocol, "53200", "portal limit exceeded (256)"))
+		return .Err(storage.DbError.WithState(.Protocol, "53200", "portal limit exceeded (256)"))
 	}
 	portals.Set(pPair.0, BoundPortal{ stmt: prep.stmt; params: params })
 	.Ok(.())
 }
 
 fun HandleDescribeMsg(
-	db: Database,
+	db: sql.Database,
 	payload: Slice[U8],
 	stmts: Map[String, PreparedStmt],
 	portals: Map[String, BoundPortal],
 	txBuf: List[U8],
-) -> Unit ! DbError {
+) -> Unit ! storage.DbError {
 	if payload.Len() < 2 {
-		return .Err(DbError.New(.Protocol, "truncated Describe message"))
+		return .Err(storage.DbError.New(.Protocol, "truncated Describe message"))
 	}
 	let kind = payload[0]
 	let nPair = try ReadCStringChecked(payload, 1, payload.Len())
 	if kind == b'S' {
 		let prep = match stmts.Get(nPair.0) {
 			.Some(s) => s
-			.None => return .Err(DbError.WithState(.Protocol, "26000", "prepared statement does not exist: " + nPair.0))
+			.None => return .Err(storage.DbError.WithState(.Protocol, "26000", "prepared statement does not exist: " + nPair.0))
 		}
 		WriteParameterDescription(txBuf, prep.paramOids)
 		let cols = try db.DescribeParsed(prep.stmt)
@@ -1641,7 +1652,7 @@ fun HandleDescribeMsg(
 	if kind == b'P' {
 		let portal = match portals.Get(nPair.0) {
 			.Some(p) => p
-			.None => return .Err(DbError.WithState(.Protocol, "34000", "portal does not exist: " + nPair.0))
+			.None => return .Err(storage.DbError.WithState(.Protocol, "34000", "portal does not exist: " + nPair.0))
 		}
 		let cols = try db.DescribeParsed(portal.stmt)
 		if cols.Len() > 0 {
@@ -1651,5 +1662,5 @@ fun HandleDescribeMsg(
 		}
 		return .Ok(.())
 	}
-	.Err(DbError.New(.Protocol, "invalid Describe target type"))
+	.Err(storage.DbError.New(.Protocol, "invalid Describe target type"))
 }

@@ -275,7 +275,7 @@ pub struct ResultColumn {
 
 @When(BuildTarget.HAS_THREADS)
 pub struct DbLock {
-	ch: Channel[Bool]
+	internal ch: Channel[Bool]
 }
 
 @When(BuildTarget.HAS_THREADS)
@@ -299,7 +299,7 @@ def DbLock {
 
 @When(!BuildTarget.HAS_THREADS)
 pub struct DbLock {
-	dummy: I64
+	internal dummy: I64
 }
 
 @When(!BuildTarget.HAS_THREADS)
