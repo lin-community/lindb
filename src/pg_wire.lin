@@ -15,6 +15,7 @@ import std.net
 import std.rand
 import std.strings
 import std.time
+import tls
 
 pub const PG_PROTOCOL_V3: I32 = 196608 as I32
 pub const PG_CANCEL_REQUEST_CODE: I32 = 80877102 as I32
@@ -595,6 +596,65 @@ fun DecodeBindParam(raw: Slice[U8], fmtCode: I16, oid: I32) -> SqlValue {
 
 // --- PostgreSQL v3.0 TCP Server ---
 
+/// TLS 1.3 (+ optional mTLS) configuration for PostgreSQL Wire v3.0 `SSLRequest` (`80877103`) upgrade.
+pub struct PgTlsConfig {
+	pub certPem: String = ""
+	pub keyPem: String = ""
+	pub requireClientAuth: Bool = false
+	pub clientRootCaPem: String = ""
+	/// When `true`, rejects unencrypted `StartupMessage` connections before SCRAM authentication.
+	pub requireTls: Bool = false
+	pub enablePostQuantum: Bool = true
+}
+
+/// Validates TLS 1.3 server PEM certificate, Ed25519 private key match, and optional mTLS root CA
+/// bundle fail-closed before binding `PgServer`.
+pub fun BuildValidatedPgTlsConfig(cfg: PgTlsConfig) -> tls.TlsServerConfig ! DbError {
+	if cfg.certPem.Len() == 0 || cfg.keyPem.Len() == 0 {
+		return .Err(DbError.New(.Protocol, "PG TLS requires both certPem and keyPem (fail-closed)"))
+	}
+	let certs = match tls.ParseX509PemBundle(cfg.certPem) {
+		.Ok(cs) => cs
+		.Err(e) => return .Err(DbError.New(.Protocol, "invalid PG TLS certPem: " + e))
+	}
+	if certs.Len() == 0 {
+		return .Err(DbError.New(.Protocol, "PG TLS certPem contains no certificates"))
+	}
+	let parsedKey = match crypto.PrivateKey.ParsePem(cfg.keyPem.Bytes()) {
+		.Ok(k) => k
+		.Err(e) => return .Err(DbError.New(.Protocol, "invalid PG TLS keyPem: " + e.ToString()))
+	}
+	let pkBox = box parsedKey
+	defer {
+		(*pkBox).Zeroize()
+	}
+	if let .Err(e) = tls.ValidateLeafCertMatchesPrivateKey(certs[0], *pkBox) {
+		return .Err(DbError.New(.Protocol, "PG TLS leaf cert does not match private key: " + e))
+	}
+	var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(cfg.certPem, cfg.keyPem) {
+		.Ok(c) => c
+		.Err(e) => return .Err(DbError.New(.Protocol, "PG TLS Ed25519 config failed: " + e))
+	}
+	srvCfg.enablePostQuantum = cfg.enablePostQuantum
+	srvCfg.readTimeoutMs = 60000
+	srvCfg.writeTimeoutMs = 30000
+	if cfg.requireClientAuth {
+		if cfg.clientRootCaPem.Len() == 0 {
+			return .Err(DbError.New(.Protocol, "PG mTLS requireClientAuth requires non-empty clientRootCaPem"))
+		}
+		let roots = match tls.ParseX509PemBundle(cfg.clientRootCaPem) {
+			.Ok(rs) => rs
+			.Err(e) => return .Err(DbError.New(.Protocol, "invalid PG mTLS clientRootCaPem: " + e))
+		}
+		if roots.Len() == 0 {
+			return .Err(DbError.New(.Protocol, "PG mTLS clientRootCaPem contains no certificates"))
+		}
+		srvCfg.requireClientAuth = true
+		srvCfg.clientRootCaPem = cfg.clientRootCaPem
+	}
+	.Ok(srvCfg)
+}
+
 /// Configuration for `PgServer`.
 pub struct PgServerConfig {
 	pub listenAddr: String
@@ -602,6 +662,10 @@ pub struct PgServerConfig {
 	pub password: String
 	pub trustMode: Bool
 	pub maxConns: I64
+	/// Optional TLS 1.3 (+mTLS) configuration enabling `SSLRequest` `'S'` upgrade.
+	pub tlsConfig: ?PgTlsConfig = .None
+	/// Reject unencrypted `StartupMessage` connections before SCRAM authentication.
+	pub tlsRequire: Bool = false
 }
 
 def PgServerConfig {
@@ -612,6 +676,8 @@ def PgServerConfig {
 			password: ""
 			trustMode: false
 			maxConns: 256
+			tlsConfig: .None
+			tlsRequire: false
 		}
 	}
 }
@@ -627,11 +693,14 @@ struct BoundPortal {
 	params: List[SqlValue]
 }
 
-/// Multi-connection PostgreSQL Wire Protocol v3.0 server built directly on `std.net.TcpListener`.
+/// Multi-connection PostgreSQL Wire Protocol v3.0 server built directly on `std.net.TcpListener`
+/// with optional native RFC 8446 TLS 1.3 (+mTLS) upgrade on `SSLRequest` (`80877103`).
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub struct PgServer {
 	db: Database
 	config: PgServerConfig
+	tlsServerCfg: ?tls.TlsServerConfig
+	requireTls: Bool
 	listener: net.TcpListener
 	boundPort: U16
 	stopped: ^atomic.Bool
@@ -642,6 +711,16 @@ pub struct PgServer {
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 def PgServer {
 	pub fun Bind(db: Database, config: PgServerConfig) -> PgServer ! DbError {
+		var tlsSrvOpt: ?tls.TlsServerConfig = .None
+		var reqTls = config.tlsRequire
+		if let .Some(tcfg) = config.tlsConfig {
+			tlsSrvOpt = .Some(try BuildValidatedPgTlsConfig(tcfg))
+			if tcfg.requireTls {
+				reqTls = true
+			}
+		} else if reqTls {
+			return .Err(DbError.New(.Protocol, "tlsRequire=true requires a valid tlsConfig (fail-closed)"))
+		}
 		let addr = match net.SocketAddr.Parse(config.listenAddr) {
 			.Some(a) => a
 			.None => return .Err(DbError.New(.Protocol, "invalid listen address: " + config.listenAddr))
@@ -654,6 +733,8 @@ def PgServer {
 		.Ok(PgServer{
 			db: db
 			config: config
+			tlsServerCfg: tlsSrvOpt
+			requireTls: reqTls
 			listener: ln
 			boundPort: port
 			stopped: box atomic.Bool.New(false)
@@ -664,6 +745,14 @@ def PgServer {
 
 	pub fun Port(self) -> U16 {
 		self.boundPort
+	}
+
+	pub fun Observability(self) -> DbObservability {
+		self.db.Observability()
+	}
+
+	pub fun RenderMetrics(self) -> String {
+		self.db.RenderMetrics()
 	}
 
 	pub fun StartBackground(self) {
@@ -689,22 +778,26 @@ def PgServer {
 					let cur = (*self.activeConns).FetchAdd(1) + 1
 					if cur > maxC {
 						_ = (*self.activeConns).FetchSub(1)
-						var s = stream
+						var ps = PgWireStream.Plain(stream)
 						let errBuf = List[U8].WithCapacity(128)
 						WriteErrorResponse(errBuf, "FATAL", "53300", "too many connections for lindb")
-						_ = WriteAllPg(var s, errBuf.AsSlice())
-						s.Close()
+						_ = WriteAllPg(var ps, errBuf.AsSlice())
+						ps.Close()
 						continue
 					}
 					let db = self.db
 					let cfg = self.config
+					let tlsSrv = self.tlsServerCfg
+					let reqTls = self.requireTls
 					let activePtr = self.activeConns
 					let pid = ((*self.nextBackendId).FetchAdd(1) + 1) as I32
+					db.Observability().ConnectionOpened()
 					_ = spawn {
 						defer {
+							db.Observability().ConnectionClosed()
 							_ = (*activePtr).FetchSub(1)
 						}
-						HandlePgConnection(db, cfg, stream, pid)
+						HandlePgConnection(db, cfg, tlsSrv, reqTls, stream, pid)
 					}
 				}
 				.Err(_) => {
@@ -725,35 +818,108 @@ def PgServer {
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun WriteAllPg(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
-	var pos: I64 = 0
-	let n = data.Len()
-	for pos < n {
-		match stream.Write(data[pos..n]) {
-			.Ok(w) => {
-				if w <= 0 {
-					return false
-				}
-				pos += w
-			}
-			.Err(_) => return false
-		}
-	}
-	true
+enum PgWireStream {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun ReadExactAtLeast(var stream: net.TcpStream, buf: List[U8], pos: I64, need: I64) -> Bool {
+def PgWireStream {
+	fun IsTls(self) -> Bool {
+		match self {
+			.Tls(_) => true
+			.Plain(_) => false
+		}
+	}
+
+	fun ReadInto(var self, buf: List[U8], want: I64) -> I64 {
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let r = match tcp.Read(buf, want) {
+					.Ok(n) => n
+					.Err(_) => -1
+				}
+				*self = .Plain(tcp)
+				r
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				let r = match ts.ReadIo(buf, want) {
+					.Ok(n) => n
+					.Err(_) => -1
+				}
+				*self = .Tls(ts)
+				r
+			}
+		}
+	}
+
+	fun WriteAll(var self, data: Slice[U8]) -> Bool {
+		if data.Len() == 0 {
+			return true
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				var pos: I64 = 0
+				let n = data.Len()
+				for pos < n {
+					match tcp.Write(data[pos..n]) {
+						.Ok(w) => {
+							if w <= 0 {
+								*self = .Plain(tcp)
+								return false
+							}
+							pos += w
+						}
+						.Err(_) => {
+							*self = .Plain(tcp)
+							return false
+						}
+					}
+				}
+				*self = .Plain(tcp)
+				true
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				let ok = ts.WriteIo(data).IsOk()
+				*self = .Tls(ts)
+				ok
+			}
+		}
+	}
+
+	fun Close(var self) {
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.Close()
+				*self = .Plain(tcp)
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				ts.Close()
+				*self = .Tls(ts)
+			}
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun WriteAllPg(var stream: PgWireStream, data: Slice[U8]) -> Bool {
+	stream.WriteAll(data)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadExactAtLeast(var stream: PgWireStream, buf: List[U8], pos: I64, need: I64) -> Bool {
 	for buf.Len() - pos < need {
 		let remain = need - (buf.Len() - pos)
 		let want = if remain > 16384 { remain } else { 16384 }
-		match stream.Read(buf, want) {
-			.Ok(n) => {
-				if n <= 0 {
-					return false
-				}
-			}
-			.Err(_) => return false
+		let n = stream.ReadInto(buf, want)
+		if n <= 0 {
+			return false
 		}
 	}
 	true
@@ -780,19 +946,28 @@ fun CompactPgBuf(buf: List[U8], pos: I64) -> I64 {
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream, backendPid: I32) {
-	var stream = stream0
+fun HandlePgConnection(
+	db: Database,
+	cfg: PgServerConfig,
+	tlsSrvOpt: ?tls.TlsServerConfig,
+	requireTls: Bool,
+	stream0: net.TcpStream,
+	backendPid: I32,
+) {
+	var rawTcp = stream0
+	_ = rawTcp.SetNoDelay(true)
+	rawTcp.SetReadTimeout(time.Duration.FromMillis(60000))
+	rawTcp.SetWriteTimeout(time.Duration.FromMillis(30000))
+	var stream = PgWireStream.Plain(rawTcp)
 	defer stream.Close()
-	_ = stream.SetNoDelay(true)
-	stream.SetReadTimeout(time.Duration.FromMillis(60000))
-	stream.SetWriteTimeout(time.Duration.FromMillis(30000))
 
 	let rxBuf = List[U8].WithCapacity(4096)
 	var rxPos: I64 = 0
 	let txBuf = List[U8].WithCapacity(4096)
 
-	// --- Phase 1: Startup / SSLRequest / CancelRequest Handshake ---
+	// --- Phase 1: Startup / SSLRequest (`80877103`) -> TLS 1.3 (+mTLS) / CancelRequest Handshake ---
 	var startupUser = ""
+	var connTraceparent = ""
 	for true {
 		if !ReadExactAtLeast(var stream, rxBuf, rxPos, 8) {
 			return
@@ -815,13 +990,44 @@ fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream
 			return
 		}
 		if code == PG_SSL_REQUEST_CODE {
-			rxPos += totalLen
-			rxPos = CompactPgBuf(rxBuf, rxPos)
-			let noSsl: List[U8] = [b'N']
-			if !WriteAllPg(var stream, noSsl.AsSlice()) {
+			if stream.IsTls() {
+				// Reject nested SSLRequest over an already-upgraded TLS stream.
+				txBuf.Clear()
+				WriteErrorResponse(txBuf, "FATAL", "08P01", "SSL already active on connection")
+				_ = WriteAllPg(var stream, txBuf.AsSlice())
 				return
 			}
-			continue
+			rxPos += totalLen
+			rxPos = CompactPgBuf(rxBuf, rxPos)
+			match tlsSrvOpt {
+				.Some(tlsCfg) => {
+					let yesSsl: List[U8] = [b'S']
+					if !WriteAllPg(var stream, yesSsl.AsSlice()) {
+						return
+					}
+					// Upgrade underlying TCP stream in-place via RFC 8446 TLS 1.3 (+ optional mTLS)!
+					match tls.TlsServer.Accept(rawTcp, tlsCfg) {
+						.Ok(tlsStream) => {
+							db.Observability().RecordTlsHandshake("ok")
+							stream = .Tls(tlsStream)
+							rxBuf.Clear()
+							rxPos = 0
+							continue
+						}
+						.Err(_) => {
+							db.Observability().RecordTlsHandshake("err")
+							return
+						}
+					}
+				}
+				.None => {
+					let noSsl: List[U8] = [b'N']
+					if !WriteAllPg(var stream, noSsl.AsSlice()) {
+						return
+					}
+					continue
+				}
+			}
 		}
 		if code == PG_CANCEL_REQUEST_CODE {
 			return
@@ -829,6 +1035,14 @@ fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream
 		if code != PG_PROTOCOL_V3 {
 			txBuf.Clear()
 			WriteErrorResponse(txBuf, "FATAL", "0A000", "unsupported PostgreSQL protocol version")
+			_ = WriteAllPg(var stream, txBuf.AsSlice())
+			return
+		}
+		// Enforce `--tls-require` fail-closed BEFORE SCRAM authentication!
+		if requireTls && !stream.IsTls() {
+			db.Observability().RecordTlsHandshake("rejected_plaintext")
+			txBuf.Clear()
+			WriteErrorResponse(txBuf, "FATAL", "28000", "TLS 1.3 connection required (SSLRequest mandatory)")
 			_ = WriteAllPg(var stream, txBuf.AsSlice())
 			return
 		}
@@ -849,6 +1063,8 @@ fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream
 			}
 			if kp.0 == "user" {
 				startupUser = vp.0
+			} else if kp.0 == "traceparent" {
+				connTraceparent = vp.0
 			}
 			p = vp.1
 		}
@@ -1072,7 +1288,7 @@ fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream
 				for pi < parts.Len() {
 					match ParseSql(parts[pi]) {
 						.Ok(stmt) => {
-							match ExecConnStmt(db, stmt, [], var activeTx, var txFailed) {
+							match ExecConnStmt(db, stmt, [], var activeTx, var txFailed, connTraceparent) {
 								.Ok(res) => {
 									if res.columns.Len() > 0 {
 										WriteRowDescription(txBuf, res.columns)
@@ -1160,7 +1376,7 @@ fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream
 			}
 			match portals.Get(pPair.0) {
 				.Some(portal) => {
-					match ExecConnStmt(db, portal.stmt, portal.params, var activeTx, var txFailed) {
+					match ExecConnStmt(db, portal.stmt, portal.params, var activeTx, var txFailed, connTraceparent) {
 						.Ok(res) => {
 							var ri: I64 = 0
 							for ri < res.rows.Len() {
@@ -1207,7 +1423,7 @@ fun HandlePgConnection(db: Database, cfg: PgServerConfig, stream0: net.TcpStream
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
-	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.1.0)")
+	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.2.0)")
 	WriteParameterStatus(out, "server_encoding", "UTF8")
 	WriteParameterStatus(out, "client_encoding", "UTF8")
 	WriteParameterStatus(out, "DateStyle", "ISO, MDY")
@@ -1218,19 +1434,15 @@ fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun ReadOneFrontendFrame(var stream: net.TcpStream, rxBuf: List[U8], rxPos0: I64) -> ?struct(PgFrontendFrame, I64) {
+fun ReadOneFrontendFrame(var stream: PgWireStream, rxBuf: List[U8], rxPos0: I64) -> ?struct(PgFrontendFrame, I64) {
 	let pos = rxPos0
 	for true {
 		match ParsePgFrontendFrame(rxBuf.AsSlice(), pos) {
 			.Ok(.Some(fr)) => return .Some(.(fr, pos + fr.consumed))
 			.Ok(.None) => {
-				match stream.Read(rxBuf, 16384) {
-					.Ok(n) => {
-						if n <= 0 {
-							return .None
-						}
-					}
-					.Err(_) => return .None
+				let n = stream.ReadInto(rxBuf, 16384)
+				if n <= 0 {
+					return .None
 				}
 			}
 			.Err(_) => return .None
@@ -1252,6 +1464,7 @@ fun ExecConnStmt(
 	params: List[SqlValue],
 	var activeTx: ?TxHandle,
 	var txFailed: Bool,
+	traceparent: String,
 ) -> QueryResult ! DbError {
 	match stmt {
 		.Rollback => {
@@ -1297,7 +1510,7 @@ fun ExecConnStmt(
 				.Some(tx) => tx.TxId()
 				.None => 0
 			}
-			match db.ExecParsed(stmt, params, txId) {
+			match db.ExecParsedWithTrace(stmt, params, txId, traceparent) {
 				.Ok(r) => .Ok(r)
 				.Err(e) => {
 					if txId > 0 {

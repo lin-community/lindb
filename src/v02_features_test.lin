@@ -1,0 +1,767 @@
+//! Comprehensive v0.2.0 test suite for `lindb`:
+//! 1. Composite indexes (`CREATE [UNIQUE] INDEX ON tbl (c1, c2, ...)`), leftmost-prefix `IndexScan`,
+//!    atomic `INSERT`/`UPDATE`/`DELETE` + `UNIQUE` conflict rollback + WAL restart recovery.
+//! 2. `ALTER TABLE` (`ADD COLUMN` with `DEFAULT`/`NOT NULL`, `DROP COLUMN` rejecting indexed/FK/PK cols,
+//!    `RENAME COLUMN`, `RENAME TO`) + WAL/catalog crash recovery.
+//! 3. Foreign keys (`ON DELETE RESTRICT | CASCADE | SET NULL`, child INSERT/UPDATE, parent UPDATE/DELETE,
+//!    `DROP TABLE` protection, atomic rollback).
+//! 4. Subqueries (`WHERE col [NOT] IN (SELECT ...)`, scalar `= (SELECT ...)`, `>1` row fail-closed `21000`,
+//!    `MAX_SUBQUERY_DEPTH = 8` DoS cap `54001`).
+//! 5. Real PG Wire v3.0 `SSLRequest (80877103)` -> TLS 1.3 (+mTLS) upgrade, plaintext rejection when
+//!    `--tls-require`, bad/missing client cert rejection, full `SCRAM-SHA-256` over TLS 1.3,
+//!    and Prometheus + OpenTelemetry (`traceparent` / OTLP JSON) observability.
+
+@file:When(BuildTarget.IS_TEST)
+
+import otel
+import std.crypto
+import std.encoding
+import std.strings
+import std.testing
+import tls
+
+import std.net
+import std.time
+
+fun WrapTestCertPem(der: Slice[U8]) -> String {
+	"-----BEGIN CERTIFICATE-----\n" + encoding.Base64Encode(der) + "\n-----END CERTIFICATE-----\n"
+}
+
+// --- 1. Composite Indexes (Leftmost-Prefix Scan, UNIQUE Rollback & Restart Recovery) ---
+
+@Test
+pub fun TestCompositeIndexLeftmostPrefixUniqueAndRecovery(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/composite.lindb"
+
+	let db = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenFile failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(db.Exec("CREATE TABLE orders (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, status TEXT NOT NULL, amount BIGINT NOT NULL)")
+		.IsOk())
+	t.Assert(db.Exec("CREATE UNIQUE INDEX idx_tenant_status ON orders (tenant, status)").IsOk())
+	t.Assert(db.Exec("INSERT INTO orders VALUES (1, 'acme', 'paid', 500), (2, 'acme', 'open', 200), (3, 'beta', 'paid', 900)")
+		.IsOk())
+
+	// Composite UNIQUE conflict MUST fail with 23505 and preserve original rows atomically!
+	match db.Exec("INSERT INTO orders VALUES (4, 'acme', 'paid', 777)") {
+		.Ok(_) => t.Fail("duplicate composite UNIQUE key must fail")
+		.Err(e) => t.Equal(e.sqlState, "23505")
+	}
+
+	// Full 2-col prefix uses IndexScan (prefix=2).
+	let expFull = match db.Query("EXPLAIN SELECT id, amount FROM orders WHERE tenant = 'acme' AND status = 'paid'") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var sawPrefix2 = false
+	for row in expFull.rows {
+		if row[0]
+				.ToDisplay()
+				.Contains("IndexScan on orders using idx_tenant_status (prefix=2)") {
+			sawPrefix2 = true
+		}
+	}
+	t.Assert(sawPrefix2, "EXPLAIN uses composite index prefix=2")
+
+	let qFull = match db.Query("SELECT id, amount FROM orders WHERE tenant = 'acme' AND status = 'paid'") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qFull.rows.Len(), 1)
+	t.Equal(qFull.rows[0][0].ToDisplay(), "1")
+	t.Equal(qFull.rows[0][1].ToDisplay(), "500")
+
+	// Leftmost 1-col prefix (`WHERE tenant = 'acme'`) uses IndexScan (prefix=1)!
+	let expPref1 = match db.Query("EXPLAIN SELECT id FROM orders WHERE tenant = 'acme' ORDER BY id") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	var sawPrefix1 = false
+	for row in expPref1.rows {
+		if row[0]
+				.ToDisplay()
+				.Contains("IndexScan on orders using idx_tenant_status (prefix=1)") {
+			sawPrefix1 = true
+		}
+	}
+	t.Assert(sawPrefix1, "EXPLAIN uses leftmost prefix=1")
+
+	let qPref1 = match db.Query("SELECT id FROM orders WHERE tenant = 'acme' ORDER BY id") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qPref1.rows.Len(), 2)
+	t.Equal(qPref1.rows[0][0].ToDisplay(), "1")
+	t.Equal(qPref1.rows[1][0].ToDisplay(), "2")
+
+	// Non-leftmost predicate (`WHERE status = 'paid'`) falls back cleanly to SeqScan!
+	let expSeq = match db.Query("EXPLAIN SELECT id FROM orders WHERE status = 'paid'") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	var sawSeq = false
+	for row in expSeq.rows {
+		if row[0].ToDisplay().Contains("SeqScan on orders") {
+			sawSeq = true
+		}
+	}
+	t.Assert(sawSeq, "non-leftmost column falls back to SeqScan")
+
+	// UPDATE + DELETE maintain composite index atomically!
+	t.Assert(db.Exec("UPDATE orders SET status = 'shipped' WHERE id = 2").IsOk())
+	let qShipped = match db.Query("SELECT id FROM orders WHERE tenant = 'acme' AND status = 'shipped'") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qShipped.rows.Len(), 1)
+	t.Equal(qShipped.rows[0][0].ToDisplay(), "2")
+	t.Assert(db.Exec("DELETE FROM orders WHERE id = 1").IsOk())
+	// After deleting ('acme','paid'), inserting a new ('acme','paid') succeeds!
+	t.Assert(db.Exec("INSERT INTO orders VALUES (5, 'acme', 'paid', 600)").IsOk())
+	t.Assert(db.Close().IsOk())
+
+	// Reopen from disk and verify composite index & WAL/catalog persistence!
+	let db2 = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("reopen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db2.Close()
+	}
+	let qAfter = match db2.Query("SELECT id, amount FROM orders WHERE tenant = 'acme' AND status = 'paid'") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qAfter.rows.Len(), 1)
+	t.Equal(qAfter.rows[0][0].ToDisplay(), "5")
+	t.Equal(qAfter.rows[0][1].ToDisplay(), "600")
+}
+
+// --- 2. ALTER TABLE (ADD/DROP/RENAME COLUMN, RENAME TO) & Crash Recovery ---
+
+@Test
+pub fun TestAlterTableAndWalPersistence(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/alter.lindb"
+
+	let db = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(db.Exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, tag TEXT)").IsOk())
+	t.Assert(db.Exec("CREATE INDEX idx_users_tag ON users (tag)").IsOk())
+	t.Assert(db.Exec("CREATE TABLE audit_ref (id BIGINT PRIMARY KEY, uid BIGINT REFERENCES users(id) ON DELETE RESTRICT)")
+		.IsOk())
+	t.Assert(db.Exec("INSERT INTO users VALUES (1, 'alice', 'vip'), (2, 'bob', 'std')").IsOk())
+	t.Assert(db.Exec("INSERT INTO audit_ref VALUES (10, 1)").IsOk())
+
+	// ADD COLUMN NOT NULL without DEFAULT on non-empty table MUST fail with 23502!
+	match db.Exec("ALTER TABLE users ADD COLUMN score BIGINT NOT NULL") {
+		.Ok(_) => t.Fail("ADD NOT NULL without DEFAULT must fail on non-empty table")
+		.Err(e) => t.Equal(e.sqlState, "23502")
+	}
+
+	// ADD COLUMN with DEFAULT backfills existing rows & applies to future INSERTs!
+	t.Assert(db.Exec("ALTER TABLE users ADD COLUMN score BIGINT NOT NULL DEFAULT 100").IsOk())
+	t.Assert(db.Exec("INSERT INTO users (id, name, tag) VALUES (3, 'carol', 'vip')").IsOk())
+	let qScore = match db.Query("SELECT id, score FROM users ORDER BY id") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qScore.rows.Len(), 3)
+	t.Equal(qScore.rows[0][1].ToDisplay(), "100")
+	t.Equal(qScore.rows[2][1].ToDisplay(), "100")
+
+	// DROP COLUMN on PK or indexed or FK-referenced column MUST fail closed (2BP01)!
+	match db.Exec("ALTER TABLE users DROP COLUMN id") {
+		.Ok(_) => t.Fail("DROP PK column must fail")
+		.Err(e) => t.Equal(e.sqlState, "2BP01")
+	}
+	match db.Exec("ALTER TABLE users DROP COLUMN tag") {
+		.Ok(_) => t.Fail("DROP indexed column must fail")
+		.Err(e) => t.Equal(e.sqlState, "2BP01")
+	}
+
+	// ADD + DROP unreferenced column succeeds cleanly!
+	t.Assert(db.Exec("ALTER TABLE users ADD COLUMN scratch TEXT DEFAULT 'x'").IsOk())
+	t.Assert(db.Exec("ALTER TABLE users DROP COLUMN scratch").IsOk())
+
+	// RENAME COLUMN and RENAME TO preserve data, indexes, and child FK references!
+	t.Assert(db.Exec("ALTER TABLE users RENAME COLUMN score TO points").IsOk())
+	t.Assert(db.Exec("ALTER TABLE users RENAME TO accounts").IsOk())
+	t.Assert(db.Query("SELECT * FROM users").IsErr(), "old table name no longer exists")
+	let qAcc = match db.Query("SELECT id, points FROM accounts WHERE tag = 'vip' ORDER BY id") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("SELECT renamed table failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(qAcc.rows.Len(), 2)
+	t.Equal(qAcc.rows[0][1].ToDisplay(), "100")
+	// Child FK still blocks deleting referenced row 1 on renamed parent table `accounts`!
+	match db.Exec("DELETE FROM accounts WHERE id = 1") {
+		.Ok(_) => t.Fail("FK RESTRICT must still hold after parent RENAME TO")
+		.Err(e) => t.Equal(e.sqlState, "23503")
+	}
+	t.Assert(db.Close().IsOk())
+
+	// Reopen and verify full altered schema survived persistence!
+	let db2 = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("reopen after ALTER failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db2.Close()
+	}
+	let q2 = match db2.Query("SELECT id, name, points FROM accounts WHERE id = 3") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(q2.rows.Len(), 1)
+	t.Equal(q2.rows[0][1].ToDisplay(), "carol")
+	t.Equal(q2.rows[0][2].ToDisplay(), "100")
+}
+
+// --- 3. Foreign Keys (`RESTRICT`, `CASCADE`, `SET NULL`) & Atomic Rollback ---
+
+@Test
+pub fun TestForeignKeysRestrictCascadeSetNull(t: ^testing.Test) {
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	t.Assert(db.Exec("CREATE TABLE depts (id BIGINT PRIMARY KEY, title TEXT NOT NULL)").IsOk())
+	t.Assert(db.Exec("CREATE TABLE emp_restrict (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES depts(id) ON DELETE RESTRICT)")
+		.IsOk())
+	t.Assert(db.Exec("CREATE TABLE emp_cascade (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES depts(id) ON DELETE CASCADE)")
+		.IsOk())
+	t.Assert(db.Exec("CREATE TABLE emp_setnull (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES depts(id) ON DELETE SET NULL)")
+		.IsOk())
+
+	t.Assert(db.Exec("INSERT INTO depts VALUES (1, 'eng'), (2, 'ops')").IsOk())
+
+	// Child INSERT referencing nonexistent parent MUST fail (23503)!
+	match db.Exec("INSERT INTO emp_restrict VALUES (100, 999)") {
+		.Ok(_) => t.Fail("orphan child INSERT must fail FK")
+		.Err(e) => t.Equal(e.sqlState, "23503")
+	}
+	// Child INSERT with NULL FK is allowed by SQL standard.
+	t.Assert(db.Exec("INSERT INTO emp_setnull VALUES (301, NULL)").IsOk())
+	t.Assert(db.Exec("INSERT INTO emp_restrict VALUES (101, 1)").IsOk())
+	t.Assert(db.Exec("INSERT INTO emp_cascade VALUES (201, 1), (202, 2)").IsOk())
+	t.Assert(db.Exec("INSERT INTO emp_setnull VALUES (302, 1)").IsOk())
+
+	// Parent UPDATE modifying referenced key while child exists MUST fail (23503)!
+	match db.Exec("UPDATE depts SET id = 99 WHERE id = 1") {
+		.Ok(_) => t.Fail("parent PK update referenced by child must fail")
+		.Err(e) => t.Equal(e.sqlState, "23503")
+	}
+
+	// DROP parent table while referenced MUST fail (2BP01)!
+	match db.Exec("DROP TABLE depts") {
+		.Ok(_) => t.Fail("DROP referenced parent table must fail")
+		.Err(e) => t.Equal(e.sqlState, "2BP01")
+	}
+
+	// Parent DELETE blocked by RESTRICT child MUST roll back atomically (cascade/setnull untouched)!
+	match db.Exec("DELETE FROM depts WHERE id = 1") {
+		.Ok(_) => t.Fail("DELETE with RESTRICT child must fail")
+		.Err(e) => t.Equal(e.sqlState, "23503")
+	}
+	t.Equal((db.Query("SELECT id FROM depts WHERE id = 1") ?? QueryResult.Command("", 0)).rows.Len(), 1)
+	t.Equal((db.Query("SELECT id FROM emp_cascade WHERE id = 201") ?? QueryResult.Command("", 0)).rows.Len(), 1)
+
+	// Remove RESTRICT blocker, then DELETE parent id=1 -> CASCADE deletes 201, SET NULL nulls 302!
+	t.Assert(db.Exec("DELETE FROM emp_restrict WHERE id = 101").IsOk())
+	t.Assert(db.Exec("DELETE FROM depts WHERE id = 1").IsOk())
+
+	t.Equal((db.Query("SELECT id FROM emp_cascade") ?? QueryResult.Command("", 0)).rows.Len(), 1)
+	let qNull = match db.Query("SELECT dept_id FROM emp_setnull WHERE id = 302") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qNull.rows.Len(), 1)
+	t.Assert(qNull.rows[0][0].IsNull(), "ON DELETE SET NULL cleared child FK column")
+}
+
+// --- 4. Subqueries (`IN`, `NOT IN`, Scalar `= (SELECT ...)`, >1 Row Error, Depth Cap) ---
+
+@Test
+pub fun TestSubqueriesInNotInScalarAndDepthCap(t: ^testing.Test) {
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	t.Assert(db.Exec("CREATE TABLE items (id BIGINT PRIMARY KEY, cat TEXT, price BIGINT)").IsOk())
+	t.Assert(db.Exec("CREATE TABLE featured (cat TEXT PRIMARY KEY)").IsOk())
+	t.Assert(db.Exec("INSERT INTO items VALUES (1, 'book', 20), (2, 'tech', 100), (3, 'tech', 250), (4, 'food', 10)")
+		.IsOk())
+	t.Assert(db.Exec("INSERT INTO featured VALUES ('tech'), ('book')").IsOk())
+
+	// IN (SELECT ...)
+	let qIn = match db.Query("SELECT id FROM items WHERE cat IN (SELECT cat FROM featured) ORDER BY id") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("IN subquery failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(qIn.rows.Len(), 3)
+	t.Equal(qIn.rows[0][0].ToDisplay(), "1")
+	t.Equal(qIn.rows[2][0].ToDisplay(), "3")
+
+	// NOT IN (SELECT ...)
+	let qNotIn = match db.Query("SELECT id FROM items WHERE cat NOT IN (SELECT cat FROM featured)") {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	t.Equal(qNotIn.rows.Len(), 1)
+	t.Equal(qNotIn.rows[0][0].ToDisplay(), "4")
+
+	// Scalar subquery `= (SELECT MAX(price) ...)`
+	let qMax = match db.Query("SELECT id, price FROM items WHERE price = (SELECT MAX(price) FROM items)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("scalar subquery failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(qMax.rows.Len(), 1)
+	t.Equal(qMax.rows[0][0].ToDisplay(), "3")
+
+	// Scalar subquery returning > 1 row MUST fail-closed with SQLSTATE 21000!
+	match db.Query("SELECT id FROM items WHERE price = (SELECT price FROM items)") {
+		.Ok(_) => t.Fail("multi-row scalar subquery must fail")
+		.Err(e) => t.Equal(e.sqlState, "21000")
+	}
+
+	// Subquery nesting > MAX_SUBQUERY_DEPTH (8) MUST fail-closed with DepthExceeded (54001)!
+	let deepSql = "SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1)))))))))"
+	match db.Query(deepSql) {
+		.Ok(_) => t.Fail("subquery depth > 8 must fail")
+		.Err(e) => t.Equal(e.sqlState, "54001")
+	}
+}
+
+// --- 5. Real PG Wire v3.0 `SSLRequest` -> TLS 1.3 (+mTLS) + SCRAM-SHA-256 + Prometheus/OTel ---
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun BuildStartupPacketBytes(user: String, traceparent: String) -> List[U8] {
+	let body = List[U8].WithCapacity(128)
+	AppendU32BE(body, PG_PROTOCOL_V3 as U32)
+	body.AppendSlice("user".Bytes())
+	body.Push(0u8)
+	body.AppendSlice(user.Bytes())
+	body.Push(0u8)
+	if traceparent.Len() > 0 {
+		body.AppendSlice("traceparent".Bytes())
+		body.Push(0u8)
+		body.AppendSlice(traceparent.Bytes())
+		body.Push(0u8)
+	}
+	body.Push(0u8)
+	let pkt = List[U8].WithCapacity(4 + body.Len())
+	AppendU32BE(pkt, (4 + body.Len()) as U32)
+	pkt.AppendSlice(body.AsSlice())
+	pkt
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun BuildSslRequestPacket() -> List[U8] {
+	let pkt = List[U8].WithCapacity(8)
+	AppendU32BE(pkt, 8u32)
+	AppendU32BE(pkt, PG_SSL_REQUEST_CODE as U32)
+	pkt
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun PgReadFrameFromTls(var ts: tls.TlsStream, rxBuf: List[U8], var rxPos: I64) -> ?PgFrontendFrame {
+	for true {
+		match ParsePgFrontendFrame(rxBuf.AsSlice(), rxPos) {
+			.Ok(.Some(fr)) => {
+				rxPos += fr.consumed
+				return .Some(fr)
+			}
+			.Ok(.None) => {
+				match ts.ReadIo(rxBuf, 4096) {
+					.Ok(n) => if n <= 0 {
+						return .None
+					}
+					.Err(_) => return .None
+				}
+			}
+			.Err(_) => return .None
+		}
+	}
+	.None
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestPgWireTls13MtlsScramAndObservability(t: ^testing.Test) {
+	// A. Fail-closed TLS config validations!
+	let memDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	t.Assert(
+		BuildValidatedPgTlsConfig(PgTlsConfig{ certPem: "bad"; keyPem: "bad" }).IsErr(),
+		"invalid PG TLS PEM must fail-closed",
+	)
+	var badReqCfg = PgServerConfig.Default()
+	badReqCfg.listenAddr = "127.0.0.1:0"
+	badReqCfg.tlsRequire = true
+	t.Assert(PgServer.Bind(memDb, badReqCfg).IsErr(), "tlsRequire without tlsConfig must fail-closed")
+
+	// B. Mint Ed25519 CA + Server cert + Trusted Client cert + Rogue Client cert!
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinDB Test CA",
+		caKp.publicKey,
+		"LinDB Test CA",
+		"20250101000000Z",
+		"20350101000000Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		0,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let caPem = WrapTestCertPem(caDer.AsSlice())
+
+	let srvKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let srvDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinDB Test CA",
+		srvKp.publicKey,
+		"127.0.0.1",
+		"20250101000000Z",
+		"20350101000000Z",
+		false,
+		["localhost"],
+		["127.0.0.1"],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let srvCertPem = WrapTestCertPem(srvDer.AsSlice())
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvKp.seed) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+
+	let cliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let cliDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinDB Test CA",
+		cliKp.publicKey,
+		"pg-app",
+		"20250101000000Z",
+		"20350101000000Z",
+		false,
+		[],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let cliCertPem = WrapTestCertPem(cliDer.AsSlice())
+	let cliKeyPem = match tls.EncodeEd25519Pkcs8Pem(cliKp.seed) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+
+	// Verify requireClientAuth without clientRootCaPem fails closed!
+	t.Assert(
+		BuildValidatedPgTlsConfig(PgTlsConfig{
+			certPem: srvCertPem
+			keyPem: srvKeyPem
+			requireClientAuth: true
+			clientRootCaPem: ""
+		}).IsErr(),
+		"PG mTLS without clientRootCaPem must fail-closed",
+	)
+
+	let hookCount = box 0
+	memDb.Observability().SetSpanExportHook { _ =>
+		*hookCount += 1
+	}
+
+	let srvCfg = PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: "PgTlsSecret#2026!"
+		trustMode: false
+		maxConns: 32
+		tlsConfig: .Some(PgTlsConfig{
+			certPem: srvCertPem
+			keyPem: srvKeyPem
+			requireClientAuth: true
+			clientRootCaPem: caPem
+			requireTls: true
+		})
+		tlsRequire: true
+	}
+	let srv = match PgServer.Bind(memDb, srvCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("PgServer.Bind TLS failed: " + e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+	time.SleepMillis(25)
+
+	let port = srv.Port()
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (port as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+
+	// 1. Plaintext StartupMessage WITHOUT SSLRequest MUST be rejected with FATAL 28000 before SCRAM!
+	var plainConn = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	plainConn.SetReadTimeout(time.Duration.FromMillis(3000))
+	let sp = BuildStartupPacketBytes("postgres", "")
+	_ = plainConn.Write(sp.AsSlice())
+	let plainResp = List[U8].WithCapacity(256)
+	_ = plainConn.Read(plainResp, 256)
+	plainConn.Close()
+	let plainTxt = String.FromBytes(plainResp.AsSlice())
+	t.Assert(plainResp.Len() > 0 && plainResp[0] == b'E' && plainTxt.Contains("28000"), "plaintext rejected with 28000")
+
+	// 2. SSLRequest -> 'S' -> TLS 1.3 handshake WITHOUT client cert MUST fail closed!
+	var noCertTcp = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	noCertTcp.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = noCertTcp.Write(BuildSslRequestPacket().AsSlice())
+	let sslAns1 = List[U8].WithCapacity(4)
+	_ = noCertTcp.Read(sslAns1, 1)
+	t.Equal(sslAns1.Len(), 1)
+	t.Equal(sslAns1[0] as I64, b'S' as I64)
+	var noCertTlsCfg = tls.TlsClientConfig.Default()
+	noCertTlsCfg.serverName = "127.0.0.1"
+	t.Assert(noCertTlsCfg.AddRootCaPem(caPem).IsOk())
+	let noCertHs = tls.TlsClient.Handshake(noCertTcp, "127.0.0.1", noCertTlsCfg)
+	let noCertFailed = match noCertHs {
+		.Ok(ts0) => {
+			var ts = ts0
+			// Server rejects after client sends empty Certificate; next Read sees alert/EOF!
+			let probe = ts.Read(64)
+			ts.Close()
+			match probe {
+				.Ok(bs) => bs.Len() == 0
+				.Err(_) => true
+			}
+		}
+		.Err(_) => {
+			noCertTcp.Close()
+			true
+		}
+	}
+	t.Assert(noCertFailed, "mTLS client without certificate MUST be rejected")
+
+	// 3. Full SSLRequest -> 'S' -> TLS 1.3 mTLS -> SCRAM-SHA-256 -> Simple Query + W3C traceparent!
+	var goodTcp = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	goodTcp.SetReadTimeout(time.Duration.FromMillis(5000))
+	_ = goodTcp.Write(BuildSslRequestPacket().AsSlice())
+	let sslAns2 = List[U8].WithCapacity(4)
+	_ = goodTcp.Read(sslAns2, 1)
+	t.Equal(sslAns2.Len(), 1)
+	t.Equal(sslAns2[0] as I64, b'S' as I64)
+
+	var goodTlsCfg = tls.TlsClientConfig.Default()
+	goodTlsCfg.serverName = "127.0.0.1"
+	t.Assert(goodTlsCfg.AddRootCaPem(caPem).IsOk())
+	goodTlsCfg.clientCertPem = cliCertPem
+	goodTlsCfg.clientKeyPem = cliKeyPem
+	var ts = match tls.TlsClient.Handshake(goodTcp, "127.0.0.1", goodTlsCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			goodTcp.Close()
+			t.Fail("mTLS PG handshake failed: " + e)
+			return
+		}
+	}
+	defer ts.Close()
+
+	let traceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	t.Assert(ts.WriteIo(BuildStartupPacketBytes("postgres", traceParent).AsSlice()).IsOk())
+	let rx = List[U8].WithCapacity(4096)
+	var rxPos: I64 = 0
+
+	// Expect AuthenticationSASL ('R')
+	let f1 = match PgReadFrameFromTls(var ts, rx, var rxPos) {
+		.Some(f) => f
+		.None => {
+			t.Fail("missing AuthSASL over TLS")
+			return
+		}
+	}
+	t.Equal(f1.tag as I64, b'R' as I64)
+
+	// Send SASLInitialResponse ('p')
+	let cNonce = "lindbClientNonce99"
+	let clientFirstBare = "n=postgres,r=" + cNonce
+	let clientFirst = "n,," + clientFirstBare
+	let p1 = List[U8].WithCapacity(128)
+	let lp1 = BeginPgMsg(p1, b'p')
+	PushCString(p1, "SCRAM-SHA-256")
+	AppendU32BE(p1, clientFirst.Len() as U32)
+	p1.AppendSlice(clientFirst.Bytes())
+	FinishPgMsg(p1, lp1)
+	t.Assert(ts.WriteIo(p1.AsSlice()).IsOk())
+
+	// Read AuthSASLContinue ('R')
+	let f2 = match PgReadFrameFromTls(var ts, rx, var rxPos) {
+		.Some(f) => f
+		.None => {
+			t.Fail("missing AuthSASLContinue")
+			return
+		}
+	}
+	let serverFirst = String.FromBytes(rx.AsSlice()[f2.payloadStart + 4..f2.payloadEnd])
+	var fullNonce = ""
+	var saltB64 = ""
+	var iters: I64 = 4096
+	for part in serverFirst.Split(",") {
+		if part.StartsWith("r=") {
+			fullNonce = part.Slice(2, part.Len())
+		} else if part.StartsWith("s=") {
+			saltB64 = part.Slice(2, part.Len())
+		} else if part.StartsWith("i=") {
+			iters = I64.Parse(part.Slice(2, part.Len())) ?? 4096
+		}
+	}
+	let saltBytes = match Base64Decode(saltB64) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	let salted = Pbkdf2HmacSha256_32("PgTlsSecret#2026!".Bytes(), saltBytes.AsSlice(), iters)
+	let clientKey = Array32ToList(crypto.HmacSha256(salted.AsSlice(), "Client Key".Bytes()))
+	let storedKey = Array32ToList(crypto.Sha256(clientKey.AsSlice()))
+	let withoutProof = "c=biws,r=" + fullNonce
+	let authMsg = clientFirstBare + "," + serverFirst + "," + withoutProof
+	let clientSig = Array32ToList(crypto.HmacSha256(storedKey.AsSlice(), authMsg.Bytes()))
+	let proof = List[U8].WithCapacity(32)
+	var k: I64 = 0
+	for k < 32 {
+		proof.Push(clientKey[k] ^ clientSig[k])
+		k += 1
+	}
+	let clientFinal = withoutProof + ",p=" + Base64Encode(proof.AsSlice())
+	let p2 = List[U8].WithCapacity(128)
+	let lp2 = BeginPgMsg(p2, b'p')
+	p2.AppendSlice(clientFinal.Bytes())
+	FinishPgMsg(p2, lp2)
+	t.Assert(ts.WriteIo(p2.AsSlice()).IsOk())
+
+	// Drain until ReadyForQuery ('Z')
+	var ready = false
+	for !ready {
+		match PgReadFrameFromTls(var ts, rx, var rxPos) {
+			.Some(fr) => {
+				if fr.tag == b'Z' {
+					ready = true
+				}
+			}
+			.None => break
+		}
+	}
+	t.Assert(ready, "SCRAM-SHA-256 over TLS 1.3 mTLS reached ReadyForQuery")
+
+	// Send Simple Query (`SELECT 40 + 2`) over encrypted TLS 1.3!
+	let qMsg = List[U8].WithCapacity(64)
+	let lq = BeginPgMsg(qMsg, b'Q')
+	PushCString(qMsg, "SELECT 40 + 2 AS ans")
+	FinishPgMsg(qMsg, lq)
+	t.Assert(ts.WriteIo(qMsg.AsSlice()).IsOk())
+
+	var saw42 = false
+	ready = false
+	for !ready {
+		match PgReadFrameFromTls(var ts, rx, var rxPos) {
+			.Some(fr) => {
+				if fr.tag == b'D' {
+					if String.FromBytes(rx.AsSlice()[fr.payloadStart..fr.payloadEnd])
+							.Contains("42") {
+						saw42 = true
+					}
+				} else if fr.tag == b'Z' {
+					ready = true
+				}
+			}
+			.None => break
+		}
+	}
+	t.Assert(saw42, "received encrypted SELECT 42 over TLS 1.3 mTLS PG v3")
+
+	// Send Terminate ('X')
+	let termMsg = List[U8].WithCapacity(8)
+	let lt = BeginPgMsg(termMsg, b'X')
+	FinishPgMsg(termMsg, lt)
+	_ = ts.WriteIo(termMsg.AsSlice())
+
+	// 4. Verify Prometheus metrics & OpenTelemetry traceparent span propagation!
+	let promTxt = srv.RenderMetrics()
+	t.Assert(promTxt.Contains("lindb_queries_total"), "prometheus lindb_queries_total present")
+	t.Assert(promTxt.Contains("lindb_query_duration_seconds"), "prometheus latency histogram present")
+	t.Assert(promTxt.Contains("lindb_tls_handshakes_total"), "prometheus tls handshakes counter present")
+	t.Assert(*hookCount >= 1, "OTel span export hook invoked")
+	let spans = memDb.Observability().SnapshotSpans()
+	t.Assert(spans.Len() >= 1, "OTel spans recorded")
+	let otlpJson = memDb.Observability().ExportOtlpTracesJson()
+	t.Assert(otlpJson.Contains("4bf92f3577b34da6a3ce929d0e0e4736"), "W3C traceparent propagated into OTLP JSON")
+}

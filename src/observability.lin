@@ -1,0 +1,182 @@
+//! Low-cardinality Prometheus metrics & OpenTelemetry W3C Trace Context observability for `lindb`.
+//!
+//! Tracks query count/errors/latency by low-cardinality operation category (`select`, `insert`,
+//! `update`, `delete`, `ddl`, `tx`, `other`), active connections, WAL commits, and TLS handshakes,
+//! plus optional W3C `traceparent` span tracing and OTLP JSON export hook.
+
+import otel
+import prometheus
+import std.strings
+
+pub const MAX_OBSERVED_SPANS: I64 = 1024
+
+/// Low-cardinality SQL operation category (prevents high-cardinality metric explosion & PII leaks).
+pub fun ClassifyStmtOp(stmt: Stmt) -> String {
+	match stmt {
+		.Select(_) => "select"
+		.Insert(_, _, _) => "insert"
+		.Update(_, _, _) => "update"
+		.Delete(_, _) => "delete"
+		.CreateTable(_, _, _, _) => "ddl"
+		.DropTable(_, _) => "ddl"
+		.CreateIndex(_, _, _, _, _) => "ddl"
+		.AlterTable(_, _) => "ddl"
+		.Begin => "tx"
+		.Commit => "tx"
+		.Rollback => "tx"
+		.Checkpoint => "checkpoint"
+		.Explain(_) => "explain"
+		_ => "other"
+	}
+}
+
+/// Thread-safe Prometheus + OpenTelemetry observability hub attached to `Database` / `PgServer`.
+pub struct DbObservability {
+	registry: prometheus.Registry
+	queriesTotal: prometheus.Counter
+	queryDurationSec: prometheus.Histogram
+	activeConnections: prometheus.Gauge
+	walCommitsTotal: prometheus.Counter
+	tlsHandshakesTotal: prometheus.Counter
+	tracerProvider: otel.TracerProvider
+	spanExporter: otel.MemorySpanExporter
+	onSpanExport: ^?((otel.SpanData) -> Unit)
+	lock: DbLock
+}
+
+def DbObservability {
+	pub fun New() -> DbObservability {
+		let reg = prometheus.Registry.New()
+		let qTotal = match reg.Counter("lindb_queries_total", "Total SQL statements executed by operation and status") {
+			.Ok(c) => c
+			.Err(_) => panic "lindb: invalid queries counter name"
+		}
+		let qDur = match reg.Histogram(
+			"lindb_query_duration_seconds",
+			"SQL statement execution duration in seconds",
+			[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0],
+		) {
+			.Ok(h) => h
+			.Err(_) => panic "lindb: invalid query duration histogram"
+		}
+		let actConns = match reg.Gauge("lindb_active_connections", "Current active PostgreSQL wire connections") {
+			.Ok(g) => g
+			.Err(_) => panic "lindb: invalid active connections gauge"
+		}
+		let walCommits = match reg.Counter("lindb_wal_commits_total", "Total durable WAL transaction commits") {
+			.Ok(c) => c
+			.Err(_) => panic "lindb: invalid wal commits counter"
+		}
+		let tlsHs = match reg.Counter("lindb_tls_handshakes_total", "Total PG SSLRequest TLS 1.3 handshakes by result") {
+			.Ok(c) => c
+			.Err(_) => panic "lindb: invalid tls handshakes counter"
+		}
+
+		let res = otel.Resource.New("lindb").WithServiceVersion("0.2.0")
+		let memExp = otel.MemorySpanExporter.New()
+		let tp = otel.TracerProvider
+			.New(res)
+			.WithMaxQueueSize(MAX_OBSERVED_SPANS)
+			.WithMemoryExporter(memExp)
+		let hookOpt: ?((otel.SpanData) -> Unit) = .None
+		DbObservability{
+			registry: reg
+			queriesTotal: qTotal
+			queryDurationSec: qDur
+			activeConnections: actConns
+			walCommitsTotal: walCommits
+			tlsHandshakesTotal: tlsHs
+			tracerProvider: tp
+			spanExporter: memExp
+			onSpanExport: box hookOpt
+			lock: DbLock.New()
+		}
+	}
+
+	/// Installs an optional callback invoked with each completed `otel.SpanData`.
+	pub fun SetSpanExportHook(self, hook: (otel.SpanData) -> Unit) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		*self.onSpanExport = .Some(hook)
+	}
+
+	/// Records query count, status (`"ok"` | `"err"`), latency, and an optional OpenTelemetry span.
+	pub fun RecordQuery(self, op: String, ok: Bool, durationNanos: I64, traceparent: String) {
+		let labels: Map[String, String] = [:]
+		labels.Set("op", op)
+		labels.Set("status", if ok { "ok" } else { "err" })
+		_ = self.queriesTotal.IncWith(labels)
+
+		let durLabels: Map[String, String] = [:]
+		durLabels.Set("op", op)
+		let secs = if durationNanos > 0 {
+			durationNanos as F64 / 1_000_000_000.0
+		} else {
+			0.0
+		}
+		_ = self.queryDurationSec.ObserveWith(durLabels, secs)
+
+		// Emit OTel span when a W3C traceparent is supplied or an export hook is registered.
+		self.lock.Lock()
+		let hookOpt = *self.onSpanExport
+		self.lock.Unlock()
+		if traceparent.Len() > 0 || hookOpt.IsSome() {
+			let parentCtx = if traceparent.Len() > 0 {
+				match otel.ParseTraceparent(traceparent) {
+					.Ok(ctx) => ctx
+					.Err(_) => otel.SpanContext.Empty()
+				}
+			} else {
+				otel.SpanContext.Empty()
+			}
+			let tracer = self.tracerProvider.Tracer("lindb")
+			let span = tracer.StartSpanFromContext("lindb.query." + op, parentCtx)
+			span.SetAttribute(otel.Attribute.Str("db.system", "lindb"))
+			span.SetAttribute(otel.Attribute.Str("db.operation", op))
+			span.SetAttribute(otel.Attribute.Str("db.status", if ok { "ok" } else { "error" }))
+			if !ok {
+				span.SetStatus(.Error("query failed"))
+			} else {
+				span.SetStatus(.Ok)
+			}
+			span.End()
+			if let .Some(cb) = hookOpt {
+				cb(span.Snapshot())
+			}
+		}
+	}
+
+	pub fun RecordWalCommit(self) {
+		self.walCommitsTotal.Inc()
+	}
+
+	/// Records a PG Wire TLS handshake result (`"ok"`, `"err"`, `"rejected_plaintext"`).
+	pub fun RecordTlsHandshake(self, result: String) {
+		let labels: Map[String, String] = [:]
+		labels.Set("result", result)
+		_ = self.tlsHandshakesTotal.IncWith(labels)
+	}
+
+	pub fun ConnectionOpened(self) {
+		self.activeConnections.Inc()
+	}
+
+	pub fun ConnectionClosed(self) {
+		self.activeConnections.Dec()
+	}
+
+	/// Renders Prometheus text exposition format for `/metrics`.
+	pub fun RenderPrometheusText(self) -> String {
+		self.registry.Render()
+	}
+
+	/// Returns all recorded in-memory OTel spans (bounded by `MAX_OBSERVED_SPANS`).
+	pub fun SnapshotSpans(self) -> List[otel.SpanData] {
+		self.spanExporter.Spans()
+	}
+
+	/// Exports recorded OTel spans as OTLP/HTTP JSON v1.3 payload.
+	pub fun ExportOtlpTracesJson(self) -> String {
+		otel.EncodeTracesJson(self.spanExporter.Spans())
+	}
+}

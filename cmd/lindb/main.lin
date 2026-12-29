@@ -1,21 +1,29 @@
-//! Standalone single-binary PostgreSQL Wire Protocol v3.0 server for `lindb`.
+//! Standalone single-binary PostgreSQL Wire Protocol v3.0 server for `lindb` v0.2.0.
 //!
 //! Usage:
 //!   lindb [--listen 127.0.0.1:5432] [--data /path/to/db.lindb | :memory:]
 //!         [--user postgres] [--password secret] [--trust] [--max-conns 256]
+//!         [--tls-cert cert.pem --tls-key key.pem [--tls-ca ca.pem --tls-require-client-cert] [--tls-require]]
 
 import lindb
+import std.fs
 import std.os
 import std.strings
 
 pub fun Main() -> I64 {
 	let args = os.Args()
-	var listenAddr = "127.0.0.1:5432"
-	var dataPath = ":memory:"
-	var user = "postgres"
-	var password = ""
+	var listenAddr = os.LookupEnv("LIN_DB_LISTEN") ?? "127.0.0.1:5432"
+	var dataPath = os.LookupEnv("LIN_DB_DATA") ?? ":memory:"
+	var user = os.LookupEnv("LIN_DB_USER") ?? "postgres"
+	var password = os.LookupEnv("LIN_DB_PASSWORD") ?? ""
 	var trustMode = false
 	var maxConns: I64 = 256
+
+	var tlsCertPath = os.LookupEnv("LIN_DB_TLS_CERT") ?? ""
+	var tlsKeyPath = os.LookupEnv("LIN_DB_TLS_KEY") ?? ""
+	var tlsCaPath = os.LookupEnv("LIN_DB_TLS_CA") ?? ""
+	var tlsRequireClientAuth = (os.LookupEnv("LIN_DB_TLS_REQUIRE_CLIENT_CERT") ?? "").ToAsciiLower() == "true"
+	var tlsRequire = (os.LookupEnv("LIN_DB_TLS_REQUIRE") ?? "").ToAsciiLower() == "true"
 
 	var i: I64 = 1
 	for i < args.Len() {
@@ -35,6 +43,21 @@ pub fun Main() -> I64 {
 		} else if a == "--trust" {
 			trustMode = true
 			i += 1
+		} else if a == "--tls-cert" && i + 1 < args.Len() {
+			tlsCertPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-key" && i + 1 < args.Len() {
+			tlsKeyPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-ca" && i + 1 < args.Len() {
+			tlsCaPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-require-client-cert" {
+			tlsRequireClientAuth = true
+			i += 1
+		} else if a == "--tls-require" {
+			tlsRequire = true
+			i += 1
 		} else if a == "--max-conns" && i + 1 < args.Len() {
 			if let .Some(n) = I64.Parse(args[i + 1]) {
 				if n >= 1 && n <= 4096 {
@@ -42,6 +65,9 @@ pub fun Main() -> I64 {
 				}
 			}
 			i += 2
+		} else if a == "--help" || a == "-h" {
+			Println("Usage: lindb [--listen addr] [--data file|:memory:] [--user u --password p | --trust] [--tls-cert f --tls-key f [--tls-ca f --tls-require-client-cert] [--tls-require]]")
+			return 0
 		} else {
 			i += 1
 		}
@@ -50,6 +76,50 @@ pub fun Main() -> I64 {
 	if !trustMode && password.Len() == 0 {
 		Println("lindb: specify --password <pw> (SCRAM-SHA-256) or --trust for local development")
 		return 1
+	}
+
+	var tlsCfgOpt: ?lindb.PgTlsConfig = .None
+	if tlsCertPath.Len() > 0 || tlsKeyPath.Len() > 0 || tlsRequireClientAuth || tlsRequire {
+		let certPem = if tlsCertPath.Len() > 0 {
+			match fs.ReadText(tlsCertPath) {
+				.Ok(s) => s
+				.Err(e) => {
+					Println("lindb: failed reading --tls-cert: " + e.ToString())
+					return 1
+				}
+			}
+		} else {
+			""
+		}
+		let keyPem = if tlsKeyPath.Len() > 0 {
+			match fs.ReadText(tlsKeyPath) {
+				.Ok(s) => s
+				.Err(e) => {
+					Println("lindb: failed reading --tls-key: " + e.ToString())
+					return 1
+				}
+			}
+		} else {
+			""
+		}
+		let caPem = if tlsCaPath.Len() > 0 {
+			match fs.ReadText(tlsCaPath) {
+				.Ok(s) => s
+				.Err(e) => {
+					Println("lindb: failed reading --tls-ca: " + e.ToString())
+					return 1
+				}
+			}
+		} else {
+			""
+		}
+		tlsCfgOpt = .Some(lindb.PgTlsConfig{
+			certPem: certPem
+			keyPem: keyPem
+			requireClientAuth: tlsRequireClientAuth
+			clientRootCaPem: caPem
+			requireTls: tlsRequire
+		})
 	}
 
 	let db = if dataPath == ":memory:" || dataPath.Len() == 0 {
@@ -76,6 +146,8 @@ pub fun Main() -> I64 {
 		password: password
 		trustMode: trustMode
 		maxConns: maxConns
+		tlsConfig: tlsCfgOpt
+		tlsRequire: tlsRequire
 	}
 	let srv = match lindb.PgServer.Bind(db, cfg) {
 		.Ok(s) => s
@@ -85,8 +157,18 @@ pub fun Main() -> I64 {
 		}
 	}
 	let mode = if trustMode { "trust" } else { "scram-sha-256" }
-	Println("lindb listening on pg://" + listenAddr + " (port=" + (srv.Port() as I64).ToString() +
-		", data=" + dataPath + ", auth=" + mode + ")")
+	let tlsLabel = if tlsCfgOpt.IsSome() {
+		if tlsRequire {
+			"tls1.3-required"
+		} else {
+			"tls1.3-optional"
+		}
+	} else {
+		"plaintext"
+	}
+	Println("lindb v0.2.0 listening on pg://" + listenAddr + " (port=" +
+		(srv.Port() as I64).ToString() + ", data=" + dataPath + ", auth=" + mode + ", tls=" +
+		tlsLabel + ")")
 	srv.ServeLoop()
 	0
 }

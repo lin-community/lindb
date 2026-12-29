@@ -139,6 +139,50 @@ def SqlType {
 	}
 }
 
+/// Referential action executed on child rows when a referenced parent row is deleted.
+pub enum FkOnDelete {
+	Restrict
+	Cascade
+	SetNull
+}
+
+def FkOnDelete: Eq {
+	pub fun Eq(self, other: FkOnDelete) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+def FkOnDelete {
+	pub fun ToTag(self) -> U8 {
+		match self {
+			.Restrict => 0u8
+			.Cascade => 1u8
+			.SetNull => 2u8
+		}
+	}
+
+	pub fun FromTag(tag: U8) -> ?FkOnDelete {
+		if tag == 0u8 {
+			.Some(.Restrict)
+		} else if tag == 1u8 {
+			.Some(.Cascade)
+		} else if tag == 2u8 {
+			.Some(.SetNull)
+		} else {
+			.None
+		}
+	}
+}
+
+/// Foreign key constraint attached to a table schema (`FOREIGN KEY (col) REFERENCES refTable(refCol)`).
+pub struct ForeignKeyDef {
+	pub name: String
+	pub columnName: String
+	pub refTable: String
+	pub refColumn: String
+	pub onDelete: FkOnDelete
+}
+
 /// Column metadata inside a table schema.
 pub struct ColumnDef {
 	pub name: String
@@ -146,9 +190,10 @@ pub struct ColumnDef {
 	pub primaryKey: Bool
 	pub notNull: Bool
 	pub unique: Bool
+	pub defaultVal: ?SqlValue = .None
 }
 
-/// Secondary B+Tree index definition attached to a table.
+/// Secondary B+Tree index definition attached to a table (supports both single-column and composite indexes).
 pub struct IndexDef {
 	pub name: String
 	pub tableName: String
@@ -156,6 +201,43 @@ pub struct IndexDef {
 	pub colIndex: I64
 	pub unique: Bool
 	pub rootPageId: I64
+	pub columnNames: List[String] = []
+	pub colIndices: List[I64] = []
+}
+
+def IndexDef {
+	pub fun EffectiveColNames(self) -> List[String] {
+		if self.columnNames.Len() > 0 {
+			self.columnNames
+		} else if self.columnName.Len() > 0 {
+			[self.columnName]
+		} else {
+			[]
+		}
+	}
+
+	pub fun EffectiveColIndices(self) -> List[I64] {
+		if self.colIndices.Len() > 0 {
+			self.colIndices
+		} else if self.colIndex >= 0 {
+			[self.colIndex]
+		} else {
+			[]
+		}
+	}
+
+	pub fun ReferencesColumn(self, colName: String) -> Bool {
+		let lo = colName.ToAsciiLower()
+		let cols = self.EffectiveColNames()
+		var i: I64 = 0
+		for i < cols.Len() {
+			if cols[i].ToAsciiLower() == lo {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
 }
 
 /// Table schema definition persisted in the catalog and WAL.
@@ -165,6 +247,7 @@ pub struct TableSchema {
 	pub pkIndex: I64
 	pub rootPageId: I64
 	pub nextRowId: I64
+	pub foreignKeys: List[ForeignKeyDef] = []
 }
 
 def TableSchema {

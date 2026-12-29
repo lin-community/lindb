@@ -6,6 +6,9 @@ import std.strings
 /// Hard AST recursion depth cap preventing stack overflow on pathological nested expressions.
 pub const MAX_EXPR_DEPTH: I64 = 64
 
+/// Hard subquery nesting depth cap preventing exponential DoS subquery bombs.
+pub const MAX_SUBQUERY_DEPTH: I64 = 8
+
 /// Hard SQL statement byte limit preventing multi-megabyte parser OOM bombs.
 pub const MAX_SQL_BYTES: I64 = 1024 * 1024
 
@@ -44,6 +47,8 @@ pub enum Expr {
 	IsNull(^Expr, Bool) // (expr, negated)
 	Between(^Expr, ^Expr, ^Expr, Bool) // (expr, low, high, negated)
 	InList(^Expr, List[Expr], Bool) // (expr, items, negated)
+	InSubquery(^Expr, ^SelectStmt, Bool) // (expr, subquery, negated)
+	ScalarSubquery(^SelectStmt) // (SELECT ...)
 	FuncCall(String, Bool, List[Expr]) // (upperName, distinct, args)
 }
 
@@ -88,10 +93,18 @@ pub struct Assignment {
 	pub value: Expr
 }
 
+pub enum AlterAction {
+	AddColumn(ColumnDef)
+	DropColumn(String)
+	RenameColumn(String, String)
+	RenameTable(String)
+}
+
 pub enum Stmt {
-	CreateTable(Bool, String, List[ColumnDef]) // (ifNotExists, name, cols)
+	CreateTable(Bool, String, List[ColumnDef], List[ForeignKeyDef]) // (ifNotExists, name, cols, fks)
 	DropTable(Bool, String) // (ifExists, name)
-	CreateIndex(Bool, Bool, String, String, String) // (ifNotExists, unique, idxName, tblName, colName)
+	AlterTable(String, AlterAction)
+	CreateIndex(Bool, Bool, String, String, List[String]) // (ifNotExists, unique, idxName, tblName, colNames)
 	Insert(String, List[String], List[List[Expr]]) // (table, colsOrEmpty, valueRows)
 	Select(SelectStmt)
 	Update(String, List[Assignment], ?Expr)
@@ -476,6 +489,7 @@ fun TokenizeSql(sql: String) -> List[Token] ! DbError {
 struct SqlParser {
 	toks: List[Token]
 	pos: I64
+	subqueryDepth: I64
 }
 
 def SqlParser {
@@ -580,6 +594,9 @@ def SqlParser {
 		if self.EatKw("CREATE") {
 			return self.ParseCreate()
 		}
+		if self.EatKw("ALTER") {
+			return self.ParseAlterTable()
+		}
 		if self.EatKw("DROP") {
 			try self.ExpectKw("TABLE")
 			var ifExists = false
@@ -606,6 +623,181 @@ def SqlParser {
 		.Err(DbError.New(.Syntax, "unexpected SQL token: '" + self.Peek().text + "'"))
 	}
 
+	fun ParseColumnSpec(var self) -> struct(ColumnDef, ?ForeignKeyDef) ! DbError {
+		let colName = try self.ExpectIdent()
+		let typeTok = try self.ExpectIdent()
+		let tu = typeTok.ToAsciiUpper()
+		// Consume optional length like VARCHAR(255).
+		if self.Peek().kind == .LParen {
+			_ = self.Next()
+			for self.Peek().kind != .RParen && self.Peek().kind != .Eof {
+				_ = self.Next()
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+		}
+		let sqlType = if tu == "INT" || tu == "INTEGER" || tu == "BIGINT" || tu == "SMALLINT" || tu == "SERIAL" {
+			SqlType.Int
+		} else if tu == "FLOAT" || tu == "DOUBLE" || tu == "REAL" || tu == "NUMERIC" || tu == "DECIMAL" {
+			SqlType.Float
+		} else if tu == "BOOL" || tu == "BOOLEAN" {
+			SqlType.Bool
+		} else if tu == "BLOB" || tu == "BYTEA" {
+			SqlType.Blob
+		} else if tu == "TEXT" || tu == "VARCHAR" || tu == "CHAR" || tu == "CHARACTER" {
+			SqlType.Text
+		} else {
+			return .Err(DbError.New(.Syntax, "unsupported SQL column type: " + typeTok))
+		}
+		if tu == "DOUBLE" {
+			_ = self.EatKw("PRECISION")
+		}
+		var isPk = false
+		var isNotNull = false
+		var isUniq = false
+		var defVal: ?SqlValue = .None
+		var inlineFk: ?ForeignKeyDef = .None
+		for true {
+			if self.EatKw("PRIMARY") {
+				try self.ExpectKw("KEY")
+				isPk = true
+				isNotNull = true
+				isUniq = true
+			} else if self.EatKw("NOT") {
+				try self.ExpectKw("NULL")
+				isNotNull = true
+			} else if self.EatKw("UNIQUE") {
+				isUniq = true
+			} else if self.EatKw("NULL") {
+				// explicit nullable
+			} else if self.EatKw("DEFAULT") {
+				let dv = try self.ParseDefaultLiteral()
+				defVal = .Some(try CoerceValueToType(dv, sqlType))
+			} else if self.EatKw("REFERENCES") {
+				let refTbl = try self.ExpectIdent()
+				_ = try self.ExpectKind(.LParen, "'('")
+				let refCol = try self.ExpectIdent()
+				_ = try self.ExpectKind(.RParen, "')'")
+				let onDel = try self.ParseOptionalOnDelete()
+				inlineFk = .Some(ForeignKeyDef{
+					name: "fk_" + colName + "_" + refTbl
+					columnName: colName
+					refTable: refTbl
+					refColumn: refCol
+					onDelete: onDel
+				})
+			} else {
+				break
+			}
+		}
+		.Ok(.(ColumnDef{
+			name: colName
+			sqlType: sqlType
+			primaryKey: isPk
+			notNull: isNotNull
+			unique: isUniq
+			defaultVal: defVal
+		}, inlineFk))
+	}
+
+	fun ParseDefaultLiteral(var self) -> SqlValue ! DbError {
+		var neg = false
+		if self.Peek().kind == .Minus {
+			neg = true
+			_ = self.Next()
+		}
+		let t = self.Peek()
+		if t.kind == .IntLit {
+			_ = self.Next()
+			let v = match I64.Parse(t.text) {
+				.Some(n) => if neg { -n } else { n }
+				.None => return .Err(DbError.New(.Syntax, "DEFAULT integer out of range: " + t.text))
+			}
+			return .Ok(.Int(v))
+		}
+		if t.kind == .FloatLit {
+			_ = self.Next()
+			let v = match F64.Parse(t.text) {
+				.Some(f) => if neg { -f } else { f }
+				.None => return .Err(DbError.New(.Syntax, "DEFAULT float invalid: " + t.text))
+			}
+			return .Ok(.Float(v))
+		}
+		if neg {
+			return .Err(DbError.New(.Syntax, "expected numeric literal after '-' in DEFAULT"))
+		}
+		if t.kind == .StrLit {
+			_ = self.Next()
+			return .Ok(.Text(t.text))
+		}
+		if t.kind == .Ident {
+			if t.upper == "NULL" {
+				_ = self.Next()
+				return .Ok(.Null)
+			}
+			if t.upper == "TRUE" {
+				_ = self.Next()
+				return .Ok(.Bool(true))
+			}
+			if t.upper == "FALSE" {
+				_ = self.Next()
+				return .Ok(.Bool(false))
+			}
+		}
+		.Err(DbError.New(.Syntax, "unsupported DEFAULT literal: '" + t.text + "'"))
+	}
+
+	fun ParseOptionalOnDelete(var self) -> FkOnDelete ! DbError {
+		if !self.EatKw("ON") {
+			return .Ok(.Restrict)
+		}
+		try self.ExpectKw("DELETE")
+		if self.EatKw("CASCADE") {
+			return .Ok(.Cascade)
+		}
+		if self.EatKw("RESTRICT") {
+			return .Ok(.Restrict)
+		}
+		if self.EatKw("NO") {
+			try self.ExpectKw("ACTION")
+			return .Ok(.Restrict)
+		}
+		if self.EatKw("SET") {
+			try self.ExpectKw("NULL")
+			return .Ok(.SetNull)
+		}
+		.Err(DbError.New(.Syntax, "expected RESTRICT, CASCADE, or SET NULL after ON DELETE"))
+	}
+
+	fun ParseAlterTable(var self) -> Stmt ! DbError {
+		try self.ExpectKw("TABLE")
+		let tblName = try self.ExpectIdent()
+		if self.EatKw("ADD") {
+			_ = self.EatKw("COLUMN")
+			let spec = try self.ParseColumnSpec()
+			if spec.1.IsSome() {
+				return .Err(DbError.New(.Syntax, "ALTER TABLE ADD COLUMN does not support inline REFERENCES"))
+			}
+			return .Ok(.AlterTable(tblName, .AddColumn(spec.0)))
+		}
+		if self.EatKw("DROP") {
+			_ = self.EatKw("COLUMN")
+			let colName = try self.ExpectIdent()
+			return .Ok(.AlterTable(tblName, .DropColumn(colName)))
+		}
+		if self.EatKw("RENAME") {
+			if self.EatKw("TO") {
+				let newTbl = try self.ExpectIdent()
+				return .Ok(.AlterTable(tblName, .RenameTable(newTbl)))
+			}
+			_ = self.EatKw("COLUMN")
+			let oldCol = try self.ExpectIdent()
+			try self.ExpectKw("TO")
+			let newCol = try self.ExpectIdent()
+			return .Ok(.AlterTable(tblName, .RenameColumn(oldCol, newCol)))
+		}
+		.Err(DbError.New(.Syntax, "expected ADD, DROP, or RENAME in ALTER TABLE"))
+	}
+
 	fun ParseCreate(var self) -> Stmt ! DbError {
 		let isUnique = self.EatKw("UNIQUE")
 		if self.EatKw("INDEX") {
@@ -619,9 +811,20 @@ def SqlParser {
 			try self.ExpectKw("ON")
 			let tblName = try self.ExpectIdent()
 			_ = try self.ExpectKind(.LParen, "'('")
-			let colName = try self.ExpectIdent()
+			let colNames: List[String] = []
+			for true {
+				colNames.Push(try self.ExpectIdent())
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
 			_ = try self.ExpectKind(.RParen, "')'")
-			return .Ok(.CreateIndex(ifNotExists, isUnique, idxName, tblName, colName))
+			if colNames.Len() == 0 {
+				return .Err(DbError.New(.Syntax, "CREATE INDEX requires at least one column"))
+			}
+			return .Ok(.CreateIndex(ifNotExists, isUnique, idxName, tblName, colNames))
 		}
 		if isUnique {
 			return .Err(DbError.New(.Syntax, "expected INDEX after CREATE UNIQUE"))
@@ -636,61 +839,41 @@ def SqlParser {
 		let tblName = try self.ExpectIdent()
 		_ = try self.ExpectKind(.LParen, "'('")
 		let cols: List[ColumnDef] = []
+		let fks: List[ForeignKeyDef] = []
 		for true {
-			let colName = try self.ExpectIdent()
-			let typeTok = try self.ExpectIdent()
-			let tu = typeTok.ToAsciiUpper()
-			// Consume optional length like VARCHAR(255).
-			if self.Peek().kind == .LParen {
-				_ = self.Next()
-				for self.Peek().kind != .RParen && self.Peek().kind != .Eof {
-					_ = self.Next()
+			if self.IsKw("CONSTRAINT") || self.IsKw("FOREIGN") {
+				var fkName = ""
+				if self.EatKw("CONSTRAINT") {
+					fkName = try self.ExpectIdent()
 				}
+				try self.ExpectKw("FOREIGN")
+				try self.ExpectKw("KEY")
+				_ = try self.ExpectKind(.LParen, "'('")
+				let fkCol = try self.ExpectIdent()
 				_ = try self.ExpectKind(.RParen, "')'")
-			}
-			let sqlType = if tu == "INT" || tu == "INTEGER" || tu == "BIGINT" || tu == "SMALLINT" || tu == "SERIAL" {
-				SqlType.Int
-			} else if tu == "FLOAT" || tu == "DOUBLE" || tu == "REAL" || tu == "NUMERIC" || tu == "DECIMAL" {
-				SqlType.Float
-			} else if tu == "BOOL" || tu == "BOOLEAN" {
-				SqlType.Bool
-			} else if tu == "BLOB" || tu == "BYTEA" {
-				SqlType.Blob
-			} else if tu == "TEXT" || tu == "VARCHAR" || tu == "CHAR" || tu == "CHARACTER" {
-				SqlType.Text
+				try self.ExpectKw("REFERENCES")
+				let refTbl = try self.ExpectIdent()
+				_ = try self.ExpectKind(.LParen, "'('")
+				let refCol = try self.ExpectIdent()
+				_ = try self.ExpectKind(.RParen, "')'")
+				let onDel = try self.ParseOptionalOnDelete()
+				if fkName.Len() == 0 {
+					fkName = "fk_" + tblName + "_" + fkCol
+				}
+				fks.Push(ForeignKeyDef{
+					name: fkName
+					columnName: fkCol
+					refTable: refTbl
+					refColumn: refCol
+					onDelete: onDel
+				})
 			} else {
-				return .Err(DbError.New(.Syntax, "unsupported SQL column type: " + typeTok))
-			}
-			if tu == "DOUBLE" {
-				_ = self.EatKw("PRECISION")
-			}
-			var isPk = false
-			var isNotNull = false
-			var isUniq = false
-			for true {
-				if self.EatKw("PRIMARY") {
-					try self.ExpectKw("KEY")
-					isPk = true
-					isNotNull = true
-					isUniq = true
-				} else if self.EatKw("NOT") {
-					try self.ExpectKw("NULL")
-					isNotNull = true
-				} else if self.EatKw("UNIQUE") {
-					isUniq = true
-				} else if self.EatKw("NULL") {
-					// explicit nullable
-				} else {
-					break
+				let spec = try self.ParseColumnSpec()
+				cols.Push(spec.0)
+				if let .Some(fk) = spec.1 {
+					fks.Push(fk)
 				}
 			}
-			cols.Push(ColumnDef{
-				name: colName
-				sqlType: sqlType
-				primaryKey: isPk
-				notNull: isNotNull
-				unique: isUniq
-			})
 			if self.Peek().kind == .Comma {
 				_ = self.Next()
 			} else {
@@ -701,7 +884,7 @@ def SqlParser {
 		if cols.Len() == 0 {
 			return .Err(DbError.New(.Syntax, "CREATE TABLE requires at least one column"))
 		}
-		.Ok(.CreateTable(ifNotExists, tblName, cols))
+		.Ok(.CreateTable(ifNotExists, tblName, cols, fks))
 	}
 
 	fun ParseInsert(var self) -> Stmt ! DbError {
@@ -1003,8 +1186,7 @@ def SqlParser {
 					(self.PeekAt(1).upper == "IN" || self.PeekAt(1).upper == "BETWEEN" || self.PeekAt(1).upper == "LIKE") {
 				_ = self.Next()
 				if self.EatKw("IN") {
-					let items = try self.ParseInList(depth + 1)
-					left = .InList(box left, items, true)
+					left = try self.ParseInClause(left, true, depth + 1)
 				} else if self.EatKw("BETWEEN") {
 					let lo = try self.ParseAdd(depth + 1)
 					try self.ExpectKw("AND")
@@ -1016,8 +1198,7 @@ def SqlParser {
 					left = .Unary(.Not, box Expr.Binary(.Like, box left, box pat))
 				}
 			} else if self.EatKw("IN") {
-				let items = try self.ParseInList(depth + 1)
-				left = .InList(box left, items, false)
+				left = try self.ParseInClause(left, false, depth + 1)
 			} else if self.EatKw("BETWEEN") {
 				let lo = try self.ParseAdd(depth + 1)
 				try self.ExpectKw("AND")
@@ -1033,8 +1214,24 @@ def SqlParser {
 		.Ok(left)
 	}
 
-	fun ParseInList(var self, depth: I64) -> List[Expr] ! DbError {
+	fun ParseInClause(var self, lhs: Expr, negated: Bool, depth: I64) -> Expr ! DbError {
 		_ = try self.ExpectKind(.LParen, "'('")
+		if self.EatKw("SELECT") {
+			if self.subqueryDepth >= MAX_SUBQUERY_DEPTH {
+				return .Err(DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+			}
+			self.subqueryDepth += 1
+			let sub = match self.ParseSelect() {
+				.Ok(s) => s
+				.Err(e) => {
+					self.subqueryDepth -= 1
+					return .Err(e)
+				}
+			}
+			self.subqueryDepth -= 1
+			_ = try self.ExpectKind(.RParen, "')'")
+			return .Ok(.InSubquery(box lhs, box sub, negated))
+		}
 		let items: List[Expr] = []
 		for true {
 			items.Push(try self.ParseExpr(depth + 1))
@@ -1045,7 +1242,7 @@ def SqlParser {
 			}
 		}
 		_ = try self.ExpectKind(.RParen, "')'")
-		.Ok(items)
+		.Ok(.InList(box lhs, items, negated))
 	}
 
 	fun ParseAdd(var self, depth: I64) -> Expr ! DbError {
@@ -1147,6 +1344,22 @@ def SqlParser {
 		}
 		if t.kind == .LParen {
 			_ = self.Next()
+			if self.EatKw("SELECT") {
+				if self.subqueryDepth >= MAX_SUBQUERY_DEPTH {
+					return .Err(DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+				}
+				self.subqueryDepth += 1
+				let sub = match self.ParseSelect() {
+					.Ok(s) => s
+					.Err(e) => {
+						self.subqueryDepth -= 1
+						return .Err(e)
+					}
+				}
+				self.subqueryDepth -= 1
+				_ = try self.ExpectKind(.RParen, "')'")
+				return .Ok(.ScalarSubquery(box sub))
+			}
 			let inner = try self.ParseExpr(depth + 1)
 			_ = try self.ExpectKind(.RParen, "')'")
 			return .Ok(inner)
@@ -1204,7 +1417,7 @@ def SqlParser {
 /// Parses a single SQL statement (ignoring optional trailing semicolons).
 pub fun ParseSql(sql: String) -> Stmt ! DbError {
 	let toks = try TokenizeSql(sql)
-	var p = SqlParser{ toks: toks; pos: 0 }
+	var p = SqlParser{ toks: toks; pos: 0; subqueryDepth: 0 }
 	let stmt = try p.ParseStmt(0)
 	for p.Peek().kind == .Semi {
 		_ = p.Next()
