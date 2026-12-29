@@ -31,7 +31,7 @@ pub fun TestBtree2500RowsMultiLevelSplitsAndPageTamper(t: ^testing.Test) {
 			return
 		}
 	}
-	let tree = BTree.New(pool)
+	let tree = BTree[storage_eng.MemPageIo].New(pool)
 	var root = match tree.CreateTree() {
 		.Ok(r) => r
 		.Err(e) => {

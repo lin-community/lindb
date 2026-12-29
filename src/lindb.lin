@@ -8,16 +8,17 @@ import lindb.wire
 import smart_socket
 
 // --- storage ---
-pub type DbErrorKind = storage.DbErrorKind
-pub type DbError = storage.DbError
-pub type SqlType = storage.SqlType
-pub type FkOnDelete = storage.FkOnDelete
-pub type ForeignKeyDef = storage.ForeignKeyDef
-pub type ColumnDef = storage.ColumnDef
-pub type IndexDef = storage.IndexDef
-pub type TableSchema = storage.TableSchema
-pub type ResultColumn = storage.ResultColumn
-pub type DbLock = storage.DbLock
+pub alias DbErrorKind = storage.DbErrorKind
+pub alias DbError = storage.DbError
+pub alias SqlType = storage.SqlType
+pub alias FkOnDelete = storage.FkOnDelete
+pub alias ForeignKeyDef = storage.ForeignKeyDef
+pub alias ColumnDef = storage.ColumnDef
+pub alias IndexDef = storage.IndexDef
+pub alias TableSchema = storage.TableSchema
+pub alias ResultColumn = storage.ResultColumn
+@When(BuildTarget.HAS_THREADS)
+pub alias DbLock = storage.DbLock
 
 pub fun NowMillis() -> I64 {
 	storage.NowMillis()
@@ -87,7 +88,7 @@ pub fun ReadBytesLenU32(data: Slice[U8], off: I64, maxLen: I64) -> struct(List[U
 	storage.ReadBytesLenU32(data, off, maxLen)
 }
 
-pub type SqlValue = storage.SqlValue
+pub alias SqlValue = storage.SqlValue
 pub const MAX_ROW_COLS: I64 = storage.MAX_ROW_COLS
 pub const MAX_VALUE_BYTES: I64 = storage.MAX_VALUE_BYTES
 
@@ -159,8 +160,8 @@ pub fun CloneRow(row: List[storage.SqlValue]) -> List[storage.SqlValue] {
 	storage.CloneRow(row)
 }
 
-pub type KvPair = storage.KvPair
-pub type BTree = storage.BTree
+pub alias KvPair = storage.KvPair
+pub alias BTree = storage.BTree
 pub const DB_PAGE_SIZE: I64 = storage.DB_PAGE_SIZE
 pub const PAGE_MAGIC: U32 = storage.PAGE_MAGIC
 pub const PAGE_HEADER_SIZE: I64 = storage.PAGE_HEADER_SIZE
@@ -183,16 +184,16 @@ pub fun VerifySlottedPage(page: Slice[U8]) -> Unit ! storage.DbError {
 	storage.VerifySlottedPage(page)
 }
 
-pub type VersionedRow = storage.VersionedRow
-pub type CatalogState = storage.CatalogState
-pub type WalAction = storage.WalAction
-pub type MemStorage = storage.MemStorage
-pub type FileStorage = storage.FileStorage
-pub type StorageBackend = storage.StorageBackend
-pub type MvccSnapshot = storage.MvccSnapshot
-pub type StagedWriteKind = storage.StagedWriteKind
-pub type StagedWrite = storage.StagedWrite
-pub type TxState = storage.TxState
+pub alias VersionedRow = storage.VersionedRow
+pub alias CatalogState = storage.CatalogState
+pub alias WalAction = storage.WalAction
+pub alias MemStorage = storage.MemStorage
+pub alias FileStorage = storage.FileStorage
+pub alias StorageBackend = storage.StorageBackend
+pub alias MvccSnapshot = storage.MvccSnapshot
+pub alias StagedWriteKind = storage.StagedWriteKind
+pub alias StagedWrite = storage.StagedWrite
+pub alias TxState = storage.TxState
 pub const MAX_WAL_RECORD_BYTES: I64 = storage.MAX_WAL_RECORD_BYTES
 pub const SUPERBLOCK_PAGE_ID: I64 = storage.SUPERBLOCK_PAGE_ID
 pub const WAL_OP_TX_BEGIN: U8 = storage.WAL_OP_TX_BEGIN
@@ -250,21 +251,21 @@ pub fun BytesToHexKey(b: Slice[U8]) -> String {
 }
 
 // --- telemetry ---
-pub type DbObservability = telemetry.DbObservability
+pub alias DbObservability = telemetry.DbObservability
 pub const MAX_OBSERVED_SPANS: I64 = telemetry.MAX_OBSERVED_SPANS
 
 // --- sql ---
-pub type UnaryOp = sql.UnaryOp
-pub type BinaryOp = sql.BinaryOp
-pub type Expr = sql.Expr
-pub type SelectItem = sql.SelectItem
-pub type JoinKind = sql.JoinKind
-pub type JoinClause = sql.JoinClause
-pub type OrderByItem = sql.OrderByItem
-pub type SelectStmt = sql.SelectStmt
-pub type Assignment = sql.Assignment
-pub type AlterAction = sql.AlterAction
-pub type Stmt = sql.Stmt
+pub alias UnaryOp = sql.UnaryOp
+pub alias BinaryOp = sql.BinaryOp
+pub alias Expr = sql.Expr
+pub alias SelectItem = sql.SelectItem
+pub alias JoinKind = sql.JoinKind
+pub alias JoinClause = sql.JoinClause
+pub alias OrderByItem = sql.OrderByItem
+pub alias SelectStmt = sql.SelectStmt
+pub alias Assignment = sql.Assignment
+pub alias AlterAction = sql.AlterAction
+pub alias Stmt = sql.Stmt
 pub const MAX_EXPR_DEPTH: I64 = sql.MAX_EXPR_DEPTH
 pub const MAX_SUBQUERY_DEPTH: I64 = sql.MAX_SUBQUERY_DEPTH
 pub const MAX_SQL_BYTES: I64 = sql.MAX_SQL_BYTES
@@ -277,9 +278,9 @@ pub fun SplitSqlStatements(sqlText: String) -> List[String] {
 	sql.SplitSqlStatements(sqlText)
 }
 
-pub type QueryResult = sql.QueryResult
-pub type Database = sql.Database
-pub type TxHandle = sql.TxHandle
+pub alias QueryResult = sql.QueryResult
+pub alias Database = sql.Database
+pub alias TxHandle = sql.TxHandle
 pub const MAX_FK_CASCADE_DEPTH: I64 = sql.MAX_FK_CASCADE_DEPTH
 
 pub fun ClassifyStmtOp(stmt: sql.Stmt) -> String {
@@ -287,16 +288,17 @@ pub fun ClassifyStmtOp(stmt: sql.Stmt) -> String {
 }
 
 // --- wire ---
-pub type ScramServer = wire.ScramServer
-pub type PgFrontendFrame = wire.PgFrontendFrame
-pub type PgTlsConfig = wire.PgTlsConfig
-pub type PgServerConfig = wire.PgServerConfig
-pub type PgServer = wire.PgServer
-pub type PgBufferPool = wire.PgBufferPool
-pub type PgStaticFrames = wire.PgStaticFrames
-pub type PgWirePacket = wire.PgWirePacket
+pub alias ScramServer = wire.ScramServer
+pub alias PgFrontendFrame = wire.PgFrontendFrame
+pub alias PgTlsConfig = wire.PgTlsConfig
+pub alias PgServerConfig = wire.PgServerConfig
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type SmartPgServer = wire.SmartPgServer
+pub alias PgServer = wire.PgServer
+pub alias PgBufferPool = wire.PgBufferPool
+pub alias PgStaticFrames = wire.PgStaticFrames
+pub alias PgWirePacket = wire.PgWirePacket
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias SmartPgServer = wire.SmartPgServer
 pub const PG_BUFFER_POOL_MAX_ITEMS: I64 = wire.PG_BUFFER_POOL_MAX_ITEMS
 pub const PG_BUFFER_POOL_MAX_CAP: I64 = wire.PG_BUFFER_POOL_MAX_CAP
 pub const PG_PROTOCOL_V3: I32 = wire.PG_PROTOCOL_V3

@@ -512,7 +512,7 @@ def StorageBackend {
 			.Ok(w) => w
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
-		let tree = BTree.New(pool)
+		let tree = BTree[storage_eng.MemPageIo].New(pool)
 		// Reserve Page 0 for superblock/catalog.
 		let sb = List[U8].WithCapacity(DB_PAGE_SIZE)
 		InitSlottedPage(sb, PAGE_TYPE_SUPERBLOCK, -1)
@@ -531,7 +531,7 @@ def StorageBackend {
 			.Ok(p) => p
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
-		let tree = BTree.New(pool)
+		let tree = BTree[storage_eng.FilePageIo].New(pool)
 		if !isExisting {
 			let sb = List[U8].WithCapacity(DB_PAGE_SIZE)
 			InitSlottedPage(sb, PAGE_TYPE_SUPERBLOCK, -1)

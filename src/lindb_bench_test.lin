@@ -17,7 +17,7 @@ pub fun BenchBtreePointLookup2k(b: ^testing.Bench) {
 		.Ok(p) => p
 		.Err(_) => return
 	}
-	let tree = BTree.New(pool)
+	let tree = BTree[storage_eng.MemPageIo].New(pool)
 	var root = match tree.CreateTree() {
 		.Ok(r) => r
 		.Err(_) => return
@@ -61,7 +61,7 @@ pub fun BenchBtreeInsertBatch(b: ^testing.Bench) {
 			.Ok(p) => p
 			.Err(_) => return
 		}
-		let tree = BTree.New(pool)
+		let tree = BTree[storage_eng.MemPageIo].New(pool)
 		var root = match tree.CreateTree() {
 			.Ok(r) => r
 			.Err(_) => return

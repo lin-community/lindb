@@ -1,0 +1,7 @@
+//! Non-threaded `DbLock` facade re-export.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+import lindb.storage
+
+pub alias DbLock = storage.DbLock

@@ -1,0 +1,25 @@
+//! Coroutine-safe `DbLock` implementation for threaded targets.
+
+@file:When(BuildTarget.HAS_THREADS)
+
+pub struct DbLock {
+	internal ch: Channel[Bool]
+}
+
+def DbLock {
+	pub fun New() -> DbLock {
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		DbLock{ ch: ch }
+	}
+
+	pub fun Lock(self) {
+		let ch = self.ch
+		_ = <-ch
+	}
+
+	pub fun Unlock(self) {
+		let ch = self.ch
+		_ = ch.TrySend(true)
+	}
+}

@@ -1,0 +1,17 @@
+//! Single-threaded no-op `DbLock` implementation for non-threaded targets.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+pub struct DbLock {
+	internal dummy: I64
+}
+
+def DbLock {
+	pub fun New() -> DbLock {
+		DbLock{ dummy: 0 }
+	}
+
+	pub fun Lock(self) {}
+
+	pub fun Unlock(self) {}
+}

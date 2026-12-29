@@ -271,47 +271,7 @@ pub struct ResultColumn {
 	pub oid: I32
 }
 
-// --- Thread-Safe Lock & Time Helpers ---
-
-@When(BuildTarget.HAS_THREADS)
-pub struct DbLock {
-	internal ch: Channel[Bool]
-}
-
-@When(BuildTarget.HAS_THREADS)
-def DbLock {
-	pub fun New() -> DbLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		DbLock{ ch: ch }
-	}
-
-	pub fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
-	}
-
-	pub fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
-	}
-}
-
-@When(!BuildTarget.HAS_THREADS)
-pub struct DbLock {
-	internal dummy: I64
-}
-
-@When(!BuildTarget.HAS_THREADS)
-def DbLock {
-	pub fun New() -> DbLock {
-		DbLock{ dummy: 0 }
-	}
-
-	pub fun Lock(self) {}
-
-	pub fun Unlock(self) {}
-}
+// --- Thread-Safe Time Helper ---
 
 pub fun NowMillis() -> I64 {
 	time.NowNanos() / 1_000_000
