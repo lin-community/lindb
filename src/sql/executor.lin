@@ -4,7 +4,7 @@
 
 import lindb.storage
 import lindb.telemetry
-import storage_kit
+import storage_eng
 import std.strings
 import std.time
 
@@ -987,7 +987,7 @@ fun ChooseScanPlan(
 // --- Database Core Implementation ---
 
 def Database {
-	/// Opens an in-memory `lindb` instance backed by `storage-kit` `MemPageIo` + `WalMemoryLog`.
+	/// Opens an in-memory `lindb` instance backed by `storage` `MemPageIo` + `WalMemoryLog`.
 	pub fun OpenMemory() -> Database ! storage.DbError {
 		let backend = try storage.StorageBackend.OpenMemory()
 		let inner = box DbInner{
@@ -1085,7 +1085,7 @@ def Database {
 		(*self.inner).storage.CorruptMemPageByteForTest(pageId, offset)
 	}
 
-	internal fun ReplayWalLocked(self, records: List[storage_kit.WalRecord]) -> Unit ! storage.DbError {
+	internal fun ReplayWalLocked(self, records: List[storage_eng.WalRecord]) -> Unit ! storage.DbError {
 		let st = self.inner
 		let actions: List[storage.WalAction] = []
 		let committedInWal: Map[I64, Bool] = [:]

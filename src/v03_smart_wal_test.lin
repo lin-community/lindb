@@ -13,7 +13,7 @@
 import core.atomic
 import lindb.wire
 import smart_socket
-import storage_kit
+import storage_eng
 import std.encoding
 import std.fs
 import std.net
@@ -541,7 +541,7 @@ pub fun TestV03WalCrashRecoveryAndChaosSoak(t: ^testing.Test) {
 
 		// Compute strictly monotonic synthetic LSN from actual WAL head so injected frames
 		// simulate real post-commit appends before power loss without artificial LSN regression.
-		let preChaosRec = match storage_kit.RecoverWalBytes(walSnapshot.AsSlice(), MAX_WAL_RECORD_BYTES) {
+		let preChaosRec = match storage_eng.RecoverWalBytes(walSnapshot.AsSlice(), MAX_WAL_RECORD_BYTES) {
 			.Ok(r) => r
 			.Err(e) => {
 				t.Fail("pre-chaos WAL inspect failed: " + e.ToString())
@@ -573,13 +573,13 @@ pub fun TestV03WalCrashRecoveryAndChaosSoak(t: ^testing.Test) {
 			.Ok(b) => b
 			.Err(_) => return
 		}
-		t.Assert(storage_kit.EncodeWalFrameInto(walSnapshot, syntheticLsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
 			.IsOk())
 		syntheticLsn += 1u64
-		t.Assert(storage_kit.EncodeWalFrameInto(walSnapshot, syntheticLsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
 			.IsOk())
 		syntheticLsn += 1u64
-		t.Assert(storage_kit.EncodeWalFrameInto(walSnapshot, syntheticLsn, pDel.AsSlice(), MAX_WAL_RECORD_BYTES)
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, pDel.AsSlice(), MAX_WAL_RECORD_BYTES)
 			.IsOk())
 		syntheticLsn += 1u64
 
@@ -605,13 +605,13 @@ pub fun TestV03WalCrashRecoveryAndChaosSoak(t: ^testing.Test) {
 			.Ok(b) => b
 			.Err(_) => return
 		}
-		t.Assert(storage_kit.EncodeWalFrameInto(walSnapshot, syntheticLsn, abBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, abBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
 			.IsOk())
 		syntheticLsn += 1u64
-		t.Assert(storage_kit.EncodeWalFrameInto(walSnapshot, syntheticLsn, abPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, abPut.AsSlice(), MAX_WAL_RECORD_BYTES)
 			.IsOk())
 		syntheticLsn += 1u64
-		t.Assert(storage_kit.EncodeWalFrameInto(walSnapshot, syntheticLsn, abEnd.AsSlice(), MAX_WAL_RECORD_BYTES)
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, abEnd.AsSlice(), MAX_WAL_RECORD_BYTES)
 			.IsOk())
 		syntheticLsn += 1u64
 
@@ -624,19 +624,19 @@ pub fun TestV03WalCrashRecoveryAndChaosSoak(t: ^testing.Test) {
 		}
 		if mode == 0 {
 			// Mode 0: Torn header (< 20 bytes) of a trailing frame
-			t.Assert(storage_kit.EncodeWalFrameInto(fullFrame, syntheticLsn, tornCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
+			t.Assert(storage_eng.EncodeWalFrameInto(fullFrame, syntheticLsn, tornCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
 				.IsOk())
 			let cutLen = 5 + round % 12
 			walSnapshot.AppendSlice(fullFrame.AsSlice()[0..cutLen])
 		} else if mode == 1 {
 			// Mode 1: Complete 20-byte LWAL header + truncated payload body!
-			t.Assert(storage_kit.EncodeWalFrameInto(fullFrame, syntheticLsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+			t.Assert(storage_eng.EncodeWalFrameInto(fullFrame, syntheticLsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
 				.IsOk())
-			let cutLen = storage_kit.WAL_HEADER_LEN + pPut.Len() / 2
+			let cutLen = storage_eng.WAL_HEADER_LEN + pPut.Len() / 2
 			walSnapshot.AppendSlice(fullFrame.AsSlice()[0..cutLen])
 		} else {
 			// Mode 2: Truncated TxCommit payload for the uncommitted tx (must NOT commit!)
-			t.Assert(storage_kit.EncodeWalFrameInto(fullFrame, syntheticLsn, tornCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
+			t.Assert(storage_eng.EncodeWalFrameInto(fullFrame, syntheticLsn, tornCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
 				.IsOk())
 			walSnapshot.AppendSlice(fullFrame.AsSlice()[0..fullFrame.Len() - 2])
 		}

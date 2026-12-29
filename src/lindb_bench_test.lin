@@ -4,16 +4,16 @@
 @file:When(BuildTarget.IS_TEST)
 
 import lindb.wire
-import storage_kit
+import storage_eng
 import std.testing
 
 @Bench
 pub fun BenchBtreePointLookup2k(b: ^testing.Bench) {
-	let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+	let io = match storage_eng.MemPageIo.New(DB_PAGE_SIZE) {
 		.Ok(m) => m
 		.Err(_) => return
 	}
-	let pool = match storage_kit.PageCache.New(io, 128) {
+	let pool = match storage_eng.PageCache.New(io, 128) {
 		.Ok(p) => p
 		.Err(_) => return
 	}
@@ -53,11 +53,11 @@ pub fun BenchBtreeInsertBatch(b: ^testing.Bench) {
 	let payload = "batch-insert-row-payload-32bytes".Bytes()
 	b.SetBytes(64 * payload.Len())
 	b.Iter { =>
-		let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+		let io = match storage_eng.MemPageIo.New(DB_PAGE_SIZE) {
 			.Ok(m) => m
 			.Err(_) => return
 		}
-		let pool = match storage_kit.PageCache.New(io, 32) {
+		let pool = match storage_eng.PageCache.New(io, 32) {
 			.Ok(p) => p
 			.Err(_) => return
 		}
@@ -108,7 +108,7 @@ pub fun BenchSqlParameterizedSelect(b: ^testing.Bench) {
 
 @Bench
 pub fun BenchWalCommitBatch(b: ^testing.Bench) {
-	let wal = match storage_kit.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
+	let wal = match storage_eng.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
 		.Ok(w) => w
 		.Err(_) => return
 	}

@@ -7,7 +7,7 @@
 
 import lindb.wire
 import core.atomic
-import storage_kit
+import storage_eng
 import std.crypto
 import std.fs
 import std.net
@@ -17,14 +17,14 @@ import std.time
 
 @Test
 pub fun TestBtree2500RowsMultiLevelSplitsAndPageTamper(t: ^testing.Test) {
-	let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+	let io = match storage_eng.MemPageIo.New(DB_PAGE_SIZE) {
 		.Ok(m) => m
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let pool = match storage_kit.PageCache.New(io, 64) {
+	let pool = match storage_eng.PageCache.New(io, 64) {
 		.Ok(p) => p
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -208,8 +208,8 @@ pub fun TestWalCrashRecoveryTornTailUncommittedRollbackAndCheckpoint(t: ^testing
 			return
 		}
 	}
-	_ = storage_kit.EncodeWalFrameInto(walRaw, 900u64, beginPayload.AsSlice(), MAX_WAL_RECORD_BYTES)
-	_ = storage_kit.EncodeWalFrameInto(walRaw, 901u64, putPayload.AsSlice(), MAX_WAL_RECORD_BYTES)
+	_ = storage_eng.EncodeWalFrameInto(walRaw, 900u64, beginPayload.AsSlice(), MAX_WAL_RECORD_BYTES)
+	_ = storage_eng.EncodeWalFrameInto(walRaw, 901u64, putPayload.AsSlice(), MAX_WAL_RECORD_BYTES)
 	// Append 17 bytes of torn half-frame garbage at the tail to simulate mid-write power loss!
 	let tornBytes: List[U8] = [
 		0x57u8, 0x41u8, 0x4Cu8, 0x31u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0x00u8, 0x10u8,

@@ -1,6 +1,6 @@
 //! Core error types, SQL type descriptors, concurrency locks, and overflow-safe binary helpers for `lindb`.
 
-import storage_kit
+import storage_eng
 import std.strings
 import std.time
 
@@ -65,7 +65,7 @@ def DbError {
 		DbError{ kind: kind; sqlState: sqlState; message: message }
 	}
 
-	pub fun FromStorage(e: storage_kit.StorageError) -> DbError {
+	pub fun FromStorage(e: storage_eng.StorageError) -> DbError {
 		let kind = match e.kind {
 			.Corrupt => DbErrorKind.Corruption
 			.NotFound => DbErrorKind.NotFound
@@ -360,14 +360,14 @@ pub fun ReadU32LEChecked(data: Slice[U8], off: I64) -> U32 ! DbError {
 	if off < 0 || data.Len() - off < 4 {
 		return .Err(DbError.New(.Corruption, "truncated U32LE field"))
 	}
-	.Ok(storage_kit.ReadU32LE(data, off))
+	.Ok(storage_eng.ReadU32LE(data, off))
 }
 
 pub fun ReadU64LEChecked(data: Slice[U8], off: I64) -> U64 ! DbError {
 	if off < 0 || data.Len() - off < 8 {
 		return .Err(DbError.New(.Corruption, "truncated U64LE field"))
 	}
-	.Ok(storage_kit.ReadU64LE(data, off))
+	.Ok(storage_eng.ReadU64LE(data, off))
 }
 
 pub fun AppendU16BE(dst: List[U8], v: U16) {
@@ -437,7 +437,7 @@ pub fun ReadStringLenU16(data: Slice[U8], off: I64) -> struct(String, I64) ! DbE
 }
 
 pub fun AppendBytesLenU32(dst: List[U8], b: Slice[U8]) {
-	storage_kit.AppendU32LE(dst, b.Len() as U32)
+	storage_eng.AppendU32LE(dst, b.Len() as U32)
 	if b.Len() > 0 {
 		dst.AppendSlice(b)
 	}

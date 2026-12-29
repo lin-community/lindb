@@ -4,7 +4,7 @@
 
 **纯 Lin 可嵌入单文件关系型数据库与独立 PostgreSQL v3.0 线协议服务端（`v0.3.0`）——基于 `smart-socket` 统一 PG-Wire v3 TCP/TLS 1.3 长连接引擎（`Protocol`、`SharedBytes`、池化响应缓冲区），原生支持 `SSLRequest` TLS 1.3（含双向 mTLS）升级、4KB 槽页 B+Tree 与多列复合索引最左前缀加速、`ALTER TABLE`、外键约束与级联（`RESTRICT`/`CASCADE`/`SET NULL`）、`IN`/标量子查询、CRC32C WAL 崩溃恢复与混沌压测验证、MVCC 快照隔离、`SCRAM-SHA-256` 与 Prometheus/OpenTelemetry 可观测性。**
 
-- **100% 纯安全 Lin**：零 `unsafe`、零 C/FFI，基于纯 Lin 社区包（`storage-kit`、`smart-socket`、`tls`、`otel`、`prometheus`）。
+- **100% 纯安全 Lin**：零 `unsafe`、零 C/FFI，基于纯 Lin 社区包（`storage`、`smart-socket`、`tls`、`otel`、`prometheus`）。
 - **双模运行**：支持以库形式嵌入任意 Lin 应用（`:memory:` 或单文件 + WAL），或编译为单二进制 PG v3.0 服务端。
 
 ## 安装

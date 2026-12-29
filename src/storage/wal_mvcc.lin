@@ -1,7 +1,7 @@
 //! CRC32C WAL crash recovery, single-file superblock/catalog persistence, and MVCC Snapshot
 //! Isolation with First-Committer-Wins write-write conflict detection.
 
-import storage_kit
+import storage_eng
 import std.fs
 import std.strings
 
@@ -10,7 +10,7 @@ pub const SUPERBLOCK_PAGE_ID: I64 = 0
 const SUPERBLOCK_MAGIC: U32 = 0x4C494E44u32 // "LIND"
 const SUPERBLOCK_VERSION: U32 = 2u32
 
-// WAL record opcodes framed inside `storage-kit` CRC32C WAL records.
+// WAL record opcodes framed inside `storage` CRC32C WAL records.
 pub const WAL_OP_TX_BEGIN: U8 = 1u8
 pub const WAL_OP_ROW_PUT: U8 = 2u8
 pub const WAL_OP_ROW_DEL: U8 = 3u8
@@ -32,8 +32,8 @@ pub struct VersionedRow {
 /// Encodes `(xmin, xmax, row)` into bytes stored in the table B+Tree.
 pub fun EncodeVersionedRow(vr: VersionedRow) -> List[U8] ! DbError {
 	let dst = List[U8].WithCapacity(80)
-	storage_kit.AppendU64LE(dst, vr.xmin as U64)
-	storage_kit.AppendU64LE(dst, vr.xmax as U64)
+	storage_eng.AppendU64LE(dst, vr.xmin as U64)
+	storage_eng.AppendU64LE(dst, vr.xmax as U64)
 	try EncodeRowInto(dst, vr.values)
 	.Ok(dst)
 }
@@ -57,9 +57,9 @@ pub struct CatalogState {
 
 pub fun EncodeTableSchemaInto(dst: List[U8], tbl: TableSchema) -> Unit ! DbError {
 	try AppendStringLenU16(dst, tbl.name)
-	storage_kit.AppendU64LE(dst, tbl.pkIndex as U64)
-	storage_kit.AppendU64LE(dst, tbl.rootPageId as U64)
-	storage_kit.AppendU64LE(dst, tbl.nextRowId as U64)
+	storage_eng.AppendU64LE(dst, tbl.pkIndex as U64)
+	storage_eng.AppendU64LE(dst, tbl.rootPageId as U64)
+	storage_eng.AppendU64LE(dst, tbl.nextRowId as U64)
 	AppendU16LE(dst, tbl.columns.Len() as U16)
 	var i: I64 = 0
 	for i < tbl.columns.Len() {
@@ -200,15 +200,15 @@ pub fun EncodeIndexDefInto(dst: List[U8], idx: IndexDef) -> Unit ! DbError {
 	try AppendStringLenU16(dst, idx.name)
 	try AppendStringLenU16(dst, idx.tableName)
 	try AppendStringLenU16(dst, firstCol)
-	storage_kit.AppendU64LE(dst, firstIdx as U64)
+	storage_eng.AppendU64LE(dst, firstIdx as U64)
 	dst.Push(if idx.unique { 1u8 } else { 0u8 })
-	storage_kit.AppendU64LE(dst, idx.rootPageId as U64)
+	storage_eng.AppendU64LE(dst, idx.rootPageId as U64)
 	// Composite index columns list (v0.2).
 	AppendU16LE(dst, cols.Len() as U16)
 	var i: I64 = 0
 	for i < cols.Len() {
 		try AppendStringLenU16(dst, cols[i])
-		storage_kit.AppendU64LE(dst, idxs[i] as U64)
+		storage_eng.AppendU64LE(dst, idxs[i] as U64)
 		i += 1
 	}
 	.Ok(.())
@@ -259,10 +259,10 @@ pub fun DecodeIndexDef(data: Slice[U8], startOff: I64) -> struct(IndexDef, I64) 
 
 pub fun EncodeCatalogPayload(cat: CatalogState) -> List[U8] ! DbError {
 	let dst = List[U8].WithCapacity(256)
-	storage_kit.AppendU64LE(dst, cat.nextTxId as U64)
-	storage_kit.AppendU64LE(dst, cat.checkpointLsn)
+	storage_eng.AppendU64LE(dst, cat.nextTxId as U64)
+	storage_eng.AppendU64LE(dst, cat.checkpointLsn)
 	let tKeys = cat.tables.Keys()
-	storage_kit.AppendU32LE(dst, tKeys.Len() as U32)
+	storage_eng.AppendU32LE(dst, tKeys.Len() as U32)
 	var i: I64 = 0
 	for i < tKeys.Len() {
 		if let .Some(tbl) = cat.tables.Get(tKeys[i]) {
@@ -271,7 +271,7 @@ pub fun EncodeCatalogPayload(cat: CatalogState) -> List[U8] ! DbError {
 		i += 1
 	}
 	let iKeys = cat.indexes.Keys()
-	storage_kit.AppendU32LE(dst, iKeys.Len() as U32)
+	storage_eng.AppendU32LE(dst, iKeys.Len() as U32)
 	var j: I64 = 0
 	for j < iKeys.Len() {
 		if let .Some(idx) = cat.indexes.Get(iKeys[j]) {
@@ -338,11 +338,11 @@ pub fun EncodeWalAction(act: WalAction) -> List[U8] ! DbError {
 	match act {
 		.TxBegin(txId) => {
 			dst.Push(WAL_OP_TX_BEGIN)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 		}
 		.RowPut(txId, tableName, pkKey, valBytes) => {
 			dst.Push(WAL_OP_ROW_PUT)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 			try AppendStringLenU16(dst, tableName)
 			AppendU16LE(dst, pkKey.Len() as U16)
 			if pkKey.Len() > 0 {
@@ -352,7 +352,7 @@ pub fun EncodeWalAction(act: WalAction) -> List[U8] ! DbError {
 		}
 		.RowDel(txId, tableName, pkKey) => {
 			dst.Push(WAL_OP_ROW_DEL)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 			try AppendStringLenU16(dst, tableName)
 			AppendU16LE(dst, pkKey.Len() as U16)
 			if pkKey.Len() > 0 {
@@ -361,22 +361,22 @@ pub fun EncodeWalAction(act: WalAction) -> List[U8] ! DbError {
 		}
 		.CreateTable(txId, schema) => {
 			dst.Push(WAL_OP_CREATE_TABLE)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 			try EncodeTableSchemaInto(dst, schema)
 		}
 		.DropTable(txId, tableName) => {
 			dst.Push(WAL_OP_DROP_TABLE)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 			try AppendStringLenU16(dst, tableName)
 		}
 		.CreateIndex(txId, idx) => {
 			dst.Push(WAL_OP_CREATE_INDEX)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 			try EncodeIndexDefInto(dst, idx)
 		}
 		.AlterTable(txId, oldTableName, newSchema, updatedIndexes) => {
 			dst.Push(WAL_OP_ALTER_TABLE)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 			try AppendStringLenU16(dst, oldTableName)
 			try EncodeTableSchemaInto(dst, newSchema)
 			AppendU16LE(dst, updatedIndexes.Len() as U16)
@@ -388,11 +388,11 @@ pub fun EncodeWalAction(act: WalAction) -> List[U8] ! DbError {
 		}
 		.TxCommit(txId) => {
 			dst.Push(WAL_OP_TX_COMMIT)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 		}
 		.TxAbort(txId) => {
 			dst.Push(WAL_OP_TX_ABORT)
-			storage_kit.AppendU64LE(dst, txId as U64)
+			storage_eng.AppendU64LE(dst, txId as U64)
 		}
 	}
 	.Ok(dst)
@@ -480,17 +480,17 @@ pub fun DecodeWalAction(data: Slice[U8]) -> WalAction ! DbError {
 // --- Unified Storage Backend (Memory vs Single-File + WAL) ---
 
 pub struct MemStorage {
-	pub io: storage_kit.MemPageIo
-	pub tree: BTree[storage_kit.MemPageIo]
-	pub wal: ^storage_kit.WalMemoryLog
+	pub io: storage_eng.MemPageIo
+	pub tree: BTree[storage_eng.MemPageIo]
+	pub wal: ^storage_eng.WalMemoryLog
 }
 
 pub struct FileStorage {
 	pub dbPath: String
 	pub walPath: String
-	pub io: storage_kit.FilePageIo
-	pub tree: BTree[storage_kit.FilePageIo]
-	pub wal: ^storage_kit.WalWriter
+	pub io: storage_eng.FilePageIo
+	pub tree: BTree[storage_eng.FilePageIo]
+	pub wal: ^storage_eng.WalWriter
 }
 
 pub enum StorageBackend {
@@ -500,15 +500,15 @@ pub enum StorageBackend {
 
 def StorageBackend {
 	pub fun OpenMemory() -> StorageBackend ! DbError {
-		let io = match storage_kit.MemPageIo.New(DB_PAGE_SIZE) {
+		let io = match storage_eng.MemPageIo.New(DB_PAGE_SIZE) {
 			.Ok(m) => m
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
-		let pool = match storage_kit.PageCache.New(io, 512) {
+		let pool = match storage_eng.PageCache.New(io, 512) {
 			.Ok(p) => p
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
-		let wal = match storage_kit.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
+		let wal = match storage_eng.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
 			.Ok(w) => w
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
@@ -520,14 +520,14 @@ def StorageBackend {
 		.Ok(.Mem(MemStorage{ io: io; tree: tree; wal: box wal }))
 	}
 
-	pub fun OpenFile(dbPath: String) -> struct(StorageBackend, Bool, storage_kit.WalRecovery) ! DbError {
+	pub fun OpenFile(dbPath: String) -> struct(StorageBackend, Bool, storage_eng.WalRecovery) ! DbError {
 		let walPath = dbPath + ".wal"
-		let io = match storage_kit.FilePageIo.Open(dbPath, DB_PAGE_SIZE) {
+		let io = match storage_eng.FilePageIo.Open(dbPath, DB_PAGE_SIZE) {
 			.Ok(f) => f
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
 		let isExisting = io.PageCount() > 0
-		let pool = match storage_kit.PageCache.New(io, 512) {
+		let pool = match storage_eng.PageCache.New(io, 512) {
 			.Ok(p) => p
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
@@ -544,7 +544,7 @@ def StorageBackend {
 
 		// Recover & truncate any torn half-page tail in WAL; fail fast on mid-WAL CRC corruption!
 		let recovery = if fs.Exists(walPath) {
-			match storage_kit.RecoverAndTruncateWalFile(walPath, MAX_WAL_RECORD_BYTES) {
+			match storage_eng.RecoverAndTruncateWalFile(walPath, MAX_WAL_RECORD_BYTES) {
 				.Ok(r) => {
 					if r.corruptOffset >= 0 {
 						return .Err(DbError.New(
@@ -557,7 +557,7 @@ def StorageBackend {
 				.Err(e) => return .Err(DbError.FromStorage(e))
 			}
 		} else {
-			storage_kit.WalRecovery{
+			storage_eng.WalRecovery{
 				records: []
 				lastLsn: 0u64
 				validBytes: 0
@@ -566,7 +566,7 @@ def StorageBackend {
 				reason: ""
 			}
 		}
-		let wal = match storage_kit.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
+		let wal = match storage_eng.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
 			.Ok(w) => w
 			.Err(e) => return .Err(DbError.FromStorage(e))
 		}
@@ -668,7 +668,7 @@ def StorageBackend {
 				let cbuf = List[U8].WithCapacity(DB_PAGE_SIZE)
 				InitSlottedPage(cbuf, PAGE_TYPE_CATALOG, tailPage)
 				WriteU32LEAt(cbuf, 32, take as U32)
-				storage_kit.CopySliceIntoList(cbuf, 40, payload.AsSlice(), start, take)
+				storage_eng.CopySliceIntoList(cbuf, 40, payload.AsSlice(), start, take)
 				SealPageChecksum(cbuf)
 				tailPage = match self {
 					.Mem(m) => try m.tree.AllocPageWith(cbuf)
@@ -689,7 +689,7 @@ def StorageBackend {
 			payload.Len()
 		}
 		if inlineTake > 0 {
-			storage_kit.CopySliceIntoList(buf, 48, payload.AsSlice(), 0, inlineTake)
+			storage_eng.CopySliceIntoList(buf, 48, payload.AsSlice(), 0, inlineTake)
 		}
 		SealPageChecksum(buf)
 
@@ -782,7 +782,7 @@ def StorageBackend {
 			.File(f) => {
 				_ = (*f.wal).Close()
 				_ = fs.WriteBytes(f.walPath, List[U8].WithCapacity(0).AsSlice())
-				let newWal = match storage_kit.WalWriter.Open(f.walPath, MAX_WAL_RECORD_BYTES) {
+				let newWal = match storage_eng.WalWriter.Open(f.walPath, MAX_WAL_RECORD_BYTES) {
 					.Ok(w) => w
 					.Err(e) => return .Err(DbError.FromStorage(e))
 				}

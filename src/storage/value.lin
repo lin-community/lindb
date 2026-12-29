@@ -1,7 +1,7 @@
 //! Strongly-typed `SqlValue`, total-order comparison, SQL `LIKE` matching, binary row encoding,
 //! and order-preserving B+Tree key serialization with overflow-safe subtraction bounds.
 
-import storage_kit
+import storage_eng
 import std.strings
 
 const VAL_TAG_NULL: U8 = 0u8
@@ -272,11 +272,11 @@ pub fun CompareSqlValues(a: SqlValue, b: SqlValue) -> I64 {
 			_ => 0
 		}
 		.Text(sa) => match b {
-			.Text(sb) => storage_kit.CompareBytes(sa.Bytes(), sb.Bytes())
+			.Text(sb) => storage_eng.CompareBytes(sa.Bytes(), sb.Bytes())
 			_ => 0
 		}
 		.Blob(ba) => match b {
-			.Blob(bb) => storage_kit.CompareBytes(ba.AsSlice(), bb.AsSlice())
+			.Blob(bb) => storage_eng.CompareBytes(ba.AsSlice(), bb.AsSlice())
 			_ => 0
 		}
 	}
@@ -461,11 +461,11 @@ pub fun EncodeSingleValueInto(dst: List[U8], v: SqlValue) -> Unit ! DbError {
 		}
 		.Int(n) => {
 			dst.Push(VAL_TAG_INT)
-			storage_kit.AppendU64LE(dst, n as U64)
+			storage_eng.AppendU64LE(dst, n as U64)
 		}
 		.Float(f) => {
 			dst.Push(VAL_TAG_FLOAT)
-			storage_kit.AppendU64LE(dst, f.ToBits())
+			storage_eng.AppendU64LE(dst, f.ToBits())
 		}
 		.Text(s) => {
 			let raw = s.Bytes()
@@ -473,7 +473,7 @@ pub fun EncodeSingleValueInto(dst: List[U8], v: SqlValue) -> Unit ! DbError {
 				return .Err(DbError.New(.Constraint, "TEXT value exceeds MAX_VALUE_BYTES"))
 			}
 			dst.Push(VAL_TAG_TEXT)
-			storage_kit.AppendU32LE(dst, raw.Len() as U32)
+			storage_eng.AppendU32LE(dst, raw.Len() as U32)
 			if raw.Len() > 0 {
 				dst.AppendSlice(raw)
 			}
@@ -483,7 +483,7 @@ pub fun EncodeSingleValueInto(dst: List[U8], v: SqlValue) -> Unit ! DbError {
 				return .Err(DbError.New(.Constraint, "BLOB value exceeds MAX_VALUE_BYTES"))
 			}
 			dst.Push(VAL_TAG_BLOB)
-			storage_kit.AppendU32LE(dst, bs.Len() as U32)
+			storage_eng.AppendU32LE(dst, bs.Len() as U32)
 			if bs.Len() > 0 {
 				dst.AppendSlice(bs.AsSlice())
 			}
@@ -560,11 +560,11 @@ pub fun EncodeRowInto(dst: List[U8], row: List[SqlValue]) -> Unit ! DbError {
 			}
 			.Int(v) => {
 				dst.Push(VAL_TAG_INT)
-				storage_kit.AppendU64LE(dst, v as U64)
+				storage_eng.AppendU64LE(dst, v as U64)
 			}
 			.Float(f) => {
 				dst.Push(VAL_TAG_FLOAT)
-				storage_kit.AppendU64LE(dst, f.ToBits())
+				storage_eng.AppendU64LE(dst, f.ToBits())
 			}
 			.Text(s) => {
 				let raw = s.Bytes()
@@ -572,7 +572,7 @@ pub fun EncodeRowInto(dst: List[U8], row: List[SqlValue]) -> Unit ! DbError {
 					return .Err(DbError.New(.Constraint, "TEXT value exceeds MAX_VALUE_BYTES"))
 				}
 				dst.Push(VAL_TAG_TEXT)
-				storage_kit.AppendU32LE(dst, raw.Len() as U32)
+				storage_eng.AppendU32LE(dst, raw.Len() as U32)
 				if raw.Len() > 0 {
 					dst.AppendSlice(raw)
 				}
@@ -582,7 +582,7 @@ pub fun EncodeRowInto(dst: List[U8], row: List[SqlValue]) -> Unit ! DbError {
 					return .Err(DbError.New(.Constraint, "BLOB value exceeds MAX_VALUE_BYTES"))
 				}
 				dst.Push(VAL_TAG_BLOB)
-				storage_kit.AppendU32LE(dst, bs.Len() as U32)
+				storage_eng.AppendU32LE(dst, bs.Len() as U32)
 				if bs.Len() > 0 {
 					dst.AppendSlice(bs.AsSlice())
 				}

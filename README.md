@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 **Pure-Lin embeddable single-file relational database and standalone PostgreSQL Wire Protocol v3.0 server (`v0.3.0`) — powered by `smart-socket` unified PG-Wire v3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled response buffers) with native TLS 1.3 (+ optional mTLS) `SSLRequest` upgrade, 4KB Slotted-Page B+Tree with composite leftmost-prefix indexes, `ALTER TABLE`, Foreign Keys (`RESTRICT`/`CASCADE`/`SET NULL`), `IN`/scalar subqueries, CRC32C WAL crash recovery & chaos-verified durability, MVCC Snapshot Isolation, `SCRAM-SHA-256`, and Prometheus/OpenTelemetry observability.**
 
-- **100% Pure Safe Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), built on pure-Lin community crates (`storage-kit`, `smart-socket`, `tls`, `otel`, `prometheus`).
+- **100% Pure Safe Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), built on pure-Lin community crates (`storage`, `smart-socket`, `tls`, `otel`, `prometheus`).
 - **Dual Mode (Embeddable Library + Single-Binary PG v3.0 Server)**: Embed `lindb.Database` directly (`:memory:` or single-file + WAL), or launch the standalone `lindb` binary.
 
 ## Installation
@@ -33,7 +33,7 @@ lindb/
 | :--- | :--- | :--- |
 | Types & Binary Helpers | `src/storage/types.lin` | PostgreSQL SQLSTATE `DbError`, `SqlType` -> PG OID mapping, `FkOnDelete`, `ForeignKeyDef`, composite `IndexDef`, `DbLock`, overflow-safe checked readers |
 | Values & Order Keys | `src/storage/value.lin` | `SqlValue`, total-order comparison, iterative `LIKE`, order-preserving single & composite binary B+Tree keys, prefix-end bounds, binary row codec |
-| 4KB Slotted-Page B+Tree | `src/storage/page_btree.lin` | `storage-kit` `PageCache[P]`, per-page CRC32C checksums, in-place slotted insert/update fast path, leaf/internal splits, ordered `RangeScan` |
+| 4KB Slotted-Page B+Tree | `src/storage/page_btree.lin` | `storage` `PageCache[P]`, per-page CRC32C checksums, in-place slotted insert/update fast path, leaf/internal splits, ordered `RangeScan` |
 | WAL & MVCC Engine | `src/storage/wal_mvcc.lin` | Superblock v2 + linked catalog persistence (defaults, FKs, composite indexes), CRC32C WAL (`WAL_OP_ALTER_TABLE`, crash recovery & torn-tail truncation across stale data files), MVCC Snapshot Isolation & First-Committer-Wins (`40001`), `CHECKPOINT` |
 | SQL Lexer & Parser | `src/sql/sql_parser.lin` | Recursive-descent parser (`MAX_EXPR_DEPTH = 64`, `MAX_SUBQUERY_DEPTH = 8`, `MAX_SQL_BYTES = 1 MiB`); `CREATE`/`DROP`/`ALTER TABLE` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TO`), composite `CREATE [UNIQUE] INDEX`, `FOREIGN KEY ... ON DELETE RESTRICT\|CASCADE\|SET NULL`, `IN`/scalar subqueries, `JOIN`, `GROUP BY`/`HAVING`, `EXPLAIN`, `$1..$N` |
 | Volcano SQL Executor | `src/sql/executor.lin` | PK & composite leftmost-prefix `IndexScan` routing vs `SeqScan`, physical `EXPLAIN`, `ALTER TABLE` atomic rewrite/WAL, FK enforcement (`23503`/`2BP01`) with atomic cascade/rollback, subquery materialization (`>1` row -> `21000`), `Database` & `TxHandle` APIs |
