@@ -1,0 +1,712 @@
+//! Deep `Lin 0.22.0-rc.1` Crash-Recovery & Wire-Security Torture Suite for `lindb 0.3.2`:
+//! 1. Multi-offset WAL torn-write truncation & single-byte bit-flip crash recovery (header,
+//!    payload, uncommitted tx tail, non-destructive CRC32C fail-closed detection, keyless rowid).
+//! 2. B+Tree skewed cell-size byte-weighted split torture.
+//! 3. Oversized / negative / `<4` PGwire length bombs on both startup and authenticated frames
+//!    across both `SmartPgServer` (`useSmartSocket: true`) and legacy `PgServer` (`false`).
+//! 4. PGwire Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) SQL injection immunity.
+//! 5. Concurrent multi-client PGwire loopback + MVCC + WAL `--race` stress test.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import lindb.wire
+import storage_eng
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@When(BuildTarget.HAS_FS)
+@Test
+pub fun TestV032WalMultiOffsetTruncationAndBitFlipCrashRecovery(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/torture.lindb"
+	let walPath = dbPath + ".wal"
+
+	// 1. Initialize schema + secondary index + keyless table, checkpoint, then capture STALE `.lindb`!
+	let db0 = t.AssertOk(Database.OpenFile(dbPath))
+	_ = t.AssertOk(db0.Exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, balance BIGINT NOT NULL)"))
+	_ = t.AssertOk(db0.Exec("CREATE INDEX idx_acc_owner ON accounts (owner)"))
+	_ = t.AssertOk(db0.Exec("CREATE TABLE audit_log (msg TEXT NOT NULL)"))
+	t.Assert(db0.Checkpoint().IsOk())
+	let staleDbBytes = t.AssertOk(fs.ReadBytes(dbPath))
+
+	// 2. Commit multiple transactions (INSERT / UPDATE / DELETE) AFTER the stale `.lindb` snapshot!
+	// T1: INSERT 5 rows + 2 keyless audit_log rows
+	let tx1 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx1.Exec("INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 200), (3, 'carol', 300), (4, 'dave', 400), (5, 'alice', 500)"))
+	_ = t.AssertOk(tx1.Exec("INSERT INTO audit_log VALUES ('init-1'), ('init-2')"))
+	t.Assert(tx1.Commit().IsOk())
+
+	// T2: UPDATE rows 1 and 2
+	let tx2 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx2.Exec("UPDATE accounts SET balance = 175 WHERE id = 1"))
+	_ = t.AssertOk(tx2.Exec("UPDATE accounts SET owner = 'bobby', balance = 250 WHERE id = 2"))
+	t.Assert(tx2.Commit().IsOk())
+
+	// T3: DELETE row 3
+	let tx3 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx3.Exec("DELETE FROM accounts WHERE id = 3"))
+	t.Assert(tx3.Commit().IsOk())
+
+	// T4: INSERT row 6
+	let tx4 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx4.Exec("INSERT INTO accounts VALUES (6, 'erin', 600)"))
+	t.Assert(tx4.Commit().IsOk())
+
+	// Capture committed WAL right after T4 commit, then close DB.
+	let committedWal = t.AssertOk(fs.ReadBytes(walPath))
+	let committedRec = t.AssertOk(storage_eng.RecoverWalBytes(committedWal.AsSlice(), MAX_WAL_RECORD_BYTES))
+	t.Assert(committedRec.corruptOffset < 0 && !committedRec.truncatedTail, "baseline committed WAL must be clean")
+	t.Assert(committedRec.records.Len() >= 10, "expected >= 10 WAL records across T1..T4")
+	_ = db0.Close()
+
+	// 3. Construct synthetic trailing uncommitted transaction T5 (TxBegin + RowPut ghost + RowDel id=1 + TxCommit)
+	// recording exact byte offsets for every frame!
+	let fullWal = List[U8].WithCapacity(committedWal.Len() + 512)
+	fullWal.AppendSlice(committedWal.AsSlice())
+
+	let t5TxId: I64 = 99_999
+	var lsn: U64 = committedRec.lastLsn + 1u64
+	let t5BeginOff = fullWal.Len()
+	let pBegin = t.AssertOk(EncodeWalAction(.TxBegin(t5TxId)))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	lsn += 1u64
+
+	let t5PutOff = fullWal.Len()
+	let ghostVr = t.AssertOk(EncodeVersionedRow(VersionedRow{
+		xmin: t5TxId
+		xmax: 0
+		values: [.Int(999), .Text("ghost"), .Int(999_999)]
+	}))
+	let pPut = t.AssertOk(EncodeWalAction(.RowPut(t5TxId, "accounts", EncodeOrderKey(.Int(999)), ghostVr)))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	lsn += 1u64
+
+	let t5DelOff = fullWal.Len()
+	let pDel = t.AssertOk(EncodeWalAction(.RowDel(t5TxId, "accounts", EncodeOrderKey(.Int(1)))))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pDel.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	lsn += 1u64
+
+	let t5CommitOff = fullWal.Len()
+	let pCommit = t.AssertOk(EncodeWalAction(.TxCommit(t5TxId)))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pCommit.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	let t5EndOff = fullWal.Len()
+
+	// Helper closure validating that ALL T1..T4 committed rows survived and T5 was completely rolled back!
+	let verifyCommittedState = (label: String, expectTruncated: Bool) => {
+		let recDb = match Database.OpenFile(dbPath) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail(label + ": OpenFile failed: " + e.ToString())
+				return
+			}
+		}
+		let st = recDb.RecoveryStats()
+		if expectTruncated {
+			t.Assert(st.1, label + ": expected truncatedTail == true")
+		}
+		let res = t.AssertOk(recDb.Query("SELECT id, owner, balance FROM accounts ORDER BY id ASC"))
+		t.Equal(res.rows.Len(), 5, label + ": expected 5 surviving committed rows (1,2,4,5,6)")
+		t.Equal(res.rows[0][0].ToDisplay(), "1", label)
+		t.Equal(res.rows[0][1].ToDisplay(), "alice", label)
+		t.Equal(res.rows[0][2].ToDisplay(), "175", label + ": alice updated balance")
+		t.Equal(res.rows[1][0].ToDisplay(), "2", label)
+		t.Equal(res.rows[1][1].ToDisplay(), "bobby", label + ": bob updated owner")
+		t.Equal(res.rows[1][2].ToDisplay(), "250", label + ": bob updated balance")
+		t.Equal(res.rows[2][0].ToDisplay(), "4", label)
+		t.Equal(res.rows[3][0].ToDisplay(), "5", label)
+		t.Equal(res.rows[4][0].ToDisplay(), "6", label)
+		t.Equal(res.rows[4][1].ToDisplay(), "erin", label)
+
+		// Secondary index must reflect updates & deletes cleanly.
+		let idxAlice = t.AssertOk(recDb.Query("SELECT id FROM accounts WHERE owner = 'alice' ORDER BY id ASC"))
+		t.Equal(idxAlice.rows.Len(), 2, label + ": secondary index alice count")
+		let idxBobOld = t.AssertOk(recDb.Query("SELECT id FROM accounts WHERE owner = 'bob'"))
+		t.Equal(idxBobOld.rows.Len(), 0, label + ": old secondary index entry removed")
+		let idxBobby = t.AssertOk(recDb.Query("SELECT id FROM accounts WHERE owner = 'bobby'"))
+		t.Equal(idxBobby.rows.Len(), 1, label + ": updated secondary index entry present")
+
+		// Keyless table must preserve recovered rows and advance nextRowId so new INSERT never overwrites!
+		_ = t.AssertOk(recDb.Exec("INSERT INTO audit_log VALUES ('post-recovery')"))
+		let logs = t.AssertOk(recDb.Query("SELECT msg FROM audit_log ORDER BY msg ASC"))
+		t.Equal(logs.rows.Len(), 3, label + ": keyless audit_log must have 3 rows (no rowid collision)")
+		_ = recDb.Close()
+	}
+
+	// Phase A: Multi-offset truncation across T5 (mid-header, mid-payload, exact uncommitted, torn TxCommit)!
+	let putMidPayload = t5PutOff + storage_eng.WAL_HEADER_LEN + (t5DelOff - t5PutOff - storage_eng.WAL_HEADER_LEN) / 2
+	let truncOffsets: List[I64] = [
+		t5BeginOff + 1, t5BeginOff + 4, t5BeginOff + 12, t5BeginOff + 19, t5BeginOff + 23, t5PutOff,
+		t5PutOff + 2, t5PutOff + 15, t5PutOff + 24, putMidPayload, t5DelOff - 1, t5CommitOff,
+		t5CommitOff + 6, t5CommitOff + 18, t5EndOff - 1,
+	]
+	var ti: I64 = 0
+	for ti < truncOffsets.Len() {
+		let cut = truncOffsets[ti]
+		let expectTrunc = cut != t5PutOff && cut != t5CommitOff
+		t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+		t.Assert(fs.WriteBytes(walPath, fullWal.AsSlice()[0..cut]).IsOk())
+		verifyCommittedState("trunc@" + cut.ToString(), expectTrunc)
+		ti += 1
+	}
+
+	// Phase B1: Single-byte bit-flip INSIDE torn-tail bytes (incomplete header & incomplete payload) ->
+	// must still cleanly truncate the torn tail and preserve ALL committed rows!
+	let tornHeaderBuf = List[U8].WithCapacity(t5PutOff + 10)
+	tornHeaderBuf.AppendSlice(fullWal.AsSlice()[0..t5PutOff + 10])
+	tornHeaderBuf[t5PutOff + 5] = tornHeaderBuf[t5PutOff + 5] ^ 0x40u8
+	t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, tornHeaderBuf.AsSlice()).IsOk())
+	verifyCommittedState("bitflip-torn-header", true)
+
+	let tornPayloadBuf = List[U8].WithCapacity(putMidPayload)
+	tornPayloadBuf.AppendSlice(fullWal.AsSlice()[0..putMidPayload])
+	tornPayloadBuf[putMidPayload - 1] = tornPayloadBuf[putMidPayload - 1] ^ 0x80u8
+	t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, tornPayloadBuf.AsSlice()).IsOk())
+	verifyCommittedState("bitflip-torn-payload", true)
+
+	// Phase B2: Single-byte bit-flip across full WAL frames (magic, LSN, payloadLen, CRC32C, mid-payload) ->
+	// MUST fail-closed with Corruption AND must NOT destructively truncate the WAL file on disk!
+	let flipOffsets: List[I64] = [0, 6, 13, 17, 22, t5PutOff + 1, t5PutOff + 18, t5PutOff + 25]
+	// frame 0 magic byte
+	// frame 0 LSN byte
+	// frame 0 payloadLen byte
+	// frame 0 CRC32C byte
+	// frame 0 payload byte
+	// tail frame magic byte
+	// tail frame CRC32C byte
+	// tail frame payload byte
+	var fi: I64 = 0
+	for fi < flipOffsets.Len() {
+		let fOff = flipOffsets[fi]
+		let corrupted = List[U8].WithCapacity(fullWal.Len())
+		corrupted.AppendSlice(fullWal.AsSlice())
+		corrupted[fOff] = corrupted[fOff] ^ 0x01u8
+		t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+		t.Assert(fs.WriteBytes(walPath, corrupted.AsSlice()).IsOk())
+
+		// 1st OpenFile MUST return Corruption.
+		match Database.OpenFile(dbPath) {
+			.Ok(d) => {
+				_ = d.Close()
+				t.Fail("bit-flip at offset " + fOff.ToString() + " must fail with Corruption")
+				return
+			}
+			.Err(e) => t.Assert(
+				e.kind == .Corruption,
+				"expected Corruption at flip@" + fOff.ToString() + ": " + e.ToString(),
+			)
+		}
+		// WAL file on disk MUST remain intact (not destructively truncated!) so a 2nd OpenFile ALSO fails!
+		let afterBytes = t.AssertOk(fs.ReadBytes(walPath))
+		t.Equal(afterBytes.Len(), corrupted.Len(), "WAL must not be destructively truncated on Corruption")
+		match Database.OpenFile(dbPath) {
+			.Ok(d) => {
+				_ = d.Close()
+				t.Fail("2nd OpenFile after bit-flip at offset " + fOff.ToString() + " must STILL fail with Corruption")
+				return
+			}
+			.Err(e) => t.Assert(e.kind == .Corruption, "2nd OpenFile must still report Corruption")
+		}
+		fi += 1
+	}
+}
+
+@Test
+pub fun TestV032BtreeSkewedCellSizeSplitTorture(t: ^testing.Test) {
+	let io = t.AssertOk(storage_eng.MemPageIo.New(DB_PAGE_SIZE))
+	let pool = t.AssertOk(storage_eng.PageCache.New(io, 64))
+	let tree = BTree[storage_eng.MemPageIo].New(pool)
+	var root = t.AssertOk(tree.CreateTree())
+
+	let bigSb = StringBuilder.WithCapacity(1760)
+	var bi: I64 = 0
+	for bi < 1750 {
+		bigSb.AppendByte(b'B')
+		bi += 1
+	}
+	let bigVal = bigSb.Build()
+
+	// Insert 30 tiny cells at keys 0..29, then 12 huge 1750B cells at keys 100..111, then interleaved!
+	// Count-based mid = len/2 would overflow right page (>4096B); byte-weighted split handles cleanly!
+	var i: I64 = 0
+	for i < 30 {
+		let k = EncodeOrderKey(.Int(i))
+		root = t.AssertOk(tree.Put(root, k.AsSlice(), ("s-" + i.ToString()).Bytes()))
+		i += 1
+	}
+	var j: I64 = 0
+	for j < 12 {
+		let k = EncodeOrderKey(.Int(100 + j))
+		root = t.AssertOk(tree.Put(root, k.AsSlice(), (bigVal + "-" + j.ToString()).Bytes()))
+		j += 1
+	}
+	var m: I64 = 0
+	for m < 20 {
+		let k = EncodeOrderKey(.Int(50 + m))
+		let v = if m % 3 == 0 {
+			bigVal + "-m" + m.ToString()
+		} else {
+			"tiny-" + m.ToString()
+		}
+		root = t.AssertOk(tree.Put(root, k.AsSlice(), v.Bytes()))
+		m += 1
+	}
+
+	// Verify every single inserted key!
+	i = 0
+	for i < 30 {
+		let got = t.AssertSome(t.AssertOk(tree.Get(root, EncodeOrderKey(.Int(i)).AsSlice())))
+		t.Equal(String.FromBytes(got.AsSlice()), "s-" + i.ToString())
+		i += 1
+	}
+	j = 0
+	for j < 12 {
+		let got = t.AssertSome(t.AssertOk(tree.Get(root, EncodeOrderKey(.Int(100 + j)).AsSlice())))
+		t.Equal(String.FromBytes(got.AsSlice()), bigVal + "-" + j.ToString())
+		j += 1
+	}
+	let all = t.AssertOk(tree.RangeScan(root, .None, true, .None, true))
+	t.Equal(all.Len(), 62, "total skewed cells in B+Tree")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V032SendBombAndVerifyReject(t: ^testing.Test, addr: net.SocketAddr, payload: Slice[U8], label: String) {
+	var conn = t.AssertOk(net.TcpStream.Connect(addr))
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(2500))
+	_ = conn.Write(payload)
+	let resp = List[U8].WithCapacity(256)
+	var closed = false
+	var sawError = false
+	var tries: I64 = 0
+	for tries < 4 {
+		match conn.Read(resp, 256) {
+			.Ok(n) => {
+				if n <= 0 {
+					closed = true
+					break
+				}
+				if resp.Len() > 0 && resp[0] == b'E' {
+					sawError = true
+				}
+			}
+			.Err(_) => {
+				closed = true
+				break
+			}
+		}
+		tries += 1
+	}
+	t.Assert(closed || sawError, label + ": server must reject/close wire-bomb cleanly")
+	if sawError {
+		let txt = String.FromBytes(resp.AsSlice())
+		t.Assert(txt.Contains("08P01"), label + ": expected SQLSTATE 08P01, got: " + txt)
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V032SendAuthedFrontendBomb(t: ^testing.Test, addr: net.SocketAddr, frame: Slice[U8], label: String) {
+	var conn = t.AssertOk(net.TcpStream.Connect(addr))
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(2500))
+	let startup = V03BuildStartupPacket("postgres")
+	_ = t.AssertOk(conn.Write(startup.AsSlice()))
+	let rx = List[U8].WithCapacity(512)
+	var rxPos: I64 = 0
+	_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+
+	// Now transmit oversized / invalid frontend message header (ONLY 5 bytes, no giant payload!).
+	_ = conn.Write(frame)
+	let post = List[U8].WithCapacity(256)
+	var closed = false
+	var sawError = false
+	var tries: I64 = 0
+	for tries < 4 {
+		match conn.Read(post, 256) {
+			.Ok(n) => {
+				if n <= 0 {
+					closed = true
+					break
+				}
+				if post.Len() > 0 && post[0] == b'E' {
+					sawError = true
+				}
+			}
+			.Err(_) => {
+				closed = true
+				break
+			}
+		}
+		tries += 1
+	}
+	t.Assert(closed || sawError, label + ": server must fail-closed on invalid frontend frame")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V032RunWireBombsAgainstServer(t: ^testing.Test, useSmart: Bool, modeLabel: String) {
+	let db = t.AssertOk(Database.OpenMemory())
+	defer {
+		_ = db.Close()
+	}
+	let srv = t.AssertOk(PgServer.Bind(db, PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: ""
+		trustMode: true
+		maxConns: 32
+		useSmartSocket: useSmart
+	}))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()))
+
+	// 1. Startup packet length bombs (0x40000000, 0x7FFFFFFF, -1, I32.MIN, 0, 4, 7, malformed SSLRequest len=12)
+	let startupLens: List[U32] = [
+		0x40000000u32, 0x7FFFFFFFu32, 0xFFFFFFFFu32, 0x80000000u32, 0u32, 4u32, 7u32,
+	]
+	var si: I64 = 0
+	for si < startupLens.Len() {
+		let pkt = List[U8].WithCapacity(8)
+		AppendU32BE(pkt, startupLens[si])
+		AppendU32BE(pkt, PG_PROTOCOL_V3 as U32)
+		V032SendBombAndVerifyReject(t, addr, pkt.AsSlice(), modeLabel + "-startup-" + si.ToString())
+		si += 1
+	}
+
+	// Malformed SSLRequest with totalLen = 12 (must be 8)
+	let badSsl = List[U8].WithCapacity(12)
+	AppendU32BE(badSsl, 12u32)
+	AppendU32BE(badSsl, PG_SSL_REQUEST_CODE as U32)
+	AppendU32BE(badSsl, 0u32)
+	V032SendBombAndVerifyReject(t, addr, badSsl.AsSlice(), modeLabel + "-bad-ssl-len12")
+
+	// 2. Authenticated frontend frame length bombs (0x40000000, -1, I32.MIN, 3, 0, Parse 0x40000000)
+	let frontendBombs: List[List[U8]] = [
+		[b'Q', 0x40u8, 0x00u8, 0x00u8, 0x00u8],
+		[b'Q', 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+		[b'Q', 0x80u8, 0x00u8, 0x00u8, 0x00u8],
+		[b'Q', 0x00u8, 0x00u8, 0x00u8, 0x03u8],
+		[b'Q', 0x00u8, 0x00u8, 0x00u8, 0x00u8],
+		[b'P', 0x40u8, 0x00u8, 0x00u8, 0x00u8],
+	]
+	var fi: I64 = 0
+	for fi < frontendBombs.Len() {
+		V032SendAuthedFrontendBomb(t, addr, frontendBombs[fi].AsSlice(), modeLabel + "-fe-bomb-" + fi.ToString())
+		fi += 1
+	}
+
+	// 3. Server must remain 100% healthy for legitimate clients afterward!
+	var good = t.AssertOk(net.TcpStream.Connect(addr))
+	defer good.Close()
+	good.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = t.AssertOk(good.Write(V03BuildStartupPacket("postgres").AsSlice()))
+	let grx = List[U8].WithCapacity(512)
+	var gpos: I64 = 0
+	let banner = V03ReadUntilReadyTcp(var good, grx, var gpos)
+	t.Assert(banner.Contains("lindb 0.3.2"), modeLabel + ": server_version banner must report 0.3.2")
+	_ = t.AssertOk(good.Write(V03BuildSimpleQuery("SELECT 123 AS healthy").AsSlice()))
+	let qout = V03ReadUntilReadyTcp(var good, grx, var gpos)
+	t.Assert(qout.Contains("123") && qout.Contains("SELECT 1"), modeLabel + ": healthy query after wire bombs")
+	let term: List[U8] = [b'X', 0u8, 0u8, 0u8, 4u8]
+	_ = good.Write(term.AsSlice())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV032PgWireOversizedLengthBombsFailClosed(t: ^testing.Test) {
+	// Also verify out-of-order ScramServer.ProcessClientFinal fails closed.
+	let sc = t.AssertOk(ScramServer.New("postgres", "secret", 4096))
+	defer sc.Zeroize()
+	t.Assert(sc.ProcessClientFinal("c=biws,r=,p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").IsErr())
+
+	// Exercise BOTH SmartPgServer (default) AND legacy PgServer (useSmartSocket=false)!
+	V032RunWireBombsAgainstServer(t, true, "smart")
+	V032RunWireBombsAgainstServer(t, false, "legacy")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V032BuildExtendedQueryBatch(sqlText: String, params: List[String]) -> List[U8] {
+	let ext = List[U8].WithCapacity(256)
+	let plp = wire.BeginPgMsg(ext, b'P')
+	wire.PushCString(ext, "")
+	wire.PushCString(ext, sqlText)
+	AppendU16BE(ext, params.Len() as U16)
+	var i: I64 = 0
+	for i < params.Len() {
+		AppendU32BE(ext, 0u32) // OID_UNKNOWN (text format)
+		i += 1
+	}
+	wire.FinishPgMsg(ext, plp)
+
+	let blp = wire.BeginPgMsg(ext, b'B')
+	wire.PushCString(ext, "")
+	wire.PushCString(ext, "")
+	AppendU16BE(ext, 0u16) // all text
+	AppendU16BE(ext, params.Len() as U16)
+	i = 0
+	for i < params.Len() {
+		let pb = params[i].Bytes()
+		AppendU32BE(ext, pb.Len() as U32)
+		if pb.Len() > 0 {
+			ext.AppendSlice(pb)
+		}
+		i += 1
+	}
+	AppendU16BE(ext, 0u16)
+	wire.FinishPgMsg(ext, blp)
+
+	let dlp = wire.BeginPgMsg(ext, b'D')
+	ext.Push(b'P')
+	wire.PushCString(ext, "")
+	wire.FinishPgMsg(ext, dlp)
+
+	let elp = wire.BeginPgMsg(ext, b'E')
+	wire.PushCString(ext, "")
+	AppendU32BE(ext, 0u32)
+	wire.FinishPgMsg(ext, elp)
+
+	WriteSimpleTag(ext, b'S')
+	ext
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV032PgWireExtendedQuerySqlInjectionImmunity(t: ^testing.Test) {
+	let db = t.AssertOk(Database.OpenMemory())
+	defer {
+		_ = db.Close()
+	}
+	_ = t.AssertOk(db.Exec("CREATE TABLE secrets (id BIGINT PRIMARY KEY, username TEXT NOT NULL, token TEXT NOT NULL)"))
+	_ = t.AssertOk(db.Exec("INSERT INTO secrets VALUES (1, 'admin', 'top-secret-alpha'), (2, 'alice', 'tok-beta')"))
+
+	let srv = t.AssertOk(PgServer.Bind(db, PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: ""
+		trustMode: true
+		maxConns: 16
+		useSmartSocket: true
+	}))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()))
+	var conn = t.AssertOk(net.TcpStream.Connect(addr))
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(3000))
+	let rx = List[U8].WithCapacity(4096)
+	var rxPos: I64 = 0
+
+	_ = t.AssertOk(conn.Write(V03BuildStartupPacket("postgres").AsSlice()))
+	_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+
+	// 1. Classic SQL injection payloads via Extended Query $1 against TEXT column -> MUST return 0 rows!
+	let payloads: List[String] = [
+		"' OR 1=1 --",
+		"' OR '1'='1",
+		"'; DROP TABLE secrets; --",
+		"admin' UNION SELECT 1, 'pwned' --",
+	]
+	var pi: I64 = 0
+	for pi < payloads.Len() {
+		let batch = V032BuildExtendedQueryBatch("SELECT id, token FROM secrets WHERE username = $1", [payloads[pi]])
+		_ = t.AssertOk(conn.Write(batch.AsSlice()))
+		let out = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+		t.Assert(out.Contains("SELECT 0"), "SQLi payload #" + pi.ToString() + " must return SELECT 0, got: " + out)
+		t.Assert(!out.Contains("top-secret-alpha"), "SQLi payload must never leak admin secret")
+		pi += 1
+	}
+
+	// 2. Injection payload against BIGINT column -> MUST fail cleanly with 22P02 and leave session usable!
+	let intBatch = V032BuildExtendedQueryBatch("SELECT id FROM secrets WHERE id = $1", ["1 OR 1=1"])
+	_ = t.AssertOk(conn.Write(intBatch.AsSlice()))
+	let intOut = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+	t.Assert(intOut.Contains("22P02"), "invalid numeric SQLi param must return 22P02, got: " + intOut)
+
+	// 3. Parameterized INSERT with `'; DROP TABLE secrets; --` stores literal text safely!
+	let dropPayload = "'; DROP TABLE secrets; --"
+	let insBatch = V032BuildExtendedQueryBatch(
+		"INSERT INTO secrets (id, username, token) VALUES ($1, $2, $3)",
+		["3", dropPayload, "' OR 1=1 --"],
+	)
+	_ = t.AssertOk(conn.Write(insBatch.AsSlice()))
+	let insOut = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+	t.Assert(insOut.Contains("INSERT 0 1"), "parameterized INSERT must succeed: " + insOut)
+
+	// Verify table was NOT dropped and row 3 contains the exact literal string!
+	let verifyRes = t.AssertOk(db.Query("SELECT id, username, token FROM secrets ORDER BY id ASC"))
+	t.Equal(verifyRes.rows.Len(), 3, "secrets table intact with 3 rows")
+	t.Equal(verifyRes.rows[2][1].ToDisplay(), dropPayload, "literal DROP payload stored safely")
+	t.Equal(verifyRes.rows[2][2].ToDisplay(), "' OR 1=1 --", "literal OR payload stored safely")
+
+	let term: List[U8] = [b'X', 0u8, 0u8, 0u8, 4u8]
+	_ = conn.Write(term.AsSlice())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS && BuildTarget.HAS_FS)
+@Test
+pub fun TestV032ConcurrentMultiClientPgWireMvccRaceStress(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/concurrent_pg_mvcc.lindb"
+
+	let db = t.AssertOk(Database.OpenFile(dbPath))
+	_ = t.AssertOk(db.Exec("CREATE TABLE work_items (id BIGINT PRIMARY KEY, worker BIGINT NOT NULL, seq BIGINT NOT NULL)"))
+	_ = t.AssertOk(db.Exec("CREATE TABLE shared_counter (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)"))
+	_ = t.AssertOk(db.Exec("INSERT INTO shared_counter VALUES (1, 0)"))
+
+	let srv = t.AssertOk(PgServer.Bind(db, PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: ""
+		trustMode: true
+		maxConns: 64
+		useSmartSocket: true
+	}))
+	srv.StartBackground()
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()))
+	let clients: I64 = 8
+	let perClientRows: I64 = 5
+	let done = box atomic.I64.New(0)
+	let errors = box atomic.I64.New(0)
+	let raceWins = box atomic.I64.New(0)
+	let raceConflicts = box atomic.I64.New(0)
+	let gate = box atomic.Bool.New(false)
+
+	var c: I64 = 0
+	for c < clients {
+		let cid = c
+		_ = spawn {
+			defer {
+				_ = (*done).FetchAdd(1)
+			}
+			var conn = match net.TcpStream.Connect(addr) {
+				.Ok(s) => s
+				.Err(_) => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+			defer conn.Close()
+			conn.SetReadTimeout(time.Duration.FromMillis(5000))
+			let rx = List[U8].WithCapacity(2048)
+			var rxPos: I64 = 0
+
+			if conn.Write(V03BuildStartupPacket("postgres").AsSlice()).IsErr() {
+				_ = (*errors).FetchAdd(1)
+				return
+			}
+			let initOut = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+			if !initOut.Contains("lindb") {
+				_ = (*errors).FetchAdd(1)
+				return
+			}
+
+			// 1. Run 5 disjoint explicit transactions (BEGIN -> INSERT -> UPDATE -> SELECT -> COMMIT)
+			var s: I64 = 0
+			for s < perClientRows {
+				let rowId = cid * 100 + s + 1
+				_ = conn.Write(V03BuildSimpleQuery("BEGIN").AsSlice())
+				_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+
+				let insSql = "INSERT INTO work_items VALUES (" + rowId.ToString() + ", " + cid.ToString() +
+					", " + s.ToString() + ")"
+				_ = conn.Write(V03BuildSimpleQuery(insSql).AsSlice())
+				let insOut = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+				if !insOut.Contains("INSERT 0 1") {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+
+				let updSql = "UPDATE work_items SET seq = " + (s + 10).ToString() + " WHERE id = " + rowId.ToString()
+				_ = conn.Write(V03BuildSimpleQuery(updSql).AsSlice())
+				let updOut = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+				if !updOut.Contains("UPDATE 1") {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+
+				_ = conn.Write(V03BuildSimpleQuery("COMMIT").AsSlice())
+				let comOut = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+				if !comOut.Contains("COMMIT") {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				s += 1
+			}
+
+			// 2. Run 1 rolled-back transaction (must never commit!)
+			let ghostId = 50000 + cid
+			_ = conn.Write(V03BuildSimpleQuery("BEGIN").AsSlice())
+			_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+			_ = conn.Write(V03BuildSimpleQuery("INSERT INTO work_items VALUES (" + ghostId.ToString() + ", " + cid.ToString() + ", 999)").AsSlice())
+			_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+			_ = conn.Write(V03BuildSimpleQuery("ROLLBACK").AsSlice())
+			_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+
+			// 3. Synchronized MVCC write-write race on shared_counter id=1 over live TCP!
+			_ = conn.Write(V03BuildSimpleQuery("BEGIN").AsSlice())
+			_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+			for !(*gate).Load() {
+				time.SleepMillis(1)
+			}
+			_ = conn.Write(V03BuildSimpleQuery("UPDATE shared_counter SET val = val + 1 WHERE id = 1").AsSlice())
+			let raceUpd = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+			if raceUpd.Contains("40001") {
+				_ = (*raceConflicts).FetchAdd(1)
+				_ = conn.Write(V03BuildSimpleQuery("ROLLBACK").AsSlice())
+				_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+			} else {
+				_ = conn.Write(V03BuildSimpleQuery("COMMIT").AsSlice())
+				let raceCom = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+				if raceCom.Contains("40001") {
+					_ = (*raceConflicts).FetchAdd(1)
+				} else if raceCom.Contains("COMMIT") {
+					_ = (*raceWins).FetchAdd(1)
+				} else {
+					_ = (*errors).FetchAdd(1)
+				}
+			}
+
+			let term: List[U8] = [b'X', 0u8, 0u8, 0u8, 4u8]
+			_ = conn.Write(term.AsSlice())
+		}
+
+		c += 1
+	}
+
+	time.SleepMillis(60)
+	(*gate).Store(true)
+	for (*done).Load() < clients {
+		time.SleepMillis(5)
+	}
+
+	srv.Shutdown()
+	t.Equal((*errors).Load(), 0, "zero protocol/IO errors across 8 concurrent TCP clients")
+	let wins = (*raceWins).Load()
+	let conflicts = (*raceConflicts).Load()
+	t.Equal(wins + conflicts, clients, "every racing client either won or hit MVCC 40001 conflict")
+	t.Assert(wins >= 1, "at least 1 concurrent MVCC writer must commit")
+
+	let qItems = t.AssertOk(db.Query("SELECT COUNT(*) FROM work_items"))
+	t.Equal(qItems.rows[0][0].ToDisplay(), (clients * perClientRows).ToString(), "exact 40 committed work_items")
+	let qCounter = t.AssertOk(db.Query("SELECT val FROM shared_counter WHERE id = 1"))
+	t.Equal(qCounter.rows[0][0].ToDisplay(), wins.ToString(), "shared_counter equals exact MVCC winner count")
+	t.Assert(db.Close().IsOk())
+
+	// Reopen from disk to prove WAL + B+Tree durability after multi-client concurrent load!
+	let db2 = t.AssertOk(Database.OpenFile(dbPath))
+	defer {
+		_ = db2.Close()
+	}
+	let qItems2 = t.AssertOk(db2.Query("SELECT COUNT(*) FROM work_items"))
+	t.Equal(qItems2.rows[0][0].ToDisplay(), (clients * perClientRows).ToString(), "post-restart work_items count")
+	let qCounter2 = t.AssertOk(db2.Query("SELECT val FROM shared_counter WHERE id = 1"))
+	t.Equal(qCounter2.rows[0][0].ToDisplay(), wins.ToString(), "post-restart shared_counter matches")
+}

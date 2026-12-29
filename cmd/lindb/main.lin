@@ -1,4 +1,4 @@
-//! Standalone single-binary PostgreSQL Wire Protocol v3.0 server for `lindb` v0.3.1.
+//! Standalone single-binary PostgreSQL Wire Protocol v3.0 server for `lindb` v0.3.2.
 //!
 //! Usage:
 //!   lindb [--listen 127.0.0.1:5432] [--data /path/to/db.lindb | :memory:]
@@ -192,7 +192,7 @@ pub fun Main() -> I64 {
 	} else {
 		""
 	}
-	Println("lindb v0.3.1 listening on pg://" + listenAddr + " (port=" +
+	Println("lindb v0.3.2 listening on pg://" + listenAddr + " (port=" +
 		(srv.Port() as I64).ToString() + ", data=" + dataPath + ", auth=" + mode + ", tls=" +
 		tlsLabel + memLabel + ")")
 	srv.ServeLoop()

@@ -53,7 +53,7 @@ def DbObservability {
 			.Err(_) => panic "lindb: invalid tls handshakes counter"
 		}
 
-		let res = otel.Resource.New("lindb").WithServiceVersion("0.2.0")
+		let res = otel.Resource.New("lindb").WithServiceVersion("0.3.2")
 		let memExp = otel.MemorySpanExporter.New()
 		let tp = otel.TracerProvider
 			.New(res)

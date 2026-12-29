@@ -132,15 +132,9 @@ pub fun TestBtree2500RowsMultiLevelSplitsAndPageTamper(t: ^testing.Test) {
 
 @Test
 pub fun TestWalCrashRecoveryTornTailUncommittedRollbackAndCheckpoint(t: ^testing.Test) {
-	let dir = "/tmp/lindb-test-wal-" + NowMillis().ToString()
-	_ = fs.EnsureDir(dir)
+	let dir = t.TempDir()
 	let dbPath = dir + "/test.lindb"
 	let walPath = dbPath + ".wal"
-	defer {
-		_ = fs.Remove(walPath)
-		_ = fs.Remove(dbPath)
-		_ = fs.Remove(dir)
-	}
 
 	// 1. Create DB, commit rows, leave WAL populated without checkpointing.
 	let db1 = match Database.OpenFile(dbPath) {

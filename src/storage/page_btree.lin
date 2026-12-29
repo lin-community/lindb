@@ -242,6 +242,60 @@ fun LeafCellsFit(cells: List[LeafCell], start: I64, end: I64) -> Bool {
 	used <= DB_PAGE_SIZE
 }
 
+fun ChooseLeafSplitIndex(cells: List[LeafCell]) -> I64 {
+	let n = cells.Len()
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		totalBytes += SLOT_SIZE + 4 + cells[i].key.Len() + cells[i].val.Len()
+		i += 1
+	}
+	let half = totalBytes / 2
+	var acc: I64 = 0
+	var best: I64 = n / 2
+	var bestDist: I64 = totalBytes + 1
+	var mid: I64 = 1
+	for mid < n {
+		acc += SLOT_SIZE + 4 + cells[mid - 1].key.Len() + cells[mid - 1].val.Len()
+		if LeafCellsFit(cells, 0, mid) && LeafCellsFit(cells, mid, n) {
+			let dist = if acc >= half { acc - half } else { half - acc }
+			if dist < bestDist {
+				bestDist = dist
+				best = mid
+			}
+		}
+		mid += 1
+	}
+	best
+}
+
+fun ChooseInternalSplitIndex(cells: List[InternalCell]) -> I64 {
+	let n = cells.Len()
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		totalBytes += SLOT_SIZE + 10 + cells[i].sepKey.Len()
+		i += 1
+	}
+	let half = totalBytes / 2
+	var acc: I64 = 0
+	var best: I64 = n / 2
+	var bestDist: I64 = totalBytes + 1
+	var mid: I64 = 1
+	for mid < n {
+		acc += SLOT_SIZE + 10 + cells[mid - 1].sepKey.Len()
+		if InternalCellsFit(cells, 0, mid) && InternalCellsFit(cells, mid + 1, n) {
+			let dist = if acc >= half { acc - half } else { half - acc }
+			if dist < bestDist {
+				bestDist = dist
+				best = mid
+			}
+		}
+		mid += 1
+	}
+	best
+}
+
 fun PackLeafPage(buf: List[U8], cells: List[LeafCell], start: I64, end: I64, nextLeaf: I64) -> Unit ! DbError {
 	let count = end - start
 	InitSlottedPage(buf, PAGE_TYPE_LEAF, nextLeaf)
@@ -583,8 +637,8 @@ def[P] BTree[P] where P: storage_eng.PageIo {
 				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
 			}
 
-			// Split leaf roughly by half byte weight (at least 1 cell on each side).
-			let mid = cells.Len() / 2
+			// Split leaf by half byte weight so skewed small+large cells always fit both pages.
+			let mid = ChooseLeafSplitIndex(cells)
 			let rightBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
 			try PackLeafPage(rightBuf, cells, mid, cells.Len(), nextLeaf)
 			let rightId = try self.AllocPageWith(rightBuf)
@@ -661,8 +715,8 @@ def[P] BTree[P] where P: storage_eng.PageIo {
 				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
 			}
 
-			// Split internal node: push up `icells[mid].sepKey`!
-			let mid = icells.Len() / 2
+			// Split internal node by half byte weight: push up `icells[mid].sepKey`!
+			let mid = ChooseInternalSplitIndex(icells)
 			let promotedKey = icells[mid].sepKey
 			let leftRightChild = icells[mid].childPageId
 

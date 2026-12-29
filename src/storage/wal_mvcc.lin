@@ -542,19 +542,33 @@ def StorageBackend {
 			}
 		}
 
-		// Recover & truncate any torn half-page tail in WAL; fail fast on mid-WAL CRC corruption!
+		// Inspect WAL read-only first so CRC/magic corruption is reported fail-closed WITHOUT
+		// destructively truncating committed frames from disk; only truncate genuine torn tails.
 		let recovery = if fs.Exists(walPath) {
-			match storage_eng.RecoverAndTruncateWalFile(walPath, MAX_WAL_RECORD_BYTES) {
-				.Ok(r) => {
-					if r.corruptOffset >= 0 {
-						return .Err(DbError.New(
-							.Corruption,
-							"WAL corruption at byte " + r.corruptOffset.ToString() + ": " + r.reason,
-						))
-					}
-					r
+			let inspected = match storage_eng.RecoverWalFile(walPath, MAX_WAL_RECORD_BYTES) {
+				.Ok(r) => r
+				.Err(e) => {
+					_ = io.Close()
+					return .Err(DbError.FromStorage(e))
 				}
-				.Err(e) => return .Err(DbError.FromStorage(e))
+			}
+			if inspected.corruptOffset >= 0 {
+				_ = io.Close()
+				return .Err(DbError.New(
+					.Corruption,
+					"WAL corruption at byte " + inspected.corruptOffset.ToString() + ": " + inspected.reason,
+				))
+			}
+			if inspected.truncatedTail {
+				match storage_eng.RecoverAndTruncateWalFile(walPath, MAX_WAL_RECORD_BYTES) {
+					.Ok(r) => r
+					.Err(e) => {
+						_ = io.Close()
+						return .Err(DbError.FromStorage(e))
+					}
+				}
+			} else {
+				inspected
 			}
 		} else {
 			storage_eng.WalRecovery{
@@ -568,7 +582,10 @@ def StorageBackend {
 		}
 		let wal = match storage_eng.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
 			.Ok(w) => w
-			.Err(e) => return .Err(DbError.FromStorage(e))
+			.Err(e) => {
+				_ = io.Close()
+				return .Err(DbError.FromStorage(e))
+			}
 		}
 		.Ok(.(StorageBackend.File(FileStorage{
 			dbPath: dbPath
@@ -781,7 +798,9 @@ def StorageBackend {
 			}
 			.File(f) => {
 				_ = (*f.wal).Close()
-				_ = fs.WriteBytes(f.walPath, List[U8].WithCapacity(0).AsSlice())
+				if let .Err(e) = fs.WriteBytes(f.walPath, List[U8].WithCapacity(0).AsSlice()) {
+					return .Err(DbError.New(.Io, "reset WAL after checkpoint failed: " + e.ToString()))
+				}
 				let newWal = match storage_eng.WalWriter.Open(f.walPath, MAX_WAL_RECORD_BYTES) {
 					.Ok(w) => w
 					.Err(e) => return .Err(DbError.FromStorage(e))

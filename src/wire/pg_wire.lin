@@ -300,7 +300,7 @@ def ScramServer {
 		if cVal != "biws" && cVal != "eSws" {
 			return .Err(storage.DbError.New(.Auth, "scram: unsupported channel binding flag"))
 		}
-		if rVal != self.fullNonce {
+		if self.fullNonce.Len() == 0 || rVal != self.fullNonce {
 			return .Err(storage.DbError.New(.Auth, "scram: nonce mismatch"))
 		}
 
@@ -1071,6 +1071,12 @@ fun HandlePgConnection(
 			return
 		}
 		if code == PG_SSL_REQUEST_CODE {
+			if totalLen != 8 {
+				txBuf.Clear()
+				WriteErrorResponse(txBuf, "FATAL", "08P01", "invalid SSLRequest packet length")
+				_ = WriteAllPg(var stream, txBuf.AsSlice())
+				return
+			}
 			if stream.IsTls() {
 				// Reject nested SSLRequest over an already-upgraded TLS stream.
 				txBuf.Clear()
@@ -1111,6 +1117,11 @@ fun HandlePgConnection(
 			}
 		}
 		if code == PG_CANCEL_REQUEST_CODE {
+			if totalLen != 16 {
+				txBuf.Clear()
+				WriteErrorResponse(txBuf, "FATAL", "08P01", "invalid CancelRequest packet length")
+				_ = WriteAllPg(var stream, txBuf.AsSlice())
+			}
 			return
 		}
 		if code != PG_PROTOCOL_V3 {
@@ -1192,11 +1203,17 @@ fun HandlePgConnection(
 
 		// Step 2b: Read SASLInitialResponse ('p')
 		let initFrame = match ReadOneFrontendFrame(var stream, rxBuf, rxPos) {
-			.Some(pair) => {
+			.Ok(.Some(pair)) => {
 				rxPos = pair.1
 				pair.0
 			}
-			.None => return
+			.Ok(.None) => return
+			.Err(e) => {
+				txBuf.Clear()
+				WriteErrorResponse(txBuf, "FATAL", e.sqlState, e.message)
+				_ = WriteAllPg(var stream, txBuf.AsSlice())
+				return
+			}
 		}
 		if initFrame.tag != b'p' {
 			txBuf.Clear()
@@ -1246,11 +1263,17 @@ fun HandlePgConnection(
 
 		// Step 2c: Read SASLResponse ('p')
 		let finalFrame = match ReadOneFrontendFrame(var stream, rxBuf, rxPos) {
-			.Some(pair) => {
+			.Ok(.Some(pair)) => {
 				rxPos = pair.1
 				pair.0
 			}
-			.None => return
+			.Ok(.None) => return
+			.Err(e) => {
+				txBuf.Clear()
+				WriteErrorResponse(txBuf, "FATAL", e.sqlState, e.message)
+				_ = WriteAllPg(var stream, txBuf.AsSlice())
+				return
+			}
 		}
 		if finalFrame.tag != b'p' {
 			txBuf.Clear()
@@ -1303,11 +1326,17 @@ fun HandlePgConnection(
 
 	for true {
 		let frame = match ReadOneFrontendFrame(var stream, rxBuf, rxPos) {
-			.Some(pair) => {
+			.Ok(.Some(pair)) => {
 				rxPos = pair.1
 				pair.0
 			}
-			.None => return
+			.Ok(.None) => return
+			.Err(e) => {
+				txBuf.Clear()
+				WriteErrorResponse(txBuf, "FATAL", e.sqlState, e.message)
+				_ = WriteAllPg(var stream, txBuf.AsSlice())
+				return
+			}
 		}
 		let payload = rxBuf.AsSlice()[frame.payloadStart..frame.payloadEnd]
 		let tag = frame.tag
@@ -1449,6 +1478,9 @@ fun HandlePgConnection(
 			let pPair = match ReadCStringChecked(payload, 0, payload.Len()) {
 				.Ok(pr) => pr
 				.Err(e) => {
+					if let .Some(_) = activeTx {
+						txFailed = true
+					}
 					skipUntilSync = true
 					WriteErrorResponse(txBuf, "ERROR", e.sqlState, e.message)
 					rxPos = CompactPgBuf(rxBuf, rxPos)
@@ -1473,6 +1505,9 @@ fun HandlePgConnection(
 					}
 				}
 				.None => {
+					if let .Some(_) = activeTx {
+						txFailed = true
+					}
 					skipUntilSync = true
 					WriteErrorResponse(txBuf, "ERROR", "34000", "portal does not exist: " + pPair.0)
 				}
@@ -1504,7 +1539,7 @@ fun HandlePgConnection(
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
-	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.3.0)")
+	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.3.2)")
 	WriteParameterStatus(out, "server_encoding", "UTF8")
 	WriteParameterStatus(out, "client_encoding", "UTF8")
 	WriteParameterStatus(out, "DateStyle", "ISO, MDY")
@@ -1515,21 +1550,25 @@ fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun ReadOneFrontendFrame(var stream: PgWireStream, rxBuf: List[U8], rxPos0: I64) -> ?struct(PgFrontendFrame, I64) {
+fun ReadOneFrontendFrame(
+	var stream: PgWireStream,
+	rxBuf: List[U8],
+	rxPos0: I64,
+) -> ?struct(PgFrontendFrame, I64) ! storage.DbError {
 	let pos = rxPos0
 	for true {
 		match ParsePgFrontendFrame(rxBuf.AsSlice(), pos) {
-			.Ok(.Some(fr)) => return .Some(.(fr, pos + fr.consumed))
+			.Ok(.Some(fr)) => return .Ok(.Some(.(fr, pos + fr.consumed)))
 			.Ok(.None) => {
 				let n = stream.ReadInto(rxBuf, 16384)
 				if n <= 0 {
-					return .None
+					return .Ok(.None)
 				}
 			}
-			.Err(_) => return .None
+			.Err(e) => return .Err(e)
 		}
 	}
-	.None
+	.Ok(.None)
 }
 
 fun CurrentTxStatusByte(activeTx: ?sql.TxHandle, txFailed: Bool) -> U8 {

@@ -1212,6 +1212,16 @@ def Database {
 							}
 							var t2 = tbl
 							t2.rootPageId = try (*st).storage.Put(t2.rootPageId, pkKey.AsSlice(), vrBytes.AsSlice())
+							if t2.pkIndex < 0 && pkKey.Len() == 9 && pkKey[0] == 2u8 {
+								let ordered = ((pkKey[1] as U64) << 56u64) | ((pkKey[2] as U64) << 48u64) |
+									((pkKey[3] as U64) << 40u64) | ((pkKey[4] as U64) << 32u64) |
+									((pkKey[5] as U64) << 24u64) | ((pkKey[6] as U64) << 16u64) |
+									((pkKey[7] as U64) << 8u64) | (pkKey[8] as U64)
+								let rid = (ordered ^ 0x8000000000000000u64) as I64
+								if rid >= t2.nextRowId {
+									t2.nextRowId = rid + 1
+								}
+							}
 							(*st).tables.Set(tlo, t2)
 							if newVr.xmax == 0 {
 								try self.InsertRowIntoIndexesLocked(tlo, pkKey.AsSlice(), newVr.values)
@@ -1847,7 +1857,10 @@ def Database {
 			try storage.EncodeWalAction(.DropTable(txId, name)),
 			try storage.EncodeWalAction(.TxCommit(txId)),
 		]
-		_ = try (*st).storage.AppendWalBatch(walBatch)
+		let lsn = try (*st).storage.AppendWalBatch(walBatch)
+		if lsn > (*st).checkpointLsn {
+			(*st).checkpointLsn = lsn
+		}
 		(*st).obs.RecordWalCommit()
 		_ = (*st).tables.Delete(tlo)
 		let iks = (*st).indexes.Keys()
@@ -1861,6 +1874,9 @@ def Database {
 			i += 1
 		}
 		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
 		try self.SaveCatalogLocked()
 		.Ok(QueryResult.Command("DROP TABLE", 0))
 	}
@@ -2372,10 +2388,16 @@ def Database {
 			try storage.EncodeWalAction(.CreateIndex(txId, idxDef)),
 			try storage.EncodeWalAction(.TxCommit(txId)),
 		]
-		_ = try (*st).storage.AppendWalBatch(walBatch)
+		let lsn = try (*st).storage.AppendWalBatch(walBatch)
+		if lsn > (*st).checkpointLsn {
+			(*st).checkpointLsn = lsn
+		}
 		(*st).obs.RecordWalCommit()
 		(*st).indexes.Set(ilo, idxDef)
 		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
 		try self.SaveCatalogLocked()
 		.Ok(QueryResult.Command("CREATE INDEX", 0))
 	}

@@ -433,6 +433,12 @@ pub fun BuildPgTlsTransportAdapter(
 				.Ok(v) => v
 				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.message))
 			}
+			if totalLen < 8 || totalLen > MAX_STARTUP_LEN {
+				let errBuf = List[U8].WithCapacity(96)
+				WriteErrorResponse(errBuf, "FATAL", "08P01", "invalid startup packet length")
+				_ = WriteAllRawTcp(var tcp, errBuf.AsSlice())
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "invalid startup packet length"))
+			}
 			if totalLen == 8 && code == PG_SSL_REQUEST_CODE {
 				sslAttempts += 1
 				match tlsSrvOpt {
@@ -731,6 +737,10 @@ fun HandleSmartPgPacket(
 	match pkt {
 		.Startup(code, payload) => {
 			if code == PG_SSL_REQUEST_CODE {
+				if payload.Len() != 0 {
+					SendFatalAndClose(session, pool, "08P01", "invalid SSLRequest packet length")
+					return
+				}
 				if hasTlsCfg {
 					_ = session.WriteShared(statics.fatalSslActive)
 					session.Close(false)
@@ -1045,6 +1055,9 @@ fun HandleSmartPgPacket(
 				let pPair = match ReadCStringChecked(payload, 0, payload.Len()) {
 					.Ok(pr) => pr
 					.Err(e) => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
 						(*st).skipUntilSync = true
 						WriteErrorResponse((*st).pendingExt, "ERROR", e.sqlState, e.message)
 						return
@@ -1076,6 +1089,9 @@ fun HandleSmartPgPacket(
 						}
 					}
 					.None => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
 						(*st).skipUntilSync = true
 						WriteErrorResponse((*st).pendingExt, "ERROR", "34000", "portal does not exist: " + pPair.0)
 					}
