@@ -13,6 +13,7 @@ import lindb.sql
 import lindb.storage
 import lindb.telemetry
 import core.atomic
+import smart_socket
 import std.crypto
 import std.net
 import std.rand
@@ -677,6 +678,15 @@ pub struct PgServerConfig {
 	pub tlsConfig: ?PgTlsConfig = .None
 	/// Reject unencrypted `StartupMessage` connections before SCRAM authentication.
 	pub tlsRequire: Bool = false
+	/// Routes `PgServer` through the unified `smart-socket` PG-Wire v3 listener (default `true`).
+	/// Set `false` to use the legacy direct `std.net.TcpListener` loop for compatibility.
+	pub useSmartSocket: Bool = true
+	/// Bounded outbound write queue depth for `smart-socket` sessions.
+	pub writeQueueCap: I64 = 256
+	/// Maximum coalesced outbound write batch size in bytes for `smart-socket` sessions.
+	pub writeBatchMaxBytes: I64 = 65_536
+	/// Backpressure policy when a slow client's outbound `WriteBuffer` fills.
+	pub backpressure: smart_socket.BackpressurePolicy = .CloseSession
 }
 
 def PgServerConfig {
@@ -689,6 +699,10 @@ def PgServerConfig {
 			maxConns: 256
 			tlsConfig: .None
 			tlsRequire: false
+			useSmartSocket: true
+			writeQueueCap: 256
+			writeBatchMaxBytes: 65_536
+			backpressure: .CloseSession
 		}
 	}
 }
@@ -704,15 +718,17 @@ struct BoundPortal {
 	params: List[storage.SqlValue]
 }
 
-/// Multi-connection PostgreSQL Wire Protocol v3.0 server built directly on `std.net.TcpListener`
-/// with optional native RFC 8446 TLS 1.3 (+mTLS) upgrade on `SSLRequest` (`80877103`).
+/// Multi-connection PostgreSQL Wire Protocol v3.0 server powered by `smart-socket` by default
+/// (with legacy direct `std.net.TcpListener` compatibility when `config.useSmartSocket == false`)
+/// and native RFC 8446 TLS 1.3 (+mTLS) upgrade on `SSLRequest` (`80877103`).
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub struct PgServer {
 	internal db: sql.Database
 	internal config: PgServerConfig
+	internal smart: ?SmartPgServer
 	internal tlsServerCfg: ?tls.TlsServerConfig
 	internal requireTls: Bool
-	internal listener: net.TcpListener
+	internal listener: ?net.TcpListener
 	internal boundPort: U16
 	internal stopped: ^atomic.Bool
 	internal activeConns: ^atomic.I64
@@ -722,6 +738,22 @@ pub struct PgServer {
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 def PgServer {
 	pub fun Bind(db: sql.Database, config: PgServerConfig) -> PgServer ! storage.DbError {
+		if config.useSmartSocket {
+			let smartSrv = try SmartPgServer.Bind(db, config)
+			let port = smartSrv.Port()
+			return .Ok(PgServer{
+				db: db
+				config: config
+				smart: .Some(smartSrv)
+				tlsServerCfg: .None
+				requireTls: config.tlsRequire
+				listener: .None
+				boundPort: port
+				stopped: box atomic.Bool.New(false)
+				activeConns: box atomic.I64.New(0)
+				nextBackendId: box atomic.I64.New(1000)
+			})
+		}
 		var tlsSrvOpt: ?tls.TlsServerConfig = .None
 		var reqTls = config.tlsRequire
 		if let .Some(tcfg) = config.tlsConfig {
@@ -744,9 +776,10 @@ def PgServer {
 		.Ok(PgServer{
 			db: db
 			config: config
+			smart: .None
 			tlsServerCfg: tlsSrvOpt
 			requireTls: reqTls
-			listener: ln
+			listener: .Some(ln)
 			boundPort: port
 			stopped: box atomic.Bool.New(false)
 			activeConns: box atomic.I64.New(0)
@@ -758,6 +791,14 @@ def PgServer {
 		self.boundPort
 	}
 
+	/// Returns lock-free `smart-socket` session telemetry when running on the unified adapter.
+	pub fun Monitor(self) -> ?smart_socket.MonitorSnapshot {
+		match self.smart {
+			.Some(s) => .Some(s.Monitor())
+			.None => .None
+		}
+	}
+
 	pub fun Observability(self) -> telemetry.DbObservability {
 		self.db.Observability()
 	}
@@ -767,12 +808,23 @@ def PgServer {
 	}
 
 	pub fun StartBackground(self) {
+		if let .Some(s) = self.smart {
+			s.StartBackground()
+			return
+		}
 		let srv = self
 		_ = spawn { srv.ServeLoop() }
 	}
 
 	pub fun ServeLoop(self) {
-		let ln = self.listener
+		if let .Some(s) = self.smart {
+			s.ServeLoop()
+			return
+		}
+		let ln = match self.listener {
+			.Some(l) => l
+			.None => return
+		}
 		let maxC = if self.config.maxConns > 0 {
 			self.config.maxConns
 		} else {
@@ -822,9 +874,15 @@ def PgServer {
 	}
 
 	pub fun Shutdown(self) {
+		if let .Some(s) = self.smart {
+			s.Shutdown()
+			return
+		}
 		(*self.stopped).Store(true)
-		var ln = self.listener
-		ln.Close()
+		if let .Some(ln0) = self.listener {
+			var ln = ln0
+			ln.Close()
+		}
 	}
 }
 
@@ -1434,7 +1492,7 @@ fun HandlePgConnection(
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
-	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.2.0)")
+	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.3.0)")
 	WriteParameterStatus(out, "server_encoding", "UTF8")
 	WriteParameterStatus(out, "client_encoding", "UTF8")
 	WriteParameterStatus(out, "DateStyle", "ISO, MDY")

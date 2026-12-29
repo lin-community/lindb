@@ -1255,7 +1255,10 @@ def Database {
 			j += 1
 		}
 
-		// Persist recovered state cleanly into catalog/pages.
+		// Persist recovered state cleanly into catalog/pages and advance persistedMaxTx.
+		if (*st).lastCommittedTxId > (*st).persistedMaxTx {
+			(*st).persistedMaxTx = (*st).lastCommittedTxId
+		}
 		try self.SaveCatalogLocked()
 		.Ok(.())
 	}

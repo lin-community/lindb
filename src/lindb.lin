@@ -1,9 +1,11 @@
 //! `lindb` root facade re-exporting public storage, telemetry, SQL, and PostgreSQL wire APIs.
 
+import core.atomic
 import lindb.sql
 import lindb.storage
 import lindb.telemetry
 import lindb.wire
+import smart_socket
 
 // --- storage ---
 pub type DbErrorKind = storage.DbErrorKind
@@ -15,7 +17,6 @@ pub type ColumnDef = storage.ColumnDef
 pub type IndexDef = storage.IndexDef
 pub type TableSchema = storage.TableSchema
 pub type ResultColumn = storage.ResultColumn
-pub type DbLock = storage.DbLock
 pub type DbLock = storage.DbLock
 
 pub fun NowMillis() -> I64 {
@@ -291,6 +292,13 @@ pub type PgFrontendFrame = wire.PgFrontendFrame
 pub type PgTlsConfig = wire.PgTlsConfig
 pub type PgServerConfig = wire.PgServerConfig
 pub type PgServer = wire.PgServer
+pub type PgBufferPool = wire.PgBufferPool
+pub type PgStaticFrames = wire.PgStaticFrames
+pub type PgWirePacket = wire.PgWirePacket
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type SmartPgServer = wire.SmartPgServer
+pub const PG_BUFFER_POOL_MAX_ITEMS: I64 = wire.PG_BUFFER_POOL_MAX_ITEMS
+pub const PG_BUFFER_POOL_MAX_CAP: I64 = wire.PG_BUFFER_POOL_MAX_CAP
 pub const PG_PROTOCOL_V3: I32 = wire.PG_PROTOCOL_V3
 pub const PG_CANCEL_REQUEST_CODE: I32 = wire.PG_CANCEL_REQUEST_CODE
 pub const PG_SSL_REQUEST_CODE: I32 = wire.PG_SSL_REQUEST_CODE
@@ -370,4 +378,8 @@ pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
 
 pub fun BuildValidatedPgTlsConfig(cfg: wire.PgTlsConfig) -> tls.TlsServerConfig ! storage.DbError {
 	wire.BuildValidatedPgTlsConfig(cfg)
+}
+
+pub fun NewPgWireProtocol(inStartup: ^atomic.Bool) -> smart_socket.Protocol[wire.PgWirePacket] {
+	wire.NewPgWireProtocol(inStartup)
 }
