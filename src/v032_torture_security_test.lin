@@ -409,7 +409,7 @@ fun V032RunWireBombsAgainstServer(t: ^testing.Test, useSmart: Bool, modeLabel: S
 	let grx = List[U8].WithCapacity(512)
 	var gpos: I64 = 0
 	let banner = V03ReadUntilReadyTcp(var good, grx, var gpos)
-	t.Assert(banner.Contains("lindb 0.3.2"), modeLabel + ": server_version banner must report 0.3.2")
+	t.Assert(banner.Contains("lindb 0.3.3"), modeLabel + ": server_version banner must report 0.3.3")
 	_ = t.AssertOk(good.Write(V03BuildSimpleQuery("SELECT 123 AS healthy").AsSlice()))
 	let qout = V03ReadUntilReadyTcp(var good, grx, var gpos)
 	t.Assert(qout.Contains("123") && qout.Contains("SELECT 1"), modeLabel + ": healthy query after wire bombs")

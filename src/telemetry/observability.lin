@@ -4,6 +4,7 @@
 //! `update`, `delete`, `ddl`, `tx`, `other`), active connections, WAL commits, and TLS handshakes,
 //! plus optional W3C `traceparent` span tracing and OTLP JSON export hook.
 
+import core.atomic
 import lindb.storage
 import otel
 import prometheus
@@ -11,35 +12,76 @@ import std.strings
 
 pub const MAX_OBSERVED_SPANS: I64 = 1024
 
+const OP_COUNT: I64 = 7
+const HIST_BUCKET_COUNT: I64 = 10
+
+// Bucket upper bounds in nanoseconds matching [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0]s +Inf.
+const HIST_BOUNDS_NS: Slice[I64] = [
+	100_000, 500_000, 1_000_000, 5_000_000, 10_000_000, 50_000_000, 100_000_000, 500_000_000,
+	1_000_000_000,
+]
+
+const HIST_BOUND_LABELS: Slice[String] = [
+	"0.0001", "0.0005", "0.001", "0.005", "0.01", "0.05", "0.1", "0.5", "1", "+Inf",
+]
+
+const OP_NAMES: Slice[String] = ["select", "insert", "update", "delete", "ddl", "tx", "other"]
+
+fun OpIndex(op: String) -> I64 {
+	if op == "select" {
+		0
+	} else if op == "insert" {
+		1
+	} else if op == "update" {
+		2
+	} else if op == "delete" {
+		3
+	} else if op == "ddl" {
+		4
+	} else if op == "tx" {
+		5
+	} else {
+		6
+	}
+}
+
+struct AtomicOpCounters {
+	okCount: atomic.I64
+	errCount: atomic.I64
+	histCount: atomic.I64
+	histSumNs: atomic.I64
+	buckets: Array[atomic.I64, 10]
+}
+
+def AtomicOpCounters {
+	fun New() -> AtomicOpCounters {
+		AtomicOpCounters{
+			okCount: atomic.I64.New(0)
+			errCount: atomic.I64.New(0)
+			histCount: atomic.I64.New(0)
+			histSumNs: atomic.I64.New(0)
+			buckets: Array.Zero()
+		}
+	}
+}
+
 /// Thread-safe Prometheus + OpenTelemetry observability hub attached to `Database` / `PgServer`.
 pub struct DbObservability {
 	internal registry: prometheus.Registry
-	internal queriesTotal: prometheus.Counter
-	internal queryDurationSec: prometheus.Histogram
 	internal activeConnections: prometheus.Gauge
 	internal walCommitsTotal: prometheus.Counter
 	internal tlsHandshakesTotal: prometheus.Counter
 	internal tracerProvider: otel.TracerProvider
 	internal spanExporter: otel.MemorySpanExporter
 	internal onSpanExport: ^?((otel.SpanData) -> Unit)
+	internal hasSpanHook: ^atomic.Bool
+	internal opMetrics: List[^AtomicOpCounters]
 	internal lock: storage.DbLock
 }
 
 def DbObservability {
 	pub fun New() -> DbObservability {
 		let reg = prometheus.Registry.New()
-		let qTotal = match reg.Counter("lindb_queries_total", "Total SQL statements executed by operation and status") {
-			.Ok(c) => c
-			.Err(_) => panic "lindb: invalid queries counter name"
-		}
-		let qDur = match reg.Histogram(
-			"lindb_query_duration_seconds",
-			"SQL statement execution duration in seconds",
-			[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0],
-		) {
-			.Ok(h) => h
-			.Err(_) => panic "lindb: invalid query duration histogram"
-		}
 		let actConns = match reg.Gauge("lindb_active_connections", "Current active PostgreSQL wire connections") {
 			.Ok(g) => g
 			.Err(_) => panic "lindb: invalid active connections gauge"
@@ -53,7 +95,14 @@ def DbObservability {
 			.Err(_) => panic "lindb: invalid tls handshakes counter"
 		}
 
-		let res = otel.Resource.New("lindb").WithServiceVersion("0.3.2")
+		let opMetrics = List[^AtomicOpCounters].WithCapacity(OP_COUNT)
+		var oi: I64 = 0
+		for oi < OP_COUNT {
+			opMetrics.Push(box AtomicOpCounters.New())
+			oi += 1
+		}
+
+		let res = otel.Resource.New("lindb").WithServiceVersion("0.3.3")
 		let memExp = otel.MemorySpanExporter.New()
 		let tp = otel.TracerProvider
 			.New(res)
@@ -62,14 +111,14 @@ def DbObservability {
 		let hookOpt: ?((otel.SpanData) -> Unit) = .None
 		DbObservability{
 			registry: reg
-			queriesTotal: qTotal
-			queryDurationSec: qDur
 			activeConnections: actConns
 			walCommitsTotal: walCommits
 			tlsHandshakesTotal: tlsHs
 			tracerProvider: tp
 			spanExporter: memExp
 			onSpanExport: box hookOpt
+			hasSpanHook: box atomic.Bool.New(false)
+			opMetrics: opMetrics
 			lock: storage.DbLock.New()
 		}
 	}
@@ -79,25 +128,36 @@ def DbObservability {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		*self.onSpanExport = .Some(hook)
+		(*self.hasSpanHook).Store(true)
 	}
 
 	/// Records query count, status (`"ok"` | `"err"`), latency, and an optional OpenTelemetry span.
+	/// Lock-free and zero-allocation on the common non-traced path.
 	pub fun RecordQuery(self, op: String, ok: Bool, durationNanos: I64, traceparent: String) {
-		let labels: Map[String, String] = [:]
-		labels.Set("op", op)
-		labels.Set("status", if ok { "ok" } else { "err" })
-		_ = self.queriesTotal.IncWith(labels)
-
-		let durLabels: Map[String, String] = [:]
-		durLabels.Set("op", op)
-		let secs = if durationNanos > 0 {
-			durationNanos as F64 / 1_000_000_000.0
+		let idx = OpIndex(op)
+		let m = self.opMetrics[idx]
+		if ok {
+			_ = (*m).okCount.FetchAdd(1)
 		} else {
-			0.0
+			_ = (*m).errCount.FetchAdd(1)
 		}
-		_ = self.queryDurationSec.ObserveWith(durLabels, secs)
+		let ns = if durationNanos > 0 { durationNanos } else { 0 }
+		_ = (*m).histCount.FetchAdd(1)
+		_ = (*m).histSumNs.FetchAdd(ns)
+		// Find first matching bucket (single atomic increment; cumulative summed on render).
+		var bi: I64 = 0
+		for bi < 9 {
+			if ns <= HIST_BOUNDS_NS[bi] {
+				break
+			}
+			bi += 1
+		}
+		_ = (*m).buckets[bi].FetchAdd(1)
 
-		// Emit OTel span when a W3C traceparent is supplied or an export hook is registered.
+		// Fast-path skip OTel lock when no traceparent and no span export hook is registered.
+		if traceparent.Len() == 0 && !(*self.hasSpanHook).Load() {
+			return
+		}
 		self.lock.Lock()
 		let hookOpt = *self.onSpanExport
 		self.lock.Unlock()
@@ -146,9 +206,70 @@ def DbObservability {
 		self.activeConnections.Dec()
 	}
 
-	/// Renders Prometheus text exposition format for `/metrics`.
+	/// Renders Prometheus text exposition format (`0.0.4`) for `/metrics`.
 	pub fun RenderPrometheusText(self) -> String {
-		self.registry.Render()
+		let sb = StringBuilder.WithCapacity(1024)
+		sb.Append(self.registry.Render())
+		sb.Append("# HELP lindb_queries_total Total SQL statements executed by operation and status\n")
+		sb.Append("# TYPE lindb_queries_total counter\n")
+		var oi: I64 = 0
+		for oi < OP_COUNT {
+			let m = self.opMetrics[oi]
+			let okC = (*m).okCount.Load()
+			let errC = (*m).errCount.Load()
+			let name = OP_NAMES[oi]
+			if okC > 0 {
+				sb.Append("lindb_queries_total{op=\"")
+				sb.Append(name)
+				sb.Append(#"",status="ok"} "#)
+				sb.Append(okC.ToString())
+				sb.Append("\n")
+			}
+			if errC > 0 {
+				sb.Append("lindb_queries_total{op=\"")
+				sb.Append(name)
+				sb.Append(#"",status="err"} "#)
+				sb.Append(errC.ToString())
+				sb.Append("\n")
+			}
+			oi += 1
+		}
+		sb.Append("# HELP lindb_query_duration_seconds SQL statement execution duration in seconds\n")
+		sb.Append("# TYPE lindb_query_duration_seconds histogram\n")
+		oi = 0
+		for oi < OP_COUNT {
+			let m = self.opMetrics[oi]
+			let totalC = (*m).histCount.Load()
+			if totalC > 0 {
+				let name = OP_NAMES[oi]
+				let sumSec = (*m).histSumNs.Load() as F64 / 1_000_000_000.0
+				var cum: I64 = 0
+				var bi: I64 = 0
+				for bi < HIST_BUCKET_COUNT {
+					cum += (*m).buckets[bi].Load()
+					sb.Append("lindb_query_duration_seconds_bucket{op=\"")
+					sb.Append(name)
+					sb.Append(#"",le=""#)
+					sb.Append(HIST_BOUND_LABELS[bi])
+					sb.Append("\"} ")
+					sb.Append(cum.ToString())
+					sb.Append("\n")
+					bi += 1
+				}
+				sb.Append("lindb_query_duration_seconds_sum{op=\"")
+				sb.Append(name)
+				sb.Append("\"} ")
+				sb.Append(sumSec.ToString())
+				sb.Append("\n")
+				sb.Append("lindb_query_duration_seconds_count{op=\"")
+				sb.Append(name)
+				sb.Append("\"} ")
+				sb.Append(totalC.ToString())
+				sb.Append("\n")
+			}
+			oi += 1
+		}
+		sb.Build()
 	}
 
 	/// Returns all recorded in-memory OTel spans (bounded by `MAX_OBSERVED_SPANS`).

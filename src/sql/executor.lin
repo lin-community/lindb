@@ -108,6 +108,20 @@ fun MakeRowKey(tableLower: String, pkHex: String) -> String {
 	tableLower + "\0" + pkHex
 }
 
+/// Zero-allocation fast ASCII lowercase: returns `s` directly if no `'A'..'Z'` bytes exist.
+fun ToAsciiLowerFast(s: String) -> String {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			return s.ToAsciiLower()
+		}
+		i += 1
+	}
+	s
+}
+
 fun ExtractIndexTuple(colIdxs: List[I64], row: List[storage.SqlValue]) -> List[storage.SqlValue] {
 	let out = List[storage.SqlValue].WithCapacity(colIdxs.Len())
 	var i: I64 = 0
@@ -1342,26 +1356,33 @@ def Database {
 		let writes = (*txPtr).writes
 
 		// 1. First-Committer-Wins conflict check across the transaction's entire write set!
-		var wi: I64 = 0
-		for wi < writes.Len() {
-			let w = writes[wi]
-			let rk = MakeRowKey(w.tableName, w.pkHex)
-			if let .Some(lastTx) = (*st).lastWriteTx.Get(rk) {
-				if lastTx != txId && !snap.IsTxVisible(lastTx, (*st).committedTxs) {
-					_ = (*st).activeTxs.Delete(txId)
-					return .Err(storage.DbError.WithState(
-						.TxConflict,
-						"40001",
-						"could not serialize access due to concurrent update on " + w.tableName,
-					))
+		if (*st).lastWriteTx.Len() > 0 {
+			var wi: I64 = 0
+			for wi < writes.Len() {
+				let w = writes[wi]
+				let rk = if w.rowKey.Len() > 0 {
+					w.rowKey
+				} else {
+					MakeRowKey(w.tableName, w.pkHex)
 				}
+				if let .Some(lastTx) = (*st).lastWriteTx.Get(rk) {
+					if lastTx != txId && !snap.IsTxVisible(lastTx, (*st).committedTxs) {
+						_ = (*st).activeTxs.Delete(txId)
+						return .Err(storage.DbError.WithState(
+							.TxConflict,
+							"40001",
+							"could not serialize access due to concurrent update on " + w.tableName,
+						))
+					}
+				}
+				wi += 1
 			}
-			wi += 1
 		}
 
 		// 2. Serialize & append WAL batch atomically (fsynced on file backend) BEFORE mutating B+Tree!
 		if writes.Len() > 0 {
 			let walBatch = List[List[U8]].WithCapacity(writes.Len() + 2)
+			let encodedRows = List[List[U8]].WithCapacity(writes.Len())
 			walBatch.Push(try storage.EncodeWalAction(.TxBegin(txId)))
 			var i: I64 = 0
 			for i < writes.Len() {
@@ -1370,9 +1391,11 @@ def Database {
 					.Put(vals) => {
 						let vr = storage.VersionedRow{ xmin: txId; xmax: 0; values: vals }
 						let vrBytes = try storage.EncodeVersionedRow(vr)
+						encodedRows.Push(vrBytes)
 						walBatch.Push(try storage.EncodeWalAction(.RowPut(txId, w.tableName, w.pkBytes, vrBytes)))
 					}
 					.Delete => {
+						encodedRows.Push([])
 						walBatch.Push(try storage.EncodeWalAction(.RowDel(txId, w.tableName, w.pkBytes)))
 					}
 				}
@@ -1387,37 +1410,50 @@ def Database {
 
 			// 3. Apply committed writes to table B+Trees, secondary indexes, and MVCC history!
 			let hasOtherSnapshots = (*st).activeTxs.Len() > 1
+			let hasIndexes = (*st).indexes.Len() > 0
 			var j: I64 = 0
 			for j < writes.Len() {
 				let w = writes[j]
-				let rk = MakeRowKey(w.tableName, w.pkHex)
+				let rk = if w.rowKey.Len() > 0 {
+					w.rowKey
+				} else {
+					MakeRowKey(w.tableName, w.pkHex)
+				}
 				if let .Some(tbl) = (*st).tables.Get(w.tableName) {
-					// Preserve superseded version in MVCC history if any other snapshot is active.
-					if let .Some(oldBytes) = try (*st).storage.Get(tbl.rootPageId, w.pkBytes.AsSlice()) {
-						let oldVr = try storage.DecodeVersionedRow(oldBytes.AsSlice())
-						if oldVr.xmax == 0 {
-							try self.RemoveRowFromIndexesLocked(w.tableName, w.pkBytes.AsSlice(), oldVr.values)
-							if hasOtherSnapshots {
-								let archived = storage.VersionedRow{ xmin: oldVr.xmin; xmax: txId; values: oldVr.values }
-								let hist = match (*st).mvccHistory.Get(rk) {
-									.Some(h) => h
-									.None => {
-										let nh: List[storage.VersionedRow] = []
-										(*st).mvccHistory.Set(rk, nh)
-										nh
-									}
+					// Only fetch superseded version when needed for secondary index cleanup or active MVCC snapshots.
+					if hasOtherSnapshots || hasIndexes {
+						if let .Some(oldVr) = try (*st).storage.GetVersionedRow(tbl.rootPageId, w.pkBytes.AsSlice()) {
+							if oldVr.xmax == 0 {
+								if hasIndexes {
+									try self.RemoveRowFromIndexesLocked(w.tableName, w.pkBytes.AsSlice(), oldVr.values)
 								}
-								hist.Push(archived)
+								if hasOtherSnapshots {
+									let archived = storage.VersionedRow{ xmin: oldVr.xmin; xmax: txId; values: oldVr.values }
+									let hist = match (*st).mvccHistory.Get(rk) {
+										.Some(h) => h
+										.None => {
+											let nh: List[storage.VersionedRow] = []
+											(*st).mvccHistory.Set(rk, nh)
+											nh
+										}
+									}
+									hist.Push(archived)
+								}
 							}
 						}
 					}
 					var t2 = tbl
 					match w.kind {
 						.Put(vals) => {
-							let vrBytes = try storage.EncodeVersionedRow(storage.VersionedRow{ xmin: txId; xmax: 0; values: vals })
-							t2.rootPageId = try (*st).storage.Put(t2.rootPageId, w.pkBytes.AsSlice(), vrBytes.AsSlice())
-							(*st).tables.Set(w.tableName, t2)
-							try self.InsertRowIntoIndexesLocked(w.tableName, w.pkBytes.AsSlice(), vals)
+							let vrBytes = encodedRows[j]
+							let newRoot = try (*st).storage.Put(t2.rootPageId, w.pkBytes.AsSlice(), vrBytes.AsSlice())
+							if newRoot != t2.rootPageId {
+								t2.rootPageId = newRoot
+								(*st).tables.Set(w.tableName, t2)
+							}
+							if hasIndexes {
+								try self.InsertRowIntoIndexesLocked(w.tableName, w.pkBytes.AsSlice(), vals)
+							}
 						}
 						.Delete => {
 							_ = try (*st).storage.Delete(t2.rootPageId, w.pkBytes.AsSlice())
@@ -1617,7 +1653,7 @@ def Database {
 			.SetNoop(_) => return .Ok(QueryResult.Command("SET", 0))
 			.ShowParam(p) => {
 				let val = if p == "server_version" {
-					"16.0 (lindb 0.2.0)"
+					"16.0 (lindb 0.3.3)"
 				} else if p == "transaction_isolation" {
 					"repeatable read"
 				} else {
@@ -1642,6 +1678,9 @@ def Database {
 			.Select(sel) => {
 				if explicitTxId > 0 {
 					return self.ExecSelectLocked(sel, params, explicitTxId, 0)
+				}
+				if let .Some(fastRes) = try self.TryExecPkPointSelectFastLocked(sel, params) {
+					return .Ok(fastRes)
 				}
 				let autoTx = self.AllocTxLocked()
 				defer self.RollbackTxIdLocked(autoTx)
@@ -2411,6 +2450,9 @@ def Database {
 		row: List[storage.SqlValue],
 	) -> Unit ! storage.DbError {
 		let st = self.inner
+		if (*st).indexes.Len() == 0 {
+			return .Ok(.())
+		}
 		let iks = (*st).indexes.Keys()
 		var i: I64 = 0
 		for i < iks.Len() {
@@ -2438,6 +2480,9 @@ def Database {
 		row: List[storage.SqlValue],
 	) -> Unit ! storage.DbError {
 		let st = self.inner
+		if (*st).indexes.Len() == 0 {
+			return .Ok(.())
+		}
 		let iks = (*st).indexes.Keys()
 		var i: I64 = 0
 		for i < iks.Len() {
@@ -2476,21 +2521,22 @@ def Database {
 			}
 		}
 		let snap = (*txPtr).snapshot
-		// 2. Check latest version in the 4KB Slotted-Page B+Tree.
-		if let .Some(raw) = try (*st).storage.Get(tbl.rootPageId, pkKey) {
-			let vr = try storage.DecodeVersionedRow(raw.AsSlice())
+		// 2. Check latest version in the 4KB Slotted-Page B+Tree (zero-copy decode off pinned frame).
+		if let .Some(vr) = try (*st).storage.GetVersionedRow(tbl.rootPageId, pkKey) {
 			if snap.IsVersionVisible(vr, (*st).committedTxs) {
 				return .Ok(.Some(vr.values))
 			}
 		}
 		// 3. Walk MVCC history chain for snapshots older than a recent UPDATE/DELETE.
-		if let .Some(hist) = (*st).mvccHistory.Get(rk) {
-			var hi = hist.Len() - 1
-			for hi >= 0 {
-				if snap.IsVersionVisible(hist[hi], (*st).committedTxs) {
-					return .Ok(.Some(hist[hi].values))
+		if (*st).mvccHistory.Len() > 0 {
+			if let .Some(hist) = (*st).mvccHistory.Get(rk) {
+				var hi = hist.Len() - 1
+				for hi >= 0 {
+					if snap.IsVersionVisible(hist[hi], (*st).committedTxs) {
+						return .Ok(.Some(hist[hi].values))
+					}
+					hi -= 1
 				}
-				hi -= 1
 			}
 		}
 		.Ok(.None)
@@ -2503,18 +2549,15 @@ def Database {
 		txPtr: ^storage.TxState,
 	) -> List[struct(List[U8], List[storage.SqlValue])] ! storage.DbError {
 		let st = self.inner
-		let tlo = tbl.name.ToAsciiLower()
 		let snap = (*txPtr).snapshot
 		let out: List[struct(List[U8], List[storage.SqlValue])] = []
-		let seenPk: Map[String, Bool] = [:]
 
 		if plan.isIndex && (*st).mvccHistory.Len() == 0 && (*txPtr).writes.Len() == 0 {
-			// Fast indexed B+Tree lookup / range scan (zero hex-key allocation on PK point lookup!).
+			// Fast indexed B+Tree lookup / range scan (zero hex-key & zero seenPk allocation on PK point lookup!).
 			if plan.isPrimary {
 				if let .Some(eqv) = plan.eqVal {
 					let k = storage.EncodeOrderKey(eqv)
-					if let .Some(raw) = try (*st).storage.Get(tbl.rootPageId, k.AsSlice()) {
-						let vr = try storage.DecodeVersionedRow(raw.AsSlice())
+					if let .Some(vr) = try (*st).storage.GetVersionedRow(tbl.rootPageId, k.AsSlice()) {
 						if snap.IsVersionVisible(vr, (*st).committedTxs) {
 							out.Push(.(k, vr.values))
 						}
@@ -2542,6 +2585,8 @@ def Database {
 			}
 
 			// Secondary / composite B+Tree index scan (supports leftmost equality prefix + trailing range)!
+			let tlo = tbl.name.ToAsciiLower()
+			let seenPk: Map[String, Bool] = [:]
 			var sk: ?List[U8] = .None
 			var sInc = true
 			var ek: ?List[U8] = .None
@@ -2616,6 +2661,8 @@ def Database {
 		}
 
 		// Full B+Tree leaf scan + MVCC history + staged transaction writes overlay.
+		let tlo = tbl.name.ToAsciiLower()
+		let seenPk: Map[String, Bool] = [:]
 		let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
 		var i: I64 = 0
 		for i < pairs.Len() {
@@ -2743,7 +2790,7 @@ def Database {
 			}
 			uci += 1
 		}
-		if !needsScan {
+		if !needsScan && (*st).indexes.Len() > 0 {
 			let iks = (*st).indexes.Keys()
 			var ii: I64 = 0
 			for ii < iks.Len() {
@@ -3107,9 +3154,18 @@ def Database {
 	}
 
 	internal fun StageWrite(txPtr: ^storage.TxState, w: storage.StagedWrite) {
-		let rk = MakeRowKey(w.tableName, w.pkHex)
+		let rk = if w.rowKey.Len() > 0 {
+			w.rowKey
+		} else {
+			MakeRowKey(w.tableName, w.pkHex)
+		}
+		let existed = (*txPtr).writeMap.Has(rk)
 		(*txPtr).writeMap.Set(rk, w)
-		// Replace existing entry in `writes` if same key staged twice in one tx.
+		if !existed {
+			(*txPtr).writes.Push(w)
+			return
+		}
+		// Replace existing entry in `writes` only when the same key is staged twice in one tx.
 		var i: I64 = 0
 		for i < (*txPtr).writes.Len() {
 			if (*txPtr).writes[i].tableName == w.tableName && (*txPtr).writes[i].pkHex == w.pkHex {
@@ -3130,7 +3186,7 @@ def Database {
 		txId: I64,
 	) -> QueryResult ! storage.DbError {
 		let st = self.inner
-		let tlo = tblName.ToAsciiLower()
+		let tlo = ToAsciiLowerFast(tblName)
 		var tbl = match (*st).tables.Get(tlo) {
 			.Some(t) => t
 			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
@@ -3140,15 +3196,15 @@ def Database {
 			.None => return .Err(storage.DbError.New(.Internal, "missing tx state"))
 		}
 
-		// Map target columns.
-		let colMap: List[I64] = []
-		if colNames.Len() == 0 {
-			var i: I64 = 0
-			for i < tbl.columns.Len() {
-				colMap.Push(i)
-				i += 1
-			}
+		// Map target columns (skip List allocation on positional INSERT without column list).
+		let positional = colNames.Len() == 0
+		let numCols = tbl.columns.Len()
+		let colMap: List[I64] = if positional {
+			[]
 		} else {
+			List[I64].WithCapacity(colNames.Len())
+		}
+		if !positional {
 			var i: I64 = 0
 			for i < colNames.Len() {
 				let idx = tbl.FindColumn(colNames[i])
@@ -3159,30 +3215,40 @@ def Database {
 				i += 1
 			}
 		}
+		let expectedExprs = if positional { numCols } else { colMap.Len() }
 
 		var inserted: I64 = 0
 		var ri: I64 = 0
 		for ri < valueRows.Len() {
 			let exprs = valueRows[ri]
-			if exprs.Len() != colMap.Len() {
+			if exprs.Len() != expectedExprs {
 				return .Err(storage.DbError.New(.Syntax, "INSERT value count does not match column count"))
 			}
-			let row = List[storage.SqlValue].WithCapacity(tbl.columns.Len())
-			var ci: I64 = 0
-			for ci < tbl.columns.Len() {
-				let defv = match tbl.columns[ci].defaultVal {
-					.Some(dv) => dv.Clone()
-					.None => storage.SqlValue.Null
+			let row = List[storage.SqlValue].WithCapacity(numCols)
+			if positional {
+				var ei: I64 = 0
+				for ei < numCols {
+					let rawVal = try EvalExpr(exprs[ei], .None, params)
+					row.Push(try storage.CoerceValueToType(rawVal, tbl.columns[ei].sqlType))
+					ei += 1
 				}
-				row.Push(defv)
-				ci += 1
-			}
-			var ei: I64 = 0
-			for ei < exprs.Len() {
-				let rawVal = try EvalExpr(exprs[ei], .None, params)
-				let targetCol = colMap[ei]
-				row[targetCol] = try storage.CoerceValueToType(rawVal, tbl.columns[targetCol].sqlType)
-				ei += 1
+			} else {
+				var ci: I64 = 0
+				for ci < numCols {
+					let defv = match tbl.columns[ci].defaultVal {
+						.Some(dv) => dv.Clone()
+						.None => storage.SqlValue.Null
+					}
+					row.Push(defv)
+					ci += 1
+				}
+				var ei: I64 = 0
+				for ei < exprs.Len() {
+					let rawVal = try EvalExpr(exprs[ei], .None, params)
+					let targetCol = colMap[ei]
+					row[targetCol] = try storage.CoerceValueToType(rawVal, tbl.columns[targetCol].sqlType)
+					ei += 1
+				}
 			}
 			let pkBytes = if tbl.pkIndex >= 0 {
 				if row[tbl.pkIndex].IsNull() {
@@ -3196,14 +3262,51 @@ def Database {
 				storage.EncodeOrderKey(.Int(rid))
 			}
 			let pkHex = storage.BytesToHexKey(pkBytes.AsSlice())
-			try self.CheckWriteConflictLocked(tlo, pkHex, txPtr)
+			let rk = MakeRowKey(tlo, pkHex)
+			if (*st).lastWriteTx.Len() > 0 {
+				if let .Some(lastTx) = (*st).lastWriteTx.Get(rk) {
+					if lastTx != (*txPtr).snapshot.txId &&
+							!(*txPtr).snapshot.IsTxVisible(lastTx, (*st).committedTxs) {
+						return .Err(storage.DbError.WithState(
+							.TxConflict,
+							"40001",
+							"could not serialize access due to concurrent update on " + tlo,
+						))
+					}
+				}
+			}
 			if tbl.pkIndex >= 0 {
-				if let .Some(_) = try self.ResolveVisibleRowForKeyLocked(tlo, tbl, pkBytes.AsSlice(), pkHex, txPtr) {
-					return .Err(storage.DbError.WithState(
-						.Constraint,
-						"23505",
-						"duplicate key value violates primary key constraint",
-					))
+				if let .Some(staged) = (*txPtr).writeMap.Get(rk) {
+					match staged.kind {
+						.Put(_) => return .Err(storage.DbError.WithState(
+							.Constraint,
+							"23505",
+							"duplicate key value violates primary key constraint",
+						))
+						.Delete => {}
+					}
+				} else if let .Some(vr) = try (*st).storage.GetVersionedRow(tbl.rootPageId, pkBytes.AsSlice()) {
+					if (*txPtr).snapshot.IsVersionVisible(vr, (*st).committedTxs) {
+						return .Err(storage.DbError.WithState(
+							.Constraint,
+							"23505",
+							"duplicate key value violates primary key constraint",
+						))
+					}
+				} else if (*st).mvccHistory.Len() > 0 {
+					if let .Some(hist) = (*st).mvccHistory.Get(rk) {
+						var hi = hist.Len() - 1
+						for hi >= 0 {
+							if (*txPtr).snapshot.IsVersionVisible(hist[hi], (*st).committedTxs) {
+								return .Err(storage.DbError.WithState(
+									.Constraint,
+									"23505",
+									"duplicate key value violates primary key constraint",
+								))
+							}
+							hi -= 1
+						}
+					}
 				}
 			}
 			try self.ValidateRowConstraintsLocked(tbl, row, "", txPtr)
@@ -3212,11 +3315,17 @@ def Database {
 				pkHex: pkHex
 				pkBytes: pkBytes
 				kind: .Put(row)
+				rowKey: rk
 			})
 			inserted += 1
 			ri += 1
 		}
-		.Ok(QueryResult.Command("INSERT 0 " + inserted.ToString(), inserted))
+		let tag = if inserted == 1 {
+			"INSERT 0 1"
+		} else {
+			"INSERT 0 " + inserted.ToString()
+		}
+		.Ok(QueryResult.Command(tag, inserted))
 	}
 
 	internal fun ExecUpdateLocked(
@@ -3385,6 +3494,172 @@ def Database {
 			ri += 1
 		}
 		.Ok(QueryResult.Command("DELETE " + deleted.ToString(), deleted))
+	}
+
+	/// Zero-overhead fast path for single-table autocommit primary-key point lookups
+	/// (`SELECT cols FROM tbl WHERE pk = <literal|$n>`): avoids `TxState` allocation,
+	/// subquery AST cloning, `RowScope` list allocation, and `EvalExpr` column scans,
+	/// decoding `VersionedRow` directly off the pinned `PageCache` frame.
+	internal fun TryExecPkPointSelectFastLocked(
+		self,
+		sel: SelectStmt,
+		params: List[storage.SqlValue],
+	) -> ?QueryResult ! storage.DbError {
+		if sel.fromTable.Len() == 0 || sel.joins.Len() > 0 || sel.groupBy.Len() > 0 ||
+				sel.orderBy.Len() > 0 || sel.distinct || sel.havingExpr.IsSome() ||
+				sel.limitExpr.IsSome() || sel.offsetExpr.IsSome() {
+			return .Ok(.None)
+		}
+		let whereExpr = match sel.whereExpr {
+			.Some(we) => we
+			.None => return .Ok(.None)
+		}
+		let st = self.inner
+		if (*st).mvccHistory.Len() > 0 || (*st).activeTxs.Len() > 0 {
+			return .Ok(.None)
+		}
+		let tbl = match (*st).tables.Get(ToAsciiLowerFast(sel.fromTable)) {
+			.Some(t) => t
+			.None => return .Ok(.None)
+		}
+		if tbl.pkIndex < 0 || tbl.pkIndex >= tbl.columns.Len() {
+			return .Ok(.None)
+		}
+		let pkCol = tbl.columns[tbl.pkIndex]
+		let pkColLo = ToAsciiLowerFast(pkCol.name)
+		let baseAlias = if sel.fromAlias.Len() > 0 {
+			ToAsciiLowerFast(sel.fromAlias)
+		} else {
+			ToAsciiLowerFast(tbl.name)
+		}
+
+		// Match `pk = <const|$n>` or `<const|$n> = pk` strictly.
+		let pkRawVal = match whereExpr {
+			.Binary(op, lPtr, rPtr) => {
+				match op {
+					.Eq => {}
+					_ => return .Ok(.None)
+				}
+				var valExprOpt: ?Expr = .None
+				match *lPtr {
+					.Column(ta, cn) => {
+						if ToAsciiLowerFast(cn) == pkColLo && (ta.Len() == 0 || ToAsciiLowerFast(ta) == baseAlias) {
+							valExprOpt = .Some(*rPtr)
+						}
+					}
+					_ => {}
+				}
+				if valExprOpt.IsNone() {
+					match *rPtr {
+						.Column(ta, cn) => {
+							if ToAsciiLowerFast(cn) == pkColLo &&
+									(ta.Len() == 0 || ToAsciiLowerFast(ta) == baseAlias) {
+								valExprOpt = .Some(*lPtr)
+							}
+						}
+						_ => {}
+					}
+				}
+				match valExprOpt {
+					.Some(.Literal(v)) => v
+					.Some(.Param(idx)) => {
+						if idx < 1 || idx > params.Len() {
+							return .Ok(.None)
+						}
+						params[idx - 1]
+					}
+					_ => return .Ok(.None)
+				}
+			}
+			_ => return .Ok(.None)
+		}
+		if pkRawVal.IsNull() {
+			return .Ok(.None)
+		}
+		let pkVal = match storage.CoerceValueToType(pkRawVal, pkCol.sqlType) {
+			.Ok(v) => v
+			.Err(_) => return .Ok(.None)
+		}
+
+		// Resolve simple column / star projection upfront without allocating RowScope.
+		let projCols = List[I64].WithCapacity(sel.items.Len())
+		let resultCols = List[storage.ResultColumn].WithCapacity(sel.items.Len())
+		var ii: I64 = 0
+		for ii < sel.items.Len() {
+			let it = sel.items[ii]
+			match it.expr {
+				.Star(alias) => {
+					if alias.Len() > 0 && alias.ToAsciiLower() != baseAlias {
+						return .Ok(.None)
+					}
+					var ci: I64 = 0
+					for ci < tbl.columns.Len() {
+						let c = tbl.columns[ci]
+						projCols.Push(ci)
+						resultCols.Push(storage.ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+						ci += 1
+					}
+				}
+				.Column(ta, cn) => {
+					if ta.Len() > 0 && ta.ToAsciiLower() != baseAlias {
+						return .Ok(.None)
+					}
+					let cIdx = tbl.FindColumn(cn)
+					if cIdx < 0 {
+						return .Ok(.None)
+					}
+					let c = tbl.columns[cIdx]
+					projCols.Push(cIdx)
+					let disp = if it.alias.Len() > 0 { it.alias } else { cn }
+					resultCols.Push(storage.ResultColumn{ name: disp; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+				}
+				_ => return .Ok(.None)
+			}
+			ii += 1
+		}
+
+		// Zero-copy B+Tree lookup directly from pinned PageCache frame (stack 9B key for INT PK!).
+		let vrOpt = match pkVal {
+			.Int(iv) => {
+				var kArr: Array[U8, 9] = Array.Zero()
+				let u = (iv as U64) ^ 0x8000000000000000u64
+				kArr[0] = 2u8
+				kArr[1] = ((u >> 56u64) & 0xFFu64) as U8
+				kArr[2] = ((u >> 48u64) & 0xFFu64) as U8
+				kArr[3] = ((u >> 40u64) & 0xFFu64) as U8
+				kArr[4] = ((u >> 32u64) & 0xFFu64) as U8
+				kArr[5] = ((u >> 24u64) & 0xFFu64) as U8
+				kArr[6] = ((u >> 16u64) & 0xFFu64) as U8
+				kArr[7] = ((u >> 8u64) & 0xFFu64) as U8
+				kArr[8] = (u & 0xFFu64) as U8
+				try (*st).storage.GetVersionedRow(tbl.rootPageId, kArr.AsSlice())
+			}
+			_ => {
+				let keyBytes = storage.EncodeOrderKey(pkVal)
+				try (*st).storage.GetVersionedRow(tbl.rootPageId, keyBytes.AsSlice())
+			}
+		}
+		let outRows = List[List[storage.SqlValue]].WithCapacity(1)
+		if let .Some(vr) = vrOpt {
+			let visible = vr.xmax == 0 &&
+				(vr.xmin <= 0 || vr.xmin <= (*st).persistedMaxTx ||
+				(vr.xmin <= (*st).lastCommittedTxId && (*st).committedTxs.Has(vr.xmin)))
+			if visible {
+				let row = List[storage.SqlValue].WithCapacity(projCols.Len())
+				var pi: I64 = 0
+				for pi < projCols.Len() {
+					row.Push(vr.values[projCols[pi]])
+					pi += 1
+				}
+				outRows.Push(row)
+			}
+		}
+		.Ok(.Some(QueryResult{
+			columns: resultCols
+			rows: outRows
+			commandTag: "SELECT " + outRows.Len().ToString()
+			rowsAffected: outRows.Len()
+		}))
 	}
 
 	// --- SELECT Volcano Execution (Scan -> Join -> Filter -> Group/Having -> Project -> Distinct -> Sort -> Limit) ---

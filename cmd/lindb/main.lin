@@ -192,7 +192,7 @@ pub fun Main() -> I64 {
 	} else {
 		""
 	}
-	Println("lindb v0.3.2 listening on pg://" + listenAddr + " (port=" +
+	Println("lindb v0.3.3 listening on pg://" + listenAddr + " (port=" +
 		(srv.Port() as I64).ToString() + ", data=" + dataPath + ", auth=" + mode + ", tls=" +
 		tlsLabel + memLabel + ")")
 	srv.ServeLoop()

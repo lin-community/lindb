@@ -610,6 +610,13 @@ def StorageBackend {
 		}
 	}
 
+	pub fun GetVersionedRow(self, rootPageId: I64, key: Slice[U8]) -> ?VersionedRow ! DbError {
+		match self {
+			.Mem(m) => m.tree.GetVersionedRow(rootPageId, key)
+			.File(f) => f.tree.GetVersionedRow(rootPageId, key)
+		}
+	}
+
 	pub fun Put(self, rootPageId: I64, key: Slice[U8], val: Slice[U8]) -> I64 ! DbError {
 		match self {
 			.Mem(m) => m.tree.Put(rootPageId, key, val)
@@ -912,6 +919,7 @@ pub struct StagedWrite {
 	pub pkHex: String
 	pub pkBytes: List[U8]
 	pub kind: StagedWriteKind
+	pub rowKey: String = ""
 }
 
 /// Active MVCC transaction state.
@@ -936,9 +944,31 @@ def TxState {
 }
 
 pub fun BytesToHexKey(b: Slice[U8]) -> String {
-	let out = List[U8].WithCapacity(b.Len() * 2)
+	let n = b.Len()
+	if n <= 32 {
+		var buf: Array[U8, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			let v = b[i]
+			let hi = (v >> 4u8) & 0x0Fu8
+			let lo = v & 0x0Fu8
+			buf[i * 2] = if hi < 10u8 {
+				b'0' + hi
+			} else {
+				b'a' + (hi - 10u8)
+			}
+			buf[i * 2 + 1] = if lo < 10u8 {
+				b'0' + lo
+			} else {
+				b'a' + (lo - 10u8)
+			}
+			i += 1
+		}
+		return String.FromBytes(buf.AsSlice()[0..n * 2])
+	}
+	let out = List[U8].WithCapacity(n * 2)
 	var i: I64 = 0
-	for i < b.Len() {
+	for i < n {
 		let v = b[i]
 		let hi = (v >> 4u8) & 0x0Fu8
 		let lo = v & 0x0Fu8

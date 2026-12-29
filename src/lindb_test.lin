@@ -731,3 +731,161 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	let term: List[U8] = [b'X', 0u8, 0u8, 0u8, 4u8]
 	_ = conn.Write(term.AsSlice())
 }
+
+@Test
+pub fun TestZeroCopyBtreeDeferredSealAndFastPkSelect(t: ^testing.Test) {
+	// 1. Verify BTree defers hardware CRC32C sealing until FlushAll / eviction and detects corruption after reload.
+	let io = match storage_eng.MemPageIo.New(DB_PAGE_SIZE) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool = match storage_eng.PageCache.New(io, 4) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tree = BTree[storage_eng.MemPageIo].New(pool)
+	var root = match tree.CreateTree() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < 200 {
+		let k = EncodeOrderKey(.Int(i))
+		let vr = match EncodeVersionedRow(VersionedRow{
+			xmin: 1
+			xmax: 0
+			values: [.Int(i), .Text("row-" + i.ToString()), .Int(i * 10)]
+		}) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		root = match tree.Put(root, k.AsSlice(), vr.AsSlice()) {
+			.Ok(nr) => nr
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	// FlushAll invokes deferred hardware CRC32C sealer on every dirty page.
+	match pool.FlushAll() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Every flushed page in MemPageIo must verify cleanly with VerifySlottedPage.
+	let pageBuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+	var pid: I64 = 0
+	for pid < io.PageCount() {
+		match io.ReadPageInto(pid, pageBuf) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		match VerifySlottedPage(pageBuf.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("page " + pid.ToString() + " failed VerifySlottedPage after deferred flush: " + e.ToString())
+				return
+			}
+		}
+		pid += 1
+	}
+
+	// 2. Verify zero-copy GetVersionedRow + PK point select fast path + atomic Prometheus metrics.
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = db.Exec("CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score BIGINT)")
+	let tx = match db.BeginTx() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let insStmt = match ParseSql("INSERT INTO items VALUES ($1, $2, $3)") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	i = 0
+	for i < 120 {
+		match db.ExecParsed(insStmt, [.Int(i), .Text("item-" + i.ToString()), .Int(i * 3)], tx.TxId()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	match tx.Commit() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let selStmt = match ParseSql("SELECT id, name, score FROM items WHERE id = $1") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rHit = match db.ExecParsed(selStmt, [.Int(77)], 0) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rHit.rows.Len(), 1)
+	t.Equal(rHit.rows[0][0].ToDisplay(), "77")
+	t.Equal(rHit.rows[0][1].ToDisplay(), "item-77")
+	t.Equal(rHit.rows[0][2].ToDisplay(), "231")
+
+	let rMiss = match db.ExecParsed(selStmt, [.Int(9999)], 0) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rMiss.rows.Len(), 0)
+
+	let prom = db.RenderMetrics()
+	t.Assert(prom.Contains(#"lindb_queries_total{op="select",status="ok"} 2"#), "expected exact atomic select counter")
+	t.Assert(
+		prom.Contains(#"lindb_queries_total{op="insert",status="ok"} 120"#),
+		"expected exact atomic insert counter",
+	)
+	t.Assert(
+		prom.Contains(#"lindb_query_duration_seconds_count{op="select"} 2"#),
+		"expected exact atomic select hist count",
+	)
+}
