@@ -18,6 +18,7 @@ import tls
 
 pub const PG_BUFFER_POOL_MAX_ITEMS: I64 = 64
 pub const PG_BUFFER_POOL_MAX_CAP: I64 = 65_536
+pub const PG_VECTORED_CHUNK_BYTES: I64 = 16_384
 
 /// Bounded pool of reusable outbound response buffers to minimize per-query allocations.
 pub struct PgBufferPool {
@@ -392,6 +393,12 @@ fun WrapPlainPrefixTransport(tcp: net.TcpStream, prefix: List[U8]) -> smart_sock
 			}
 		}
 		close: () => { (*tcpBox).Close() }
+		writeVectored: .Some((bufs: Slice[Slice[U8]]) => {
+			match (*tcpBox).WriteAllVectored(bufs) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Io, e.message))
+			}
+		})
 	}
 }
 
@@ -483,6 +490,7 @@ struct SmartPgSessionState {
 	stmts: Map[String, PreparedStmt]
 	portals: Map[String, BoundPortal]
 	pendingExt: List[U8]
+	pendingExtSegs: List[smart_socket.WriteSegment]
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -498,6 +506,7 @@ def SmartPgSessionState {
 		}
 		self.txFailed = false
 		self.pendingExt.Clear()
+		self.pendingExtSegs.Clear()
 	}
 }
 
@@ -536,14 +545,168 @@ fun WritePooledAndRelease(session: smart_socket.Session, pool: PgBufferPool, buf
 	ok
 }
 
+/// Appends a query result's PostgreSQL wire frames (`RowDescription`, chunked `DataRow` batches,
+/// and `CommandComplete`) into `segs` as independent `smart_socket.WriteSegment`s, avoiding
+/// single-buffer reallocation/concatenation on large multi-row result sets.
+pub fun AppendQueryResultSegments(segs: List[smart_socket.WriteSegment], res: sql.QueryResult, includeRowDesc: Bool) {
+	if includeRowDesc && res.columns.Len() > 0 {
+		let rowDesc = List[U8].WithCapacity(32 + res.columns.Len() * 32)
+		WriteRowDescription(rowDesc, res.columns)
+		segs.Push(.Owned(rowDesc))
+	}
+	if res.rows.Len() > 0 {
+		var chunk = List[U8].WithCapacity(if res.rows.Len() > 16 { 4096 } else { 512 })
+		var ri: I64 = 0
+		for ri < res.rows.Len() {
+			WriteDataRow(chunk, res.rows[ri])
+			if chunk.Len() >= PG_VECTORED_CHUNK_BYTES {
+				segs.Push(.Owned(chunk))
+				chunk = List[U8].WithCapacity(4096)
+			}
+			ri += 1
+		}
+		if chunk.Len() > 0 {
+			segs.Push(.Owned(chunk))
+		}
+	}
+	let cmdBuf = List[U8].WithCapacity(16 + res.commandTag.Len())
+	WriteCommandComplete(cmdBuf, res.commandTag)
+	segs.Push(.Owned(cmdBuf))
+}
+
+/// Dispatches `segs` onto `session` using `smart-socket 0.2.3` zero-copy vectored I/O
+/// (`WriteVectoredPair`, `WriteVectoredHeadShared`, or `WriteVectoredSegments`) with zero
+/// full-response buffer concatenation.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgSegments(
+	session: smart_socket.Session,
+	var segs: List[smart_socket.WriteSegment],
+) -> Unit ! smart_socket.SocketError {
+	let n = segs.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	if n == 1 {
+		return match segs[0] {
+			.Owned(b) => {
+				var owned = b
+				session.WriteOwned(var owned)
+			}
+			.Shared(sh) => session.WriteShared(sh)
+		}
+	}
+	if n == 2 {
+		return match .(segs[0], segs[1]) {
+			.(.Owned(a), .Owned(b)) => {
+				var head = a
+				var body = b
+				session.WriteVectoredPair(var head, var body)
+			}
+			.(.Owned(a), .Shared(b)) => {
+				var head = a
+				session.WriteVectoredHeadShared(var head, b)
+			}
+			_ => session.WriteVectoredSegments(var segs)
+		}
+	}
+	session.WriteVectoredSegments(var segs)
+}
+
+/// Emits a PostgreSQL query result (`RowDescription` + chunked `DataRow` + `CommandComplete`
+/// + optional immutable `ReadyForQuery`) via zero-copy vectored writes.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgQueryResultVectored(
+	session: smart_socket.Session,
+	res: sql.QueryResult,
+	includeRowDesc: Bool,
+	readyFrame: ?smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	var segs = List[smart_socket.WriteSegment].WithCapacity(4)
+	AppendQueryResultSegments(segs, res, includeRowDesc)
+	if let .Some(rf) = readyFrame {
+		segs.Push(.Shared(rf))
+	}
+	WritePgSegments(session, var segs)
+}
+
+/// Emits a PostgreSQL `CopyData` (`'d'`) frame with ZERO payload copying by pairing a 5-byte
+/// frame header with `payload` via `Session.WriteVectoredPair`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgCopyDataVectored(
+	session: smart_socket.Session,
+	var payload: List[U8],
+) -> Unit ! smart_socket.SocketError {
+	var hdr = List[U8].WithCapacity(5)
+	hdr.Push(b'd')
+	storage.AppendU32BE(hdr, (4 + payload.Len()) as U32)
+	session.WriteVectoredPair(var hdr, var payload)
+}
+
+/// Emits a PostgreSQL `CopyData` (`'d'`) frame over an immutable `SharedBytes` payload with ZERO
+/// copying via `Session.WriteVectoredHeadShared`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgCopyDataShared(
+	session: smart_socket.Session,
+	payload: smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	var hdr = List[U8].WithCapacity(5)
+	hdr.Push(b'd')
+	storage.AppendU32BE(hdr, (4 + payload.Len()) as U32)
+	session.WriteVectoredHeadShared(var hdr, payload)
+}
+
+/// Emits a complete multi-chunk PostgreSQL COPY response (`CopyData*` + `CopyDone` +
+/// `CommandComplete` + optional `ReadyForQuery`) in a single `WriteVectoredSegments` call without
+/// concatenating any chunk payload.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgCopyStreamVectored(
+	session: smart_socket.Session,
+	chunks: List[smart_socket.SharedBytes],
+	commandTag: String,
+	readyFrame: ?smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	var segs = List[smart_socket.WriteSegment].WithCapacity(chunks.Len() * 2 + 2)
+	var i: I64 = 0
+	for i < chunks.Len() {
+		let ch = chunks[i]
+		let hdr = List[U8].WithCapacity(5)
+		hdr.Push(b'd')
+		storage.AppendU32BE(hdr, (4 + ch.Len()) as U32)
+		segs.Push(.Owned(hdr))
+		if ch.Len() > 0 {
+			segs.Push(.Shared(ch))
+		}
+		i += 1
+	}
+	let tail = List[U8].WithCapacity(24 + commandTag.Len())
+	WriteCopyDone(tail)
+	WriteCommandComplete(tail, commandTag)
+	segs.Push(.Owned(tail))
+	if let .Some(rf) = readyFrame {
+		segs.Push(.Shared(rf))
+	}
+	WritePgSegments(session, var segs)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun FlushPendingExtBytesToSegs(st: ^SmartPgSessionState) {
+	if (*st).pendingExt.Len() > 0 {
+		let owned = List[U8].WithCapacity((*st).pendingExt.Len())
+		owned.AppendSlice((*st).pendingExt.AsSlice())
+		(*st).pendingExt.Clear()
+		(*st).pendingExtSegs.Push(.Owned(owned))
+	}
+}
+
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun FlushPendingExt(session: smart_socket.Session, st: ^SmartPgSessionState) -> Bool {
-	if (*st).pendingExt.Len() == 0 {
+	FlushPendingExtBytesToSegs(st)
+	if (*st).pendingExtSegs.Len() == 0 {
 		return true
 	}
-	let ok = session.Write((*st).pendingExt.AsSlice()).IsOk()
-	(*st).pendingExt.Clear()
-	ok
+	var segs = (*st).pendingExtSegs
+	(*st).pendingExtSegs = List[smart_socket.WriteSegment].WithCapacity(4)
+	WritePgSegments(session, var segs).IsOk()
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -755,12 +918,13 @@ fun HandleSmartPgPacket(
 			if tag == b'S' {
 				(*st).skipUntilSync = false
 				let stByte = CurrentTxStatusByte((*st).activeTx, (*st).txFailed)
-				if (*st).pendingExt.Len() == 0 {
+				if (*st).pendingExt.Len() == 0 && (*st).pendingExtSegs.Len() == 0 {
 					if !session.WriteShared(statics.ReadyForStatus(stByte)).IsOk() {
 						session.Close(true)
 					}
 				} else {
-					WriteReadyForQuery((*st).pendingExt, stByte)
+					FlushPendingExtBytesToSegs(st)
+					(*st).pendingExtSegs.Push(.Shared(statics.ReadyForStatus(stByte)))
 					if !FlushPendingExt(session, st) {
 						session.Close(true)
 					}
@@ -778,19 +942,21 @@ fun HandleSmartPgPacket(
 			}
 
 			if tag == b'Q' {
-				let txBuf = pool.Acquire(1024)
+				var segs = List[smart_socket.WriteSegment].WithCapacity(4)
 				let qPair = match ReadCStringChecked(payload, 0, payload.Len()) {
 					.Ok(pr) => pr
 					.Err(e) => {
-						WriteErrorResponse(txBuf, "ERROR", e.sqlState, e.message)
-						WriteReadyForQuery(txBuf, CurrentTxStatusByte((*st).activeTx, (*st).txFailed))
-						_ = WritePooledAndRelease(session, pool, txBuf)
+						let errBuf = List[U8].WithCapacity(128)
+						WriteErrorResponse(errBuf, "ERROR", e.sqlState, e.message)
+						segs.Push(.Owned(errBuf))
+						segs.Push(.Shared(statics.ReadyForStatus(CurrentTxStatusByte((*st).activeTx, (*st).txFailed))))
+						_ = WritePgSegments(session, var segs)
 						return
 					}
 				}
 				let parts = sql.SplitSqlStatements(qPair.0)
 				if parts.Len() == 0 {
-					WriteSimpleTag(txBuf, b'I')
+					segs.Push(.Shared(statics.emptyQuery))
 				} else {
 					var pi: I64 = 0
 					for pi < parts.Len() {
@@ -803,18 +969,12 @@ fun HandleSmartPgPacket(
 								(*st).txFailed = failed
 								match execRes {
 									.Ok(res) => {
-										if res.columns.Len() > 0 {
-											WriteRowDescription(txBuf, res.columns)
-											var ri: I64 = 0
-											for ri < res.rows.Len() {
-												WriteDataRow(txBuf, res.rows[ri])
-												ri += 1
-											}
-										}
-										WriteCommandComplete(txBuf, res.commandTag)
+										AppendQueryResultSegments(segs, res, true)
 									}
 									.Err(e) => {
-										WriteErrorResponse(txBuf, "ERROR", e.sqlState, e.message)
+										let errBuf = List[U8].WithCapacity(128)
+										WriteErrorResponse(errBuf, "ERROR", e.sqlState, e.message)
+										segs.Push(.Owned(errBuf))
 										break
 									}
 								}
@@ -823,20 +983,25 @@ fun HandleSmartPgPacket(
 								if (*st).activeTx.IsSome() {
 									(*st).txFailed = true
 								}
-								WriteErrorResponse(txBuf, "ERROR", e.sqlState, e.message)
+								let errBuf = List[U8].WithCapacity(128)
+								WriteErrorResponse(errBuf, "ERROR", e.sqlState, e.message)
+								segs.Push(.Owned(errBuf))
 								break
 							}
 						}
 						pi += 1
 					}
 				}
-				WriteReadyForQuery(txBuf, CurrentTxStatusByte((*st).activeTx, (*st).txFailed))
-				if !WritePooledAndRelease(session, pool, txBuf) {
+				segs.Push(.Shared(statics.ReadyForStatus(CurrentTxStatusByte((*st).activeTx, (*st).txFailed))))
+				if WritePgSegments(session, var segs).IsErr() {
 					session.Close(true)
 				}
 			} else if tag == b'P' {
 				match HandleParseMsg(payload, (*st).stmts) {
-					.Ok(_) => WriteSimpleTag((*st).pendingExt, b'1')
+					.Ok(_) => {
+						FlushPendingExtBytesToSegs(st)
+						(*st).pendingExtSegs.Push(.Shared(statics.parseComplete))
+					}
 					.Err(e) => {
 						if (*st).activeTx.IsSome() {
 							(*st).txFailed = true
@@ -847,7 +1012,10 @@ fun HandleSmartPgPacket(
 				}
 			} else if tag == b'B' {
 				match HandleBindMsg(payload, (*st).stmts, (*st).portals) {
-					.Ok(_) => WriteSimpleTag((*st).pendingExt, b'2')
+					.Ok(_) => {
+						FlushPendingExtBytesToSegs(st)
+						(*st).pendingExtSegs.Push(.Shared(statics.bindComplete))
+					}
 					.Err(e) => {
 						if (*st).activeTx.IsSome() {
 							(*st).txFailed = true
@@ -857,8 +1025,14 @@ fun HandleSmartPgPacket(
 					}
 				}
 			} else if tag == b'D' {
-				match HandleDescribeMsg(db, payload, (*st).stmts, (*st).portals, (*st).pendingExt) {
-					.Ok(_) => {}
+				FlushPendingExtBytesToSegs(st)
+				let descBuf = List[U8].WithCapacity(256)
+				match HandleDescribeMsg(db, payload, (*st).stmts, (*st).portals, descBuf) {
+					.Ok(_) => {
+						if descBuf.Len() > 0 {
+							(*st).pendingExtSegs.Push(.Owned(descBuf))
+						}
+					}
 					.Err(e) => {
 						if (*st).activeTx.IsSome() {
 							(*st).txFailed = true
@@ -892,12 +1066,8 @@ fun HandleSmartPgPacket(
 						(*st).txFailed = failed
 						match execRes {
 							.Ok(res) => {
-								var ri: I64 = 0
-								for ri < res.rows.Len() {
-									WriteDataRow((*st).pendingExt, res.rows[ri])
-									ri += 1
-								}
-								WriteCommandComplete((*st).pendingExt, res.commandTag)
+								FlushPendingExtBytesToSegs(st)
+								AppendQueryResultSegments((*st).pendingExtSegs, res, false)
 							}
 							.Err(e) => {
 								(*st).skipUntilSync = true
@@ -921,7 +1091,8 @@ fun HandleSmartPgPacket(
 						}
 					}
 				}
-				WriteSimpleTag((*st).pendingExt, b'3')
+				FlushPendingExtBytesToSegs(st)
+				(*st).pendingExtSegs.Push(.Shared(statics.closeComplete))
 			} else {
 				let out = pool.Acquire(128)
 				WriteErrorResponse(out, "ERROR", "08P01", "unsupported PostgreSQL frontend message tag")
@@ -1046,6 +1217,7 @@ def SmartPgServer {
 					stmts: [:]
 					portals: [:]
 					pendingExt: List[U8].WithCapacity(512)
+					pendingExtSegs: List[smart_socket.WriteSegment].WithCapacity(4)
 				}
 				sessions.With { m => (*m).Set(session.Id(), st) }
 				NewPgWireProtocol(inStartup)

@@ -532,6 +532,18 @@ pub fun WriteSimpleTag(out: List[U8], tag: U8) {
 	FinishPgMsg(out, lp)
 }
 
+pub fun WriteCopyData(out: List[U8], data: Slice[U8]) {
+	out.Push(b'd')
+	storage.AppendU32BE(out, (4 + data.Len()) as U32)
+	if data.Len() > 0 {
+		out.AppendSlice(data)
+	}
+}
+
+pub fun WriteCopyDone(out: List[U8]) {
+	WriteSimpleTag(out, b'c')
+}
+
 pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
 	let lp = BeginPgMsg(out, b't')
 	storage.AppendU16BE(out, paramOids.Len() as U16)

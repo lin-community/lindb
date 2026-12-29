@@ -1,8 +1,9 @@
-//! Standalone single-binary PostgreSQL Wire Protocol v3.0 server for `lindb` v0.3.0.
+//! Standalone single-binary PostgreSQL Wire Protocol v3.0 server for `lindb` v0.3.1.
 //!
 //! Usage:
 //!   lindb [--listen 127.0.0.1:5432] [--data /path/to/db.lindb | :memory:]
 //!         [--user postgres] [--password secret] [--trust] [--max-conns 256]
+//!         [--memory-limit 512MiB]
 //!         [--tls-cert cert.pem --tls-key key.pem [--tls-ca ca.pem --tls-require-client-cert] [--tls-require]]
 
 import lindb
@@ -18,6 +19,7 @@ pub fun Main() -> I64 {
 	var password = os.LookupEnv("LIN_DB_PASSWORD") ?? ""
 	var trustMode = false
 	var maxConns: I64 = 256
+	var memoryLimitSpec = os.LookupEnv("LIN_DB_MEMORY_LIMIT") ?? ""
 
 	var tlsCertPath = os.LookupEnv("LIN_DB_TLS_CERT") ?? ""
 	var tlsKeyPath = os.LookupEnv("LIN_DB_TLS_KEY") ?? ""
@@ -65,11 +67,22 @@ pub fun Main() -> I64 {
 				}
 			}
 			i += 2
+		} else if a == "--memory-limit" && i + 1 < args.Len() {
+			memoryLimitSpec = args[i + 1]
+			i += 2
 		} else if a == "--help" || a == "-h" {
-			Println("Usage: lindb [--listen addr] [--data file|:memory:] [--user u --password p | --trust] [--tls-cert f --tls-key f [--tls-ca f --tls-require-client-cert] [--tls-require]]")
+			Println("Usage: lindb [--listen addr] [--data file|:memory:] [--user u --password p | --trust] [--memory-limit 512MiB] [--tls-cert f --tls-key f [--tls-ca f --tls-require-client-cert] [--tls-require]]")
 			return 0
 		} else {
 			i += 1
+		}
+	}
+
+	let memRep = match lindb.ApplyMemoryLimit(memoryLimitSpec) {
+		.Ok(r) => r
+		.Err(e) => {
+			Println("lindb: invalid memory limit: " + e.ToString())
+			return 1
 		}
 	}
 
@@ -174,9 +187,14 @@ pub fun Main() -> I64 {
 	} else {
 		"plaintext"
 	}
-	Println("lindb v0.3.0 listening on pg://" + listenAddr + " (port=" +
+	let memLabel = if memRep.applied {
+		", memlimit=" + memRep.limitBytes.ToString() + "B(" + memRep.source + ")"
+	} else {
+		""
+	}
+	Println("lindb v0.3.1 listening on pg://" + listenAddr + " (port=" +
 		(srv.Port() as I64).ToString() + ", data=" + dataPath + ", auth=" + mode + ", tls=" +
-		tlsLabel + ")")
+		tlsLabel + memLabel + ")")
 	srv.ServeLoop()
 	0
 }

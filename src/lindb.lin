@@ -130,19 +130,27 @@ pub import lindb.sql {
 
 // --- wire ---
 pub import lindb.wire {
+	AppendQueryResultSegments
+	ApplyMemoryLimit
+	ApplyMemoryLimitBytes
 	Base64Decode
 	Base64Encode
 	BuildValidatedPgTlsConfig
+	CurrentMemoryLimitBytes
 	MAX_PG_MSG_LEN
 	MAX_PORTALS
 	MAX_PREPARED_STMTS
 	MAX_STARTUP_LEN
+	MEMORY_LIMIT_UNLIMITED
+	MemoryLimitReport
 	NewPgWireProtocol
 	PG_BUFFER_POOL_MAX_CAP
 	PG_BUFFER_POOL_MAX_ITEMS
 	PG_CANCEL_REQUEST_CODE
 	PG_PROTOCOL_V3
 	PG_SSL_REQUEST_CODE
+	PG_VECTORED_CHUNK_BYTES
+	ParseMemoryLimitBytes
 	ParsePgFrontendFrame
 	Pbkdf2HmacSha256_32
 	PgBufferPool
@@ -153,12 +161,15 @@ pub import lindb.wire {
 	PgWirePacket
 	SCRAM_DEFAULT_ITERATIONS
 	ScramServer
+	SupportsMemoryLimit
 	WriteAuthOk
 	WriteAuthSasl
 	WriteAuthSaslContinue
 	WriteAuthSaslFinal
 	WriteBackendKeyData
 	WriteCommandComplete
+	WriteCopyData
+	WriteCopyDone
 	WriteDataRow
 	WriteErrorResponse
 	WriteParameterDescription
@@ -169,7 +180,15 @@ pub import lindb.wire {
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub import lindb.wire { PgServer; SmartPgServer }
+pub import lindb.wire {
+	PgServer
+	SmartPgServer
+	WritePgCopyDataShared
+	WritePgCopyDataVectored
+	WritePgCopyStreamVectored
+	WritePgQueryResultVectored
+	WritePgSegments
+}
 
 @When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
 pub import lindb.wire { InstallSignalShutdown; SignalShutdownGuard; StartSignalShutdownLoop }

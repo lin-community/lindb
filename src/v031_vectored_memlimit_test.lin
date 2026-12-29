@@ -1,0 +1,311 @@
+//! Tests for `lindb 0.3.1` zero-copy vectored PG Wire responses (`RowDescription`/`DataRow`/`CopyData`
+//! via `smart-socket 0.2.3` `WriteVectoredPair`/`WriteVectoredSegments`) and container GC soft
+//! memory limit (`std.runtime.SetMemoryLimit` / `LIN_MEMLIMIT`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import smart_socket
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestV031MemoryLimitParsingAndApply(t: ^testing.Test) {
+	let orig = CurrentMemoryLimitBytes()
+	defer {
+		_ = ApplyMemoryLimitBytes(orig)
+	}
+
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("512MiB")), 512 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("1GiB")), 1024 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("131072")), 131_072)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("off")), MEMORY_LIMIT_UNLIMITED)
+	t.Assert(ParseMemoryLimitBytes("").IsErr())
+	t.Assert(ParseMemoryLimitBytes("-1MiB").IsErr())
+	t.Assert(ParseMemoryLimitBytes("100PB").IsErr())
+
+	let rep = t.AssertOk(ApplyMemoryLimit("256MiB"))
+	t.Equal(rep.limitBytes, 256 * 1024 * 1024)
+	if SupportsMemoryLimit() {
+		t.Assert(rep.applied)
+		t.Equal(rep.source, "config")
+		t.Equal(CurrentMemoryLimitBytes(), 256 * 1024 * 1024)
+	}
+}
+
+@Test
+pub fun TestV031PgVectoredResultSegmentationAndCopyFrames(t: ^testing.Test) {
+	// 1. Verify AppendQueryResultSegments splits >PG_VECTORED_CHUNK_BYTES multi-row result into
+	// multiple independent segments (RowDescription + chunked DataRow segments + CommandComplete)
+	// whose concatenation matches legacy single-buffer encoding byte-for-byte!
+	let pad = StringBuilder.WithCapacity(256)
+	var pi: I64 = 0
+	for pi < 220 {
+		pad.AppendByte(b'x')
+		pi += 1
+	}
+	let valStr = pad.Build()
+	let rows = List[List[SqlValue]].WithCapacity(160)
+	var ri: I64 = 0
+	for ri < 160 {
+		rows.Push([SqlValue.Int(ri), SqlValue.Text(valStr + "-" + ri.ToString())])
+		ri += 1
+	}
+	let res = QueryResult{
+		columns: [
+			ResultColumn{ name: "id"; sqlType: .Int; oid: 20 },
+			ResultColumn{ name: "payload"; sqlType: .Text; oid: 25 },
+		]
+		rows: rows
+		commandTag: "SELECT 160"
+		rowsAffected: 160
+	}
+
+	let segs = List[smart_socket.WriteSegment].WithCapacity(8)
+	AppendQueryResultSegments(segs, res, true)
+	// RowDesc (1) + at least 2 DataRow chunks (>35KiB / 16KiB) + CommandComplete (1) >= 4 segments
+	t.Assert(segs.Len() >= 4, "expected >= 4 vectored segments for >35KiB result set")
+
+	let vecFlat = List[U8].WithCapacity(40_000)
+	var si: I64 = 0
+	for si < segs.Len() {
+		vecFlat.AppendSlice(segs[si].AsSlice())
+		si += 1
+	}
+
+	let refFlat = List[U8].WithCapacity(40_000)
+	WriteRowDescription(refFlat, res.columns)
+	var rj: I64 = 0
+	for rj < res.rows.Len() {
+		WriteDataRow(refFlat, res.rows[rj])
+		rj += 1
+	}
+	WriteCommandComplete(refFlat, res.commandTag)
+
+	t.Equal(vecFlat.Len(), refFlat.Len())
+	var bi: I64 = 0
+	for bi < vecFlat.Len() {
+		if vecFlat[bi] != refFlat[bi] {
+			t.Fail("vectored PG result byte mismatch at offset " + bi.ToString())
+			return
+		}
+		bi += 1
+	}
+
+	// 2. Verify WriteCopyData + WriteCopyDone framing
+	let copyBuf = List[U8].WithCapacity(32)
+	WriteCopyData(copyBuf, "1\talpha\n".Bytes())
+	WriteCopyDone(copyBuf)
+	let f1 = t.AssertSome(t.AssertOk(ParsePgFrontendFrame(copyBuf.AsSlice(), 0)))
+	t.Equal(f1.tag, b'd')
+	t.Equal(String.FromBytes(copyBuf.AsSlice()[f1.payloadStart..f1.payloadEnd]), "1\talpha\n")
+	let f2 = t.AssertSome(t.AssertOk(ParsePgFrontendFrame(copyBuf.AsSlice(), f1.consumed)))
+	t.Equal(f2.tag, b'c')
+	t.Equal(f2.payloadEnd - f2.payloadStart, 0)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV031SmartPgServerVectoredLargeQueryAndCopyStream(t: ^testing.Test) {
+	// 1. Loopback SmartPgServer large SELECT returning 140 rows (~35KiB) via WriteVectoredSegments!
+	let db = t.AssertOk(Database.OpenMemory())
+	defer {
+		_ = db.Close()
+	}
+	_ = t.AssertOk(db.Exec("CREATE TABLE vec_items (id INT PRIMARY KEY, body TEXT)"))
+	let bodyPad = StringBuilder.WithCapacity(240)
+	var k: I64 = 0
+	for k < 220 {
+		bodyPad.AppendByte(b'v')
+		k += 1
+	}
+	let bodyBase = bodyPad.Build()
+	var ins: I64 = 0
+	for ins < 140 {
+		_ = t.AssertOk(db.Exec("INSERT INTO vec_items (id, body) VALUES (" + ins.ToString() + ", '" + bodyBase + "_" + ins.ToString() + "')"))
+		ins += 1
+	}
+
+	let srv = t.AssertOk(SmartPgServer.Bind(db, PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: ""
+		trustMode: true
+		maxConns: 16
+	}))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()))
+	var conn = t.AssertOk(net.TcpStream.Connect(addr))
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(5_000))
+
+	let startup = V03BuildStartupPacket("postgres")
+	_ = t.AssertOk(conn.Write(startup.AsSlice()))
+	let rx = List[U8].WithCapacity(65_536)
+	var rxPos: I64 = 0
+	_ = V03ReadUntilReadyTcp(var conn, rx, var rxPos)
+
+	// Run Simple Query selecting all 140 rows across multiple vectored segments.
+	let q = V03BuildSimpleQuery("SELECT id, body FROM vec_items ORDER BY id")
+	_ = t.AssertOk(conn.Write(q.AsSlice()))
+
+	var sawRowDesc = false
+	var dataRowCount: I64 = 0
+	var sawCmdComplete = false
+	var sawReady = false
+	var lastRowText = ""
+	for !sawReady {
+		match ParsePgFrontendFrame(rx.AsSlice(), rxPos) {
+			.Ok(.Some(fr)) => {
+				if fr.tag == b'T' {
+					sawRowDesc = true
+				} else if fr.tag == b'D' {
+					dataRowCount += 1
+					lastRowText = String.FromBytes(rx.AsSlice()[fr.payloadStart..fr.payloadEnd])
+				} else if fr.tag == b'C' {
+					sawCmdComplete = true
+				} else if fr.tag == b'Z' {
+					sawReady = true
+				}
+				rxPos += fr.consumed
+			}
+			.Ok(.None) => {
+				let n = t.AssertOk(conn.Read(rx, 8192))
+				if n <= 0 {
+					t.Fail("unexpected EOF reading vectored PG SELECT response")
+					return
+				}
+			}
+			.Err(e) => {
+				t.Fail("PG wire decode error: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Assert(sawRowDesc)
+	t.Equal(dataRowCount, 140)
+	t.Assert(sawCmdComplete)
+	t.Assert(lastRowText.Contains("_139"))
+
+	// 2. Direct loopback test for WritePgCopyDataVectored (WriteVectoredPair) & WritePgCopyStreamVectored (WriteVectoredSegments).
+	let statics = PgStaticFrames.New()
+	let copyProto = smart_socket.Protocol[U8]{
+		decode: (var rb) => {
+			if rb.ReadableLen() < 1 {
+				return .Ok(.None)
+			}
+			let b = rb.ReadableSlice()[0]
+			rb.Consume(1)
+			.Ok(.Some(b))
+		}
+		encode: (b, var out) => {
+			out.Push(b)
+			.Ok(.())
+		}
+	}
+	let copyProc = smart_socket.MessageProcessor[U8]{
+		process: (sess, cmd) => {
+			if cmd == b'1' {
+				var row = List[U8].WithCapacity(32)
+				row.AppendSlice("row1\tpayload-pair\n".Bytes())
+				_ = WritePgCopyDataVectored(sess, var row)
+				let tail = List[U8].WithCapacity(24)
+				WriteCopyDone(tail)
+				WriteCommandComplete(tail, "COPY 1")
+				var segs: List[smart_socket.WriteSegment] = [.Owned(tail), .Shared(statics.readyIdle)]
+				_ = WritePgSegments(sess, var segs)
+			} else if cmd == b'2' {
+				let chunks: List[smart_socket.SharedBytes] = [
+					smart_socket.SharedBytes.FromString("chunk-a\t1\n"),
+					smart_socket.SharedBytes.FromString("chunk-b\t2\n"),
+					smart_socket.SharedBytes.FromString("chunk-c\t3\n"),
+				]
+				_ = WritePgCopyStreamVectored(sess, chunks, "COPY 3", .Some(statics.readyIdle))
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+	var copySrv = smart_socket.QuickServer[U8].New(copyProto, copyProc)
+	t.Assert(copySrv.Listen("127.0.0.1", 0u16).IsOk())
+	t.Assert(copySrv.Start().IsOk())
+	defer copySrv.Shutdown()
+
+	let cAddr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (copySrv.Port() as I64).ToString()))
+	var cConn = t.AssertOk(net.TcpStream.Connect(cAddr))
+	defer cConn.Close()
+	cConn.SetReadTimeout(time.Duration.FromMillis(4_000))
+
+	// Request 1: WritePgCopyDataVectored (WriteVectoredPair)
+	_ = t.AssertOk(cConn.Write(b"1"))
+	let crx = List[U8].WithCapacity(1024)
+	var cpos: I64 = 0
+	var gotCopy1 = ""
+	var done1 = false
+	for !done1 {
+		match ParsePgFrontendFrame(crx.AsSlice(), cpos) {
+			.Ok(.Some(fr)) => {
+				if fr.tag == b'd' {
+					gotCopy1 = String.FromBytes(crx.AsSlice()[fr.payloadStart..fr.payloadEnd])
+				} else if fr.tag == b'Z' {
+					done1 = true
+				}
+				cpos += fr.consumed
+			}
+			.Ok(.None) => {
+				let n = t.AssertOk(cConn.Read(crx, 1024))
+				if n <= 0 {
+					t.Fail("EOF waiting for COPY 1")
+					return
+				}
+			}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(gotCopy1, "row1\tpayload-pair\n")
+
+	// Request 2: WritePgCopyStreamVectored (3 SharedBytes chunks via WriteVectoredSegments)
+	_ = t.AssertOk(cConn.Write(b"2"))
+	let chunksGot = List[String].WithCapacity(3)
+	var sawCopyDone = false
+	var sawCmd3 = ""
+	var done2 = false
+	for !done2 {
+		match ParsePgFrontendFrame(crx.AsSlice(), cpos) {
+			.Ok(.Some(fr)) => {
+				if fr.tag == b'd' {
+					chunksGot.Push(String.FromBytes(crx.AsSlice()[fr.payloadStart..fr.payloadEnd]))
+				} else if fr.tag == b'c' {
+					sawCopyDone = true
+				} else if fr.tag == b'C' {
+					sawCmd3 = String.FromBytes(crx.AsSlice()[fr.payloadStart..fr.payloadEnd - 1])
+				} else if fr.tag == b'Z' {
+					done2 = true
+				}
+				cpos += fr.consumed
+			}
+			.Ok(.None) => {
+				let n = t.AssertOk(cConn.Read(crx, 1024))
+				if n <= 0 {
+					t.Fail("EOF waiting for COPY 3")
+					return
+				}
+			}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(chunksGot.Len(), 3)
+	t.Equal(chunksGot[0], "chunk-a\t1\n")
+	t.Equal(chunksGot[1], "chunk-b\t2\n")
+	t.Equal(chunksGot[2], "chunk-c\t3\n")
+	t.Assert(sawCopyDone)
+	t.Equal(sawCmd3, "COPY 3")
+}
