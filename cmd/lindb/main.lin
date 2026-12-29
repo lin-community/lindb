@@ -139,6 +139,9 @@ pub fun Main() -> I64 {
 			}
 		}
 	}
+	defer {
+		_ = db.Close()
+	}
 
 	let cfg = lindb.PgServerConfig{
 		listenAddr: listenAddr
@@ -156,6 +159,11 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
+	let sigGuard = lindb.InstallSignalShutdown((sigName: String) => {
+		Println("lindb: received " + sigName + ", shutting down gracefully...")
+		srv.Shutdown()
+	})
+	defer sigGuard.Close()
 	let mode = if trustMode { "trust" } else { "scram-sha-256" }
 	let tlsLabel = if tlsCfgOpt.IsSome() {
 		if tlsRequire {

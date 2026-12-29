@@ -1,0 +1,5 @@
+//! Non-signal target facade re-export for `lindb` (`SignalShutdownGuard` / `InstallSignalShutdown`).
+
+@file:When(!BuildTarget.HAS_PROCESS || !BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+
+pub import lindb.wire { InstallSignalShutdown; SignalShutdownGuard }

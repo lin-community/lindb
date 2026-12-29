@@ -1,387 +1,175 @@
-//! `lindb` root facade re-exporting public storage, telemetry, SQL, and PostgreSQL wire APIs.
-
-import core.atomic
-import lindb.sql
-import lindb.storage
-import lindb.telemetry
-import lindb.wire
-import smart_socket
+//! `lindb` root facade re-exporting public storage, telemetry, SQL, and PostgreSQL wire APIs
+//! via Lin 0.22.0-rc.1 same-package explicit `pub import` declarations.
 
 // --- storage ---
-pub alias DbErrorKind = storage.DbErrorKind
-pub alias DbError = storage.DbError
-pub alias SqlType = storage.SqlType
-pub alias FkOnDelete = storage.FkOnDelete
-pub alias ForeignKeyDef = storage.ForeignKeyDef
-pub alias ColumnDef = storage.ColumnDef
-pub alias IndexDef = storage.IndexDef
-pub alias TableSchema = storage.TableSchema
-pub alias ResultColumn = storage.ResultColumn
+pub import lindb.storage {
+	AppendBytesLenU32
+	AppendStringLenU16
+	AppendU16BE
+	AppendU16LE
+	AppendU32BE
+	AppendU64BE
+	BTree
+	BytesToHexKey
+	BytesToPgHex
+	CatalogState
+	CloneRow
+	CoerceValueToType
+	ColumnDef
+	CompareSqlValues
+	DB_PAGE_SIZE
+	DbError
+	DbErrorKind
+	DecodeCatalogPayload
+	DecodeIndexDef
+	DecodeRow
+	DecodeSingleValue
+	DecodeTableSchema
+	DecodeVersionedRow
+	DecodeWalAction
+	EncodeBytesPrefixEnd
+	EncodeCatalogPayload
+	EncodeCompositeOrderKey
+	EncodeCompositeSecondaryIndexKey
+	EncodeIndexDefInto
+	EncodeOrderKey
+	EncodeOrderKeyInto
+	EncodeOrderKeyPrefixEnd
+	EncodeRow
+	EncodeRowInto
+	EncodeSecondaryIndexKey
+	EncodeSingleValueInto
+	EncodeTableSchemaInto
+	EncodeVersionedRow
+	EncodeWalAction
+	FileStorage
+	FkOnDelete
+	ForeignKeyDef
+	IndexDef
+	InitSlottedPage
+	KvPair
+	MAX_BTREE_CELL_BYTES
+	MAX_ROW_COLS
+	MAX_VALUE_BYTES
+	MAX_WAL_RECORD_BYTES
+	MatchSqlLike
+	MemStorage
+	MvccSnapshot
+	NowMillis
+	PAGE_HEADER_SIZE
+	PAGE_MAGIC
+	PAGE_TYPE_CATALOG
+	PAGE_TYPE_INTERNAL
+	PAGE_TYPE_LEAF
+	PAGE_TYPE_SUPERBLOCK
+	ReadBytesLenU32
+	ReadI16BEChecked
+	ReadI32BEChecked
+	ReadStringLenU16
+	ReadU16LEChecked
+	ReadU32LEChecked
+	ReadU64LEChecked
+	ResultColumn
+	SLOT_SIZE
+	SUPERBLOCK_PAGE_ID
+	SealPageChecksum
+	SqlType
+	SqlValue
+	StagedWrite
+	StagedWriteKind
+	StorageBackend
+	TableSchema
+	TxState
+	VerifySlottedPage
+	VersionedRow
+	WAL_OP_ALTER_TABLE
+	WAL_OP_CREATE_INDEX
+	WAL_OP_CREATE_TABLE
+	WAL_OP_DROP_TABLE
+	WAL_OP_ROW_DEL
+	WAL_OP_ROW_PUT
+	WAL_OP_TX_ABORT
+	WAL_OP_TX_BEGIN
+	WAL_OP_TX_COMMIT
+	WalAction
+	WriteU16LEAt
+	WriteU32LEAt
+	WriteU64LEAt
+}
+
 @When(BuildTarget.HAS_THREADS)
-pub alias DbLock = storage.DbLock
-
-pub fun NowMillis() -> I64 {
-	storage.NowMillis()
-}
-
-pub fun AppendU16LE(dst: List[U8], v: U16) {
-	storage.AppendU16LE(dst, v)
-}
-
-pub fun WriteU16LEAt(dst: List[U8], off: I64, v: U16) {
-	storage.WriteU16LEAt(dst, off, v)
-}
-
-pub fun WriteU32LEAt(dst: List[U8], off: I64, v: U32) {
-	storage.WriteU32LEAt(dst, off, v)
-}
-
-pub fun WriteU64LEAt(dst: List[U8], off: I64, v: U64) {
-	storage.WriteU64LEAt(dst, off, v)
-}
-
-pub fun ReadU16LEChecked(data: Slice[U8], off: I64) -> U16 ! storage.DbError {
-	storage.ReadU16LEChecked(data, off)
-}
-
-pub fun ReadU32LEChecked(data: Slice[U8], off: I64) -> U32 ! storage.DbError {
-	storage.ReadU32LEChecked(data, off)
-}
-
-pub fun ReadU64LEChecked(data: Slice[U8], off: I64) -> U64 ! storage.DbError {
-	storage.ReadU64LEChecked(data, off)
-}
-
-pub fun AppendU16BE(dst: List[U8], v: U16) {
-	storage.AppendU16BE(dst, v)
-}
-
-pub fun AppendU32BE(dst: List[U8], v: U32) {
-	storage.AppendU32BE(dst, v)
-}
-
-pub fun AppendU64BE(dst: List[U8], v: U64) {
-	storage.AppendU64BE(dst, v)
-}
-
-pub fun ReadI16BEChecked(data: Slice[U8], off: I64) -> I16 ! storage.DbError {
-	storage.ReadI16BEChecked(data, off)
-}
-
-pub fun ReadI32BEChecked(data: Slice[U8], off: I64) -> I32 ! storage.DbError {
-	storage.ReadI32BEChecked(data, off)
-}
-
-pub fun AppendStringLenU16(dst: List[U8], s: String) -> Unit ! storage.DbError {
-	storage.AppendStringLenU16(dst, s)
-}
-
-pub fun ReadStringLenU16(data: Slice[U8], off: I64) -> struct(String, I64) ! storage.DbError {
-	storage.ReadStringLenU16(data, off)
-}
-
-pub fun AppendBytesLenU32(dst: List[U8], b: Slice[U8]) {
-	storage.AppendBytesLenU32(dst, b)
-}
-
-pub fun ReadBytesLenU32(data: Slice[U8], off: I64, maxLen: I64) -> struct(List[U8], I64) ! storage.DbError {
-	storage.ReadBytesLenU32(data, off, maxLen)
-}
-
-pub alias SqlValue = storage.SqlValue
-pub const MAX_ROW_COLS: I64 = storage.MAX_ROW_COLS
-pub const MAX_VALUE_BYTES: I64 = storage.MAX_VALUE_BYTES
-
-pub fun BytesToPgHex(data: Slice[U8]) -> String {
-	storage.BytesToPgHex(data)
-}
-
-pub fun CoerceValueToType(v: storage.SqlValue, target: storage.SqlType) -> storage.SqlValue ! storage.DbError {
-	storage.CoerceValueToType(v, target)
-}
-
-pub fun CompareSqlValues(a: storage.SqlValue, b: storage.SqlValue) -> I64 {
-	storage.CompareSqlValues(a, b)
-}
-
-pub fun MatchSqlLike(text: String, pattern: String) -> Bool {
-	storage.MatchSqlLike(text, pattern)
-}
-
-pub fun EncodeOrderKeyInto(dst: List[U8], v: storage.SqlValue) {
-	storage.EncodeOrderKeyInto(dst, v)
-}
-
-pub fun EncodeOrderKey(v: storage.SqlValue) -> List[U8] {
-	storage.EncodeOrderKey(v)
-}
-
-pub fun EncodeSecondaryIndexKey(colVal: storage.SqlValue, pkKey: Slice[U8]) -> List[U8] {
-	storage.EncodeSecondaryIndexKey(colVal, pkKey)
-}
-
-pub fun EncodeBytesPrefixEnd(prefix: Slice[U8]) -> List[U8] {
-	storage.EncodeBytesPrefixEnd(prefix)
-}
-
-pub fun EncodeOrderKeyPrefixEnd(colVal: storage.SqlValue) -> List[U8] {
-	storage.EncodeOrderKeyPrefixEnd(colVal)
-}
-
-pub fun EncodeCompositeOrderKey(vals: List[storage.SqlValue]) -> List[U8] {
-	storage.EncodeCompositeOrderKey(vals)
-}
-
-pub fun EncodeCompositeSecondaryIndexKey(vals: List[storage.SqlValue], pkKey: Slice[U8]) -> List[U8] {
-	storage.EncodeCompositeSecondaryIndexKey(vals, pkKey)
-}
-
-pub fun EncodeSingleValueInto(dst: List[U8], v: storage.SqlValue) -> Unit ! storage.DbError {
-	storage.EncodeSingleValueInto(dst, v)
-}
-
-pub fun DecodeSingleValue(data: Slice[U8], startOff: I64) -> struct(storage.SqlValue, I64) ! storage.DbError {
-	storage.DecodeSingleValue(data, startOff)
-}
-
-pub fun EncodeRowInto(dst: List[U8], row: List[storage.SqlValue]) -> Unit ! storage.DbError {
-	storage.EncodeRowInto(dst, row)
-}
-
-pub fun EncodeRow(row: List[storage.SqlValue]) -> List[U8] ! storage.DbError {
-	storage.EncodeRow(row)
-}
-
-pub fun DecodeRow(data: Slice[U8], startOff: I64) -> struct(List[storage.SqlValue], I64) ! storage.DbError {
-	storage.DecodeRow(data, startOff)
-}
-
-pub fun CloneRow(row: List[storage.SqlValue]) -> List[storage.SqlValue] {
-	storage.CloneRow(row)
-}
-
-pub alias KvPair = storage.KvPair
-pub alias BTree = storage.BTree
-pub const DB_PAGE_SIZE: I64 = storage.DB_PAGE_SIZE
-pub const PAGE_MAGIC: U32 = storage.PAGE_MAGIC
-pub const PAGE_HEADER_SIZE: I64 = storage.PAGE_HEADER_SIZE
-pub const SLOT_SIZE: I64 = storage.SLOT_SIZE
-pub const PAGE_TYPE_LEAF: U8 = storage.PAGE_TYPE_LEAF
-pub const PAGE_TYPE_INTERNAL: U8 = storage.PAGE_TYPE_INTERNAL
-pub const PAGE_TYPE_SUPERBLOCK: U8 = storage.PAGE_TYPE_SUPERBLOCK
-pub const PAGE_TYPE_CATALOG: U8 = storage.PAGE_TYPE_CATALOG
-pub const MAX_BTREE_CELL_BYTES: I64 = storage.MAX_BTREE_CELL_BYTES
-
-pub fun InitSlottedPage(buf: List[U8], pageType: U8, linkPageId: I64) {
-	storage.InitSlottedPage(buf, pageType, linkPageId)
-}
-
-pub fun SealPageChecksum(buf: List[U8]) {
-	storage.SealPageChecksum(buf)
-}
-
-pub fun VerifySlottedPage(page: Slice[U8]) -> Unit ! storage.DbError {
-	storage.VerifySlottedPage(page)
-}
-
-pub alias VersionedRow = storage.VersionedRow
-pub alias CatalogState = storage.CatalogState
-pub alias WalAction = storage.WalAction
-pub alias MemStorage = storage.MemStorage
-pub alias FileStorage = storage.FileStorage
-pub alias StorageBackend = storage.StorageBackend
-pub alias MvccSnapshot = storage.MvccSnapshot
-pub alias StagedWriteKind = storage.StagedWriteKind
-pub alias StagedWrite = storage.StagedWrite
-pub alias TxState = storage.TxState
-pub const MAX_WAL_RECORD_BYTES: I64 = storage.MAX_WAL_RECORD_BYTES
-pub const SUPERBLOCK_PAGE_ID: I64 = storage.SUPERBLOCK_PAGE_ID
-pub const WAL_OP_TX_BEGIN: U8 = storage.WAL_OP_TX_BEGIN
-pub const WAL_OP_ROW_PUT: U8 = storage.WAL_OP_ROW_PUT
-pub const WAL_OP_ROW_DEL: U8 = storage.WAL_OP_ROW_DEL
-pub const WAL_OP_CREATE_TABLE: U8 = storage.WAL_OP_CREATE_TABLE
-pub const WAL_OP_DROP_TABLE: U8 = storage.WAL_OP_DROP_TABLE
-pub const WAL_OP_CREATE_INDEX: U8 = storage.WAL_OP_CREATE_INDEX
-pub const WAL_OP_TX_COMMIT: U8 = storage.WAL_OP_TX_COMMIT
-pub const WAL_OP_TX_ABORT: U8 = storage.WAL_OP_TX_ABORT
-pub const WAL_OP_ALTER_TABLE: U8 = storage.WAL_OP_ALTER_TABLE
-
-pub fun EncodeVersionedRow(vr: storage.VersionedRow) -> List[U8] ! storage.DbError {
-	storage.EncodeVersionedRow(vr)
-}
-
-pub fun DecodeVersionedRow(data: Slice[U8]) -> storage.VersionedRow ! storage.DbError {
-	storage.DecodeVersionedRow(data)
-}
-
-pub fun EncodeTableSchemaInto(dst: List[U8], tbl: storage.TableSchema) -> Unit ! storage.DbError {
-	storage.EncodeTableSchemaInto(dst, tbl)
-}
-
-pub fun DecodeTableSchema(data: Slice[U8], startOff: I64) -> struct(storage.TableSchema, I64) ! storage.DbError {
-	storage.DecodeTableSchema(data, startOff)
-}
-
-pub fun EncodeIndexDefInto(dst: List[U8], idx: storage.IndexDef) -> Unit ! storage.DbError {
-	storage.EncodeIndexDefInto(dst, idx)
-}
-
-pub fun DecodeIndexDef(data: Slice[U8], startOff: I64) -> struct(storage.IndexDef, I64) ! storage.DbError {
-	storage.DecodeIndexDef(data, startOff)
-}
-
-pub fun EncodeCatalogPayload(cat: storage.CatalogState) -> List[U8] ! storage.DbError {
-	storage.EncodeCatalogPayload(cat)
-}
-
-pub fun DecodeCatalogPayload(data: Slice[U8]) -> storage.CatalogState ! storage.DbError {
-	storage.DecodeCatalogPayload(data)
-}
-
-pub fun EncodeWalAction(act: storage.WalAction) -> List[U8] ! storage.DbError {
-	storage.EncodeWalAction(act)
-}
-
-pub fun DecodeWalAction(data: Slice[U8]) -> storage.WalAction ! storage.DbError {
-	storage.DecodeWalAction(data)
-}
-
-pub fun BytesToHexKey(b: Slice[U8]) -> String {
-	storage.BytesToHexKey(b)
-}
+pub import lindb.storage { DbLock }
 
 // --- telemetry ---
-pub alias DbObservability = telemetry.DbObservability
-pub const MAX_OBSERVED_SPANS: I64 = telemetry.MAX_OBSERVED_SPANS
+pub import lindb.telemetry { DbObservability; MAX_OBSERVED_SPANS }
 
 // --- sql ---
-pub alias UnaryOp = sql.UnaryOp
-pub alias BinaryOp = sql.BinaryOp
-pub alias Expr = sql.Expr
-pub alias SelectItem = sql.SelectItem
-pub alias JoinKind = sql.JoinKind
-pub alias JoinClause = sql.JoinClause
-pub alias OrderByItem = sql.OrderByItem
-pub alias SelectStmt = sql.SelectStmt
-pub alias Assignment = sql.Assignment
-pub alias AlterAction = sql.AlterAction
-pub alias Stmt = sql.Stmt
-pub const MAX_EXPR_DEPTH: I64 = sql.MAX_EXPR_DEPTH
-pub const MAX_SUBQUERY_DEPTH: I64 = sql.MAX_SUBQUERY_DEPTH
-pub const MAX_SQL_BYTES: I64 = sql.MAX_SQL_BYTES
-
-pub fun ParseSql(sqlText: String) -> sql.Stmt ! storage.DbError {
-	sql.ParseSql(sqlText)
-}
-
-pub fun SplitSqlStatements(sqlText: String) -> List[String] {
-	sql.SplitSqlStatements(sqlText)
-}
-
-pub alias QueryResult = sql.QueryResult
-pub alias Database = sql.Database
-pub alias TxHandle = sql.TxHandle
-pub const MAX_FK_CASCADE_DEPTH: I64 = sql.MAX_FK_CASCADE_DEPTH
-
-pub fun ClassifyStmtOp(stmt: sql.Stmt) -> String {
-	sql.ClassifyStmtOp(stmt)
+pub import lindb.sql {
+	AlterAction
+	Assignment
+	BinaryOp
+	ClassifyStmtOp
+	Database
+	Expr
+	JoinClause
+	JoinKind
+	MAX_EXPR_DEPTH
+	MAX_FK_CASCADE_DEPTH
+	MAX_SQL_BYTES
+	MAX_SUBQUERY_DEPTH
+	OrderByItem
+	ParseSql
+	QueryResult
+	SelectItem
+	SelectStmt
+	SplitSqlStatements
+	Stmt
+	TxHandle
+	UnaryOp
 }
 
 // --- wire ---
-pub alias ScramServer = wire.ScramServer
-pub alias PgFrontendFrame = wire.PgFrontendFrame
-pub alias PgTlsConfig = wire.PgTlsConfig
-pub alias PgServerConfig = wire.PgServerConfig
+pub import lindb.wire {
+	Base64Decode
+	Base64Encode
+	BuildValidatedPgTlsConfig
+	MAX_PG_MSG_LEN
+	MAX_PORTALS
+	MAX_PREPARED_STMTS
+	MAX_STARTUP_LEN
+	NewPgWireProtocol
+	PG_BUFFER_POOL_MAX_CAP
+	PG_BUFFER_POOL_MAX_ITEMS
+	PG_CANCEL_REQUEST_CODE
+	PG_PROTOCOL_V3
+	PG_SSL_REQUEST_CODE
+	ParsePgFrontendFrame
+	Pbkdf2HmacSha256_32
+	PgBufferPool
+	PgFrontendFrame
+	PgServerConfig
+	PgStaticFrames
+	PgTlsConfig
+	PgWirePacket
+	SCRAM_DEFAULT_ITERATIONS
+	ScramServer
+	WriteAuthOk
+	WriteAuthSasl
+	WriteAuthSaslContinue
+	WriteAuthSaslFinal
+	WriteBackendKeyData
+	WriteCommandComplete
+	WriteDataRow
+	WriteErrorResponse
+	WriteParameterDescription
+	WriteParameterStatus
+	WriteReadyForQuery
+	WriteRowDescription
+	WriteSimpleTag
+}
+
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias PgServer = wire.PgServer
-pub alias PgBufferPool = wire.PgBufferPool
-pub alias PgStaticFrames = wire.PgStaticFrames
-pub alias PgWirePacket = wire.PgWirePacket
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias SmartPgServer = wire.SmartPgServer
-pub const PG_BUFFER_POOL_MAX_ITEMS: I64 = wire.PG_BUFFER_POOL_MAX_ITEMS
-pub const PG_BUFFER_POOL_MAX_CAP: I64 = wire.PG_BUFFER_POOL_MAX_CAP
-pub const PG_PROTOCOL_V3: I32 = wire.PG_PROTOCOL_V3
-pub const PG_CANCEL_REQUEST_CODE: I32 = wire.PG_CANCEL_REQUEST_CODE
-pub const PG_SSL_REQUEST_CODE: I32 = wire.PG_SSL_REQUEST_CODE
-pub const MAX_PG_MSG_LEN: I64 = wire.MAX_PG_MSG_LEN
-pub const MAX_STARTUP_LEN: I64 = wire.MAX_STARTUP_LEN
-pub const MAX_PREPARED_STMTS: I64 = wire.MAX_PREPARED_STMTS
-pub const MAX_PORTALS: I64 = wire.MAX_PORTALS
-pub const SCRAM_DEFAULT_ITERATIONS: I64 = wire.SCRAM_DEFAULT_ITERATIONS
+pub import lindb.wire { PgServer; SmartPgServer }
 
-pub fun Base64Encode(data: Slice[U8]) -> String {
-	wire.Base64Encode(data)
-}
-
-pub fun Base64Decode(s: String) -> List[U8] ! storage.DbError {
-	wire.Base64Decode(s)
-}
-
-pub fun Pbkdf2HmacSha256_32(password: Slice[U8], salt: Slice[U8], iterations: I64) -> List[U8] {
-	wire.Pbkdf2HmacSha256_32(password, salt, iterations)
-}
-
-pub fun ParsePgFrontendFrame(buf: Slice[U8], off: I64) -> ?wire.PgFrontendFrame ! storage.DbError {
-	wire.ParsePgFrontendFrame(buf, off)
-}
-
-pub fun WriteAuthOk(out: List[U8]) {
-	wire.WriteAuthOk(out)
-}
-
-pub fun WriteAuthSasl(out: List[U8]) {
-	wire.WriteAuthSasl(out)
-}
-
-pub fun WriteAuthSaslContinue(out: List[U8], serverFirst: String) {
-	wire.WriteAuthSaslContinue(out, serverFirst)
-}
-
-pub fun WriteAuthSaslFinal(out: List[U8], serverFinal: String) {
-	wire.WriteAuthSaslFinal(out, serverFinal)
-}
-
-pub fun WriteParameterStatus(out: List[U8], name: String, val: String) {
-	wire.WriteParameterStatus(out, name, val)
-}
-
-pub fun WriteBackendKeyData(out: List[U8], pid: I32, secret: I32) {
-	wire.WriteBackendKeyData(out, pid, secret)
-}
-
-pub fun WriteReadyForQuery(out: List[U8], txStatus: U8) {
-	wire.WriteReadyForQuery(out, txStatus)
-}
-
-pub fun WriteErrorResponse(out: List[U8], severity: String, sqlState: String, message: String) {
-	wire.WriteErrorResponse(out, severity, sqlState, message)
-}
-
-pub fun WriteRowDescription(out: List[U8], cols: List[storage.ResultColumn]) {
-	wire.WriteRowDescription(out, cols)
-}
-
-pub fun WriteDataRow(out: List[U8], row: List[storage.SqlValue]) {
-	wire.WriteDataRow(out, row)
-}
-
-pub fun WriteCommandComplete(out: List[U8], tag: String) {
-	wire.WriteCommandComplete(out, tag)
-}
-
-pub fun WriteSimpleTag(out: List[U8], tag: U8) {
-	wire.WriteSimpleTag(out, tag)
-}
-
-pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
-	wire.WriteParameterDescription(out, paramOids)
-}
-
-pub fun BuildValidatedPgTlsConfig(cfg: wire.PgTlsConfig) -> tls.TlsServerConfig ! storage.DbError {
-	wire.BuildValidatedPgTlsConfig(cfg)
-}
-
-pub fun NewPgWireProtocol(inStartup: ^atomic.Bool) -> smart_socket.Protocol[wire.PgWirePacket] {
-	wire.NewPgWireProtocol(inStartup)
-}
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub import lindb.wire { InstallSignalShutdown; SignalShutdownGuard; StartSignalShutdownLoop }
