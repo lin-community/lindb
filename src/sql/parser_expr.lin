@@ -1,0 +1,308 @@
+//! Precedence-climbing SQL expression parser with hard expression & subquery depth caps.
+
+import lindb.storage
+
+def SqlParser {
+	internal fun CheckDepth(depth: I64) -> Unit ! storage.DbError {
+		if depth > MAX_EXPR_DEPTH {
+			return .Err(storage.DbError.New(.DepthExceeded, "SQL expression nesting depth exceeded MAX_EXPR_DEPTH (64)"))
+		}
+		.Ok(.())
+	}
+
+	internal fun ParseExpr(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		self.ParseOr(depth + 1)
+	}
+
+	internal fun ParseOr(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseAnd(depth + 1)
+		for self.EatKw("OR") {
+			let right = try self.ParseAnd(depth + 1)
+			left = .Binary(.Or, box left, box right)
+		}
+		.Ok(left)
+	}
+
+	internal fun ParseAnd(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseNot(depth + 1)
+		for self.EatKw("AND") {
+			let right = try self.ParseNot(depth + 1)
+			left = .Binary(.And, box left, box right)
+		}
+		.Ok(left)
+	}
+
+	internal fun ParseNot(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		if self.EatKw("NOT") {
+			let inner = try self.ParseNot(depth + 1)
+			return .Ok(.Unary(.Not, box inner))
+		}
+		self.ParseComparison(depth + 1)
+	}
+
+	internal fun ParseComparison(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseAdd(depth + 1)
+		for true {
+			let tk = self.Peek().kind
+			if tk == .Eq {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Eq, box left, box r)
+			} else if tk == .Neq {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Neq, box left, box r)
+			} else if tk == .Lt {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Lt, box left, box r)
+			} else if tk == .Le {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Le, box left, box r)
+			} else if tk == .Gt {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Gt, box left, box r)
+			} else if tk == .Ge {
+				_ = self.Next()
+				let r = try self.ParseAdd(depth + 1)
+				left = .Binary(.Ge, box left, box r)
+			} else if self.EatKw("IS") {
+				let neg = self.EatKw("NOT")
+				try self.ExpectKw("NULL")
+				left = .IsNull(box left, neg)
+			} else if self.IsKw("NOT") &&
+					(self.PeekAt(1).upper == "IN" || self.PeekAt(1).upper == "BETWEEN" || self.PeekAt(1).upper == "LIKE") {
+				_ = self.Next()
+				if self.EatKw("IN") {
+					left = try self.ParseInClause(left, true, depth + 1)
+				} else if self.EatKw("BETWEEN") {
+					let lo = try self.ParseAdd(depth + 1)
+					try self.ExpectKw("AND")
+					let hi = try self.ParseAdd(depth + 1)
+					left = .Between(box left, box lo, box hi, true)
+				} else {
+					_ = self.EatKw("LIKE")
+					let pat = try self.ParseAdd(depth + 1)
+					left = .Unary(.Not, box Expr.Binary(.Like, box left, box pat))
+				}
+			} else if self.EatKw("IN") {
+				left = try self.ParseInClause(left, false, depth + 1)
+			} else if self.EatKw("BETWEEN") {
+				let lo = try self.ParseAdd(depth + 1)
+				try self.ExpectKw("AND")
+				let hi = try self.ParseAdd(depth + 1)
+				left = .Between(box left, box lo, box hi, false)
+			} else if self.EatKw("LIKE") {
+				let pat = try self.ParseAdd(depth + 1)
+				left = .Binary(.Like, box left, box pat)
+			} else {
+				break
+			}
+		}
+		.Ok(left)
+	}
+
+	internal fun ParseInClause(var self, lhs: Expr, negated: Bool, depth: I64) -> Expr ! storage.DbError {
+		_ = try self.ExpectKind(.LParen, "'('")
+		if self.EatKw("SELECT") {
+			if self.subqueryDepth >= MAX_SUBQUERY_DEPTH {
+				return .Err(storage.DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+			}
+			self.subqueryDepth += 1
+			let sub = match self.ParseSelect() {
+				.Ok(s) => s
+				.Err(e) => {
+					self.subqueryDepth -= 1
+					return .Err(e)
+				}
+			}
+			self.subqueryDepth -= 1
+			_ = try self.ExpectKind(.RParen, "')'")
+			return .Ok(.InSubquery(box lhs, box sub, negated))
+		}
+		let items: List[Expr] = []
+		for true {
+			items.Push(try self.ParseExpr(depth + 1))
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		_ = try self.ExpectKind(.RParen, "')'")
+		.Ok(.InList(box lhs, items, negated))
+	}
+
+	internal fun ParseAdd(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseMul(depth + 1)
+		for true {
+			let tk = self.Peek().kind
+			if tk == .Plus {
+				_ = self.Next()
+				let r = try self.ParseMul(depth + 1)
+				left = .Binary(.Add, box left, box r)
+			} else if tk == .Minus {
+				_ = self.Next()
+				let r = try self.ParseMul(depth + 1)
+				left = .Binary(.Sub, box left, box r)
+			} else if tk == .Concat {
+				_ = self.Next()
+				let r = try self.ParseMul(depth + 1)
+				left = .Binary(.Concat, box left, box r)
+			} else {
+				break
+			}
+		}
+		.Ok(left)
+	}
+
+	internal fun ParseMul(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		var left = try self.ParseUnary(depth + 1)
+		for true {
+			let tk = self.Peek().kind
+			if tk == .Star {
+				_ = self.Next()
+				let r = try self.ParseUnary(depth + 1)
+				left = .Binary(.Mul, box left, box r)
+			} else if tk == .Slash {
+				_ = self.Next()
+				let r = try self.ParseUnary(depth + 1)
+				left = .Binary(.Div, box left, box r)
+			} else if tk == .Percent {
+				_ = self.Next()
+				let r = try self.ParseUnary(depth + 1)
+				left = .Binary(.Mod, box left, box r)
+			} else {
+				break
+			}
+		}
+		.Ok(left)
+	}
+
+	internal fun ParseUnary(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		if self.Peek().kind == .Minus {
+			_ = self.Next()
+			let inner = try self.ParseUnary(depth + 1)
+			return .Ok(.Unary(.Neg, box inner))
+		}
+		if self.Peek().kind == .Plus {
+			_ = self.Next()
+			return self.ParseUnary(depth + 1)
+		}
+		self.ParsePrimary(depth + 1)
+	}
+
+	internal fun ParsePrimary(var self, depth: I64) -> Expr ! storage.DbError {
+		try SqlParser.CheckDepth(depth)
+		let t = self.Peek()
+		if t.kind == .IntLit {
+			_ = self.Next()
+			let v = match I64.Parse(t.text) {
+				.Some(n) => n
+				.None => return .Err(storage.DbError.New(.Syntax, "integer literal out of range: " + t.text))
+			}
+			return .Ok(.Literal(.Int(v)))
+		}
+		if t.kind == .FloatLit {
+			_ = self.Next()
+			let v = match F64.Parse(t.text) {
+				.Some(f) => f
+				.None => return .Err(storage.DbError.New(.Syntax, "invalid float literal: " + t.text))
+			}
+			return .Ok(.Literal(.Float(v)))
+		}
+		if t.kind == .StrLit {
+			_ = self.Next()
+			return .Ok(.Literal(.Text(t.text)))
+		}
+		if t.kind == .Param {
+			_ = self.Next()
+			let idx = match I64.Parse(t.text) {
+				.Some(n) => if n >= 1 && n <= 65535 {
+					n
+				} else {
+					return .Err(storage.DbError.New(.Syntax, "parameter index out of bounds: $" + t.text))
+				}
+				.None => return .Err(storage.DbError.New(.Syntax, "invalid parameter index: $" + t.text))
+			}
+			return .Ok(.Param(idx))
+		}
+		if t.kind == .LParen {
+			_ = self.Next()
+			if self.EatKw("SELECT") {
+				if self.subqueryDepth >= MAX_SUBQUERY_DEPTH {
+					return .Err(storage.DbError.New(.DepthExceeded, "subquery nesting depth exceeded MAX_SUBQUERY_DEPTH (8)"))
+				}
+				self.subqueryDepth += 1
+				let sub = match self.ParseSelect() {
+					.Ok(s) => s
+					.Err(e) => {
+						self.subqueryDepth -= 1
+						return .Err(e)
+					}
+				}
+				self.subqueryDepth -= 1
+				_ = try self.ExpectKind(.RParen, "')'")
+				return .Ok(.ScalarSubquery(box sub))
+			}
+			let inner = try self.ParseExpr(depth + 1)
+			_ = try self.ExpectKind(.RParen, "')'")
+			return .Ok(inner)
+		}
+		if t.kind == .Ident {
+			if t.upper == "NULL" {
+				_ = self.Next()
+				return .Ok(.Literal(.Null))
+			}
+			if t.upper == "TRUE" {
+				_ = self.Next()
+				return .Ok(.Literal(.Bool(true)))
+			}
+			if t.upper == "FALSE" {
+				_ = self.Next()
+				return .Ok(.Literal(.Bool(false)))
+			}
+			_ = self.Next()
+			if self.Peek().kind == .LParen {
+				_ = self.Next()
+				let args: List[Expr] = []
+				var isDistinct = false
+				if self.Peek().kind != .RParen {
+					if self.Peek().kind == .Star {
+						_ = self.Next()
+						args.Push(.Star(""))
+					} else {
+						isDistinct = self.EatKw("DISTINCT")
+						for true {
+							args.Push(try self.ParseExpr(depth + 1))
+							if self.Peek().kind == .Comma {
+								_ = self.Next()
+							} else {
+								break
+							}
+						}
+					}
+				}
+				_ = try self.ExpectKind(.RParen, "')'")
+				return .Ok(.FuncCall(t.upper, isDistinct, args))
+			}
+			if self.Peek().kind == .Dot {
+				_ = self.Next()
+				let col = try self.ExpectIdent()
+				return .Ok(.Column(t.text, col))
+			}
+			return .Ok(.Column("", t.text))
+		}
+		.Err(storage.DbError.New(.Syntax, "unexpected token in expression: '" + t.text + "'"))
+	}
+}

@@ -1,0 +1,318 @@
+//! Row integrity constraints (`NOT NULL`, `UNIQUE`, unique indexes) and foreign-key enforcement.
+
+import lindb.storage
+import std.strings
+
+def Database {
+	internal fun ValidateRowConstraintsLocked(
+		self,
+		tbl: storage.TableSchema,
+		row: List[storage.SqlValue],
+		excludePkHex: String,
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
+		let st = self.inner
+		let tlo = ToAsciiLowerFast(tbl.name)
+		var ci: I64 = 0
+		for ci < tbl.columns.Len() {
+			let col = tbl.columns[ci]
+			if col.notNull && row[ci].IsNull() {
+				return .Err(storage.DbError.WithState(
+					.Constraint,
+					"23502",
+					"null value in column \"" + col.name + "\" violates NOT NULL constraint",
+				))
+			}
+			ci += 1
+		}
+		var needsScan = false
+		var uci: I64 = 0
+		for uci < tbl.columns.Len() {
+			if tbl.columns[uci].unique && !tbl.columns[uci].primaryKey && !row[uci].IsNull() {
+				needsScan = true
+				break
+			}
+			uci += 1
+		}
+		if !needsScan && (*st).indexes.Len() > 0 {
+			let iks = (*st).indexes.Keys()
+			var ii: I64 = 0
+			for ii < iks.Len() {
+				if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+					if idx.tableName.ToAsciiLower() == tlo && idx.unique {
+						let vals = ExtractIndexTuple(idx.EffectiveColIndices(), row)
+						if vals.Len() > 0 && AllValuesNonNull(vals) {
+							needsScan = true
+							break
+						}
+					}
+				}
+				ii += 1
+			}
+		}
+		if needsScan {
+			let existing = try self.ScanTableVisibleLocked(tbl, ScanPlan.Seq(tbl.rootPageId), txPtr)
+			var ei: I64 = 0
+			for ei < existing.Len() {
+				let exPkHex = storage.BytesToHexKey(existing[ei].0.AsSlice())
+				if exPkHex != excludePkHex {
+					let exRow = existing[ei].1
+					var c: I64 = 0
+					for c < tbl.columns.Len() {
+						if tbl.columns[c].unique && !tbl.columns[c].primaryKey && !row[c].IsNull() {
+							if storage.CompareSqlValues(exRow[c], row[c]) == 0 {
+								return .Err(storage.DbError.WithState(
+									.Constraint,
+									"23505",
+									"duplicate key value violates unique constraint on \"" + tbl.columns[c].name + "\"",
+								))
+							}
+						}
+						c += 1
+					}
+					let iks = (*st).indexes.Keys()
+					var ii: I64 = 0
+					for ii < iks.Len() {
+						if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+							if idx.tableName.ToAsciiLower() == tlo && idx.unique {
+								let cIdxs = idx.EffectiveColIndices()
+								let newVals = ExtractIndexTuple(cIdxs, row)
+								let exVals = ExtractIndexTuple(cIdxs, exRow)
+								if newVals.Len() == cIdxs.Len() &&
+										exVals.Len() == cIdxs.Len() && AllValuesNonNull(newVals) &&
+										AllValuesNonNull(exVals) {
+									var allEq = true
+									var k: I64 = 0
+									for k < cIdxs.Len() {
+										if storage.CompareSqlValues(exVals[k], newVals[k]) != 0 {
+											allEq = false
+											break
+										}
+										k += 1
+									}
+									if allEq {
+										return .Err(storage.DbError.WithState(
+											.Constraint,
+											"23505",
+											"duplicate key value violates unique index \"" + idx.name + "\"",
+										))
+									}
+								}
+							}
+						}
+						ii += 1
+					}
+				}
+				ei += 1
+			}
+		}
+		try self.ValidateForeignKeysForRowLocked(tbl, row, txPtr)
+		.Ok(.())
+	}
+
+	internal fun ValidateForeignKeysForRowLocked(
+		self,
+		tbl: storage.TableSchema,
+		row: List[storage.SqlValue],
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
+		if tbl.foreignKeys.Len() == 0 {
+			return .Ok(.())
+		}
+		let st = self.inner
+		var fi: I64 = 0
+		for fi < tbl.foreignKeys.Len() {
+			let fk = tbl.foreignKeys[fi]
+			let cIdx = tbl.FindColumn(fk.columnName)
+			if cIdx >= 0 && cIdx < row.Len() && !row[cIdx].IsNull() {
+				let parentLo = ToAsciiLowerFast(fk.refTable)
+				let parentTbl = match (*st).tables.Get(parentLo) {
+					.Some(pt) => pt
+					.None => return .Err(storage.DbError.WithState(
+						.Constraint,
+						"23503",
+						"foreign key violation: parent table \"" + fk.refTable + "\" not found",
+					))
+				}
+				let pIdx = parentTbl.FindColumn(fk.refColumn)
+				if pIdx < 0 {
+					return .Err(storage.DbError.WithState(
+						.Constraint,
+						"23503",
+						"foreign key violation: parent column \"" + fk.refColumn + "\" not found",
+					))
+				}
+				let targetVal = try storage.CoerceValueToType(row[cIdx], parentTbl.columns[pIdx].sqlType)
+				var found = false
+				// O(log N) B+Tree PK lookup when referencing parent's PRIMARY KEY (common case!).
+				if pIdx == parentTbl.pkIndex {
+					let pkBytes = storage.EncodeOrderKey(targetVal)
+					let pkHex = storage.BytesToHexKey(pkBytes.AsSlice())
+					if let .Some(_) = try self.ResolveVisibleRowForKeyLocked(parentLo, parentTbl, pkBytes.AsSlice(), pkHex, txPtr) {
+						found = true
+					}
+				} else {
+					let parentRows = try self.ScanTableVisibleLocked(parentTbl, ScanPlan.Seq(parentTbl.rootPageId), txPtr)
+					var pi: I64 = 0
+					for pi < parentRows.Len() {
+						if pIdx < parentRows[pi].1.Len() && !parentRows[pi].1[pIdx].IsNull() &&
+								storage.CompareSqlValues(parentRows[pi].1[pIdx], targetVal) == 0 {
+							found = true
+							break
+						}
+						pi += 1
+					}
+				}
+				if !found {
+					return .Err(storage.DbError.WithState(.Constraint, "23503", "insert or update on table \"" + tbl.name +
+						#"" violates foreign key constraint ""# + fk.name + #"" referencing ""# +
+						fk.refTable + "(" + fk.refColumn + ")\""))
+				}
+			}
+			fi += 1
+		}
+		.Ok(.())
+	}
+
+	internal fun CheckParentUpdateForeignKeysLocked(
+		self,
+		parentTbl: storage.TableSchema,
+		oldRow: List[storage.SqlValue],
+		newRow: List[storage.SqlValue],
+		txPtr: ^storage.TxState,
+	) -> Unit ! storage.DbError {
+		let st = self.inner
+		let parentLo = ToAsciiLowerFast(parentTbl.name)
+		let tKeys = (*st).tables.Keys()
+		var ti: I64 = 0
+		for ti < tKeys.Len() {
+			if let .Some(childTbl) = (*st).tables.Get(tKeys[ti]) {
+				var fi: I64 = 0
+				for fi < childTbl.foreignKeys.Len() {
+					let fk = childTbl.foreignKeys[fi]
+					if storage.AsciiEqIgnoreCase(fk.refTable, parentLo) {
+						let pIdx = parentTbl.FindColumn(fk.refColumn)
+						let cIdx = childTbl.FindColumn(fk.columnName)
+						if pIdx >= 0 && cIdx >= 0 &&
+								storage.CompareSqlValues(oldRow[pIdx], newRow[pIdx]) != 0 &&
+								!oldRow[pIdx].IsNull() {
+							let childRows = try self.ScanTableVisibleLocked(
+								childTbl,
+								ScanPlan.Seq(childTbl.rootPageId),
+								txPtr,
+							)
+							var cri: I64 = 0
+							for cri < childRows.Len() {
+								if cIdx < childRows[cri].1.Len() &&
+										!childRows[cri].1[cIdx].IsNull() &&
+										storage.CompareSqlValues(childRows[cri].1[cIdx], oldRow[pIdx]) == 0 {
+									return .Err(storage.DbError.WithState(
+										.Constraint,
+										"23503",
+										"update on table \"" + parentTbl.name +
+											#"" violates foreign key constraint ""# + fk.name +
+											#"" on table ""# + childTbl.name + "\"",
+									))
+								}
+								cri += 1
+							}
+						}
+					}
+					fi += 1
+				}
+			}
+			ti += 1
+		}
+		.Ok(.())
+	}
+
+	internal fun EnforceParentDeleteForeignKeysLocked(
+		self,
+		parentTbl: storage.TableSchema,
+		oldRow: List[storage.SqlValue],
+		txPtr: ^storage.TxState,
+		depth: I64,
+	) -> Unit ! storage.DbError {
+		if depth > MAX_FK_CASCADE_DEPTH {
+			return .Err(storage.DbError.New(.DepthExceeded, "foreign key ON DELETE CASCADE depth exceeded (16)"))
+		}
+		let st = self.inner
+		let parentLo = ToAsciiLowerFast(parentTbl.name)
+		let tKeys = (*st).tables.Keys()
+		var ti: I64 = 0
+		for ti < tKeys.Len() {
+			if let .Some(childTbl) = (*st).tables.Get(tKeys[ti]) {
+				let childLo = ToAsciiLowerFast(childTbl.name)
+				var fi: I64 = 0
+				for fi < childTbl.foreignKeys.Len() {
+					let fk = childTbl.foreignKeys[fi]
+					if storage.AsciiEqIgnoreCase(fk.refTable, parentLo) {
+						let pIdx = parentTbl.FindColumn(fk.refColumn)
+						let cIdx = childTbl.FindColumn(fk.columnName)
+						if pIdx >= 0 && cIdx >= 0 && !oldRow[pIdx].IsNull() {
+							let childRows = try self.ScanTableVisibleLocked(
+								childTbl,
+								ScanPlan.Seq(childTbl.rootPageId),
+								txPtr,
+							)
+							var cri: I64 = 0
+							for cri < childRows.Len() {
+								let cPk = childRows[cri].0
+								let cRow = childRows[cri].1
+								if cIdx < cRow.Len() && !cRow[cIdx].IsNull() &&
+										storage.CompareSqlValues(cRow[cIdx], oldRow[pIdx]) == 0 {
+									let cPkHex = storage.BytesToHexKey(cPk.AsSlice())
+									match fk.onDelete {
+										.Restrict => {
+											return .Err(storage.DbError.WithState(
+												.Constraint,
+												"23503",
+												"delete on table \"" + parentTbl.name +
+													#"" violates foreign key constraint ""# +
+													fk.name + #"" on table ""# + childTbl.name + "\"",
+											))
+										}
+										.Cascade => {
+											try self.CheckWriteConflictLocked(childLo, cPkHex, txPtr)
+											Database.StageWrite(txPtr, storage.StagedWrite{
+												tableName: childLo
+												pkHex: cPkHex
+												pkBytes: cPk
+												kind: .Delete
+											})
+											try self.EnforceParentDeleteForeignKeysLocked(childTbl, cRow, txPtr, depth + 1)
+										}
+										.SetNull => {
+											if childTbl.columns[cIdx].notNull || cIdx == childTbl.pkIndex {
+												return .Err(storage.DbError.WithState(
+													.Constraint,
+													"23502",
+													"ON DELETE SET NULL failed: column \"" +
+														childTbl.columns[cIdx].name + "\" is NOT NULL",
+												))
+											}
+											try self.CheckWriteConflictLocked(childLo, cPkHex, txPtr)
+											let updatedChild = storage.CloneRow(cRow)
+											updatedChild[cIdx] = .Null
+											try self.ValidateRowConstraintsLocked(childTbl, updatedChild, cPkHex, txPtr)
+											Database.StageWrite(txPtr, storage.StagedWrite{
+												tableName: childLo
+												pkHex: cPkHex
+												pkBytes: cPk
+												kind: .Put(updatedChild)
+											})
+										}
+									}
+								}
+								cri += 1
+							}
+						}
+					}
+					fi += 1
+				}
+			}
+			ti += 1
+		}
+		.Ok(.())
+	}
+}

@@ -1,0 +1,233 @@
+//! MVCC snapshot-visible table & index scan operators over B+Tree, MVCC history, and staged writes.
+
+import lindb.storage
+import std.strings
+
+def Database {
+	internal fun ResolveVisibleRowForKeyLocked(
+		self,
+		tableLower: String,
+		tbl: storage.TableSchema,
+		pkKey: Slice[U8],
+		pkHex: String,
+		txPtr: ^storage.TxState,
+	) -> ?List[storage.SqlValue] ! storage.DbError {
+		let st = self.inner
+		let rk = MakeRowKey(tableLower, pkHex)
+		if let .Some(staged) = (*txPtr).writeMap.Get(rk) {
+			return match staged.kind {
+				.Put(vals) => .Ok(.Some(vals))
+				.Delete => .Ok(.None)
+			}
+		}
+		let snap = (*txPtr).snapshot
+		if let .Some(vr) = try (*st).storage.GetVersionedRow(tbl.rootPageId, pkKey) {
+			if snap.IsVersionVisible(vr, (*st).committedTxs) {
+				return .Ok(.Some(vr.values))
+			}
+		}
+		if (*st).mvccHistory.Len() > 0 {
+			if let .Some(hist) = (*st).mvccHistory.Get(rk) {
+				var hi = hist.Len() - 1
+				for hi >= 0 {
+					if snap.IsVersionVisible(hist[hi], (*st).committedTxs) {
+						return .Ok(.Some(hist[hi].values))
+					}
+					hi -= 1
+				}
+			}
+		}
+		.Ok(.None)
+	}
+
+	internal fun ScanTableVisibleLocked(
+		self,
+		tbl: storage.TableSchema,
+		plan: ScanPlan,
+		txPtr: ^storage.TxState,
+	) -> List[struct(List[U8], List[storage.SqlValue])] ! storage.DbError {
+		let st = self.inner
+		let snap = (*txPtr).snapshot
+		let out: List[struct(List[U8], List[storage.SqlValue])] = []
+
+		if plan.isIndex && (*st).mvccHistory.Len() == 0 && (*txPtr).writes.Len() == 0 {
+			if plan.isPrimary {
+				if let .Some(eqv) = plan.eqVal {
+					let k = storage.EncodeOrderKey(eqv)
+					if let .Some(vr) = try (*st).storage.GetVersionedRow(tbl.rootPageId, k.AsSlice()) {
+						if snap.IsVersionVisible(vr, (*st).committedTxs) {
+							out.Push(.(k, vr.values))
+						}
+					}
+					return .Ok(out)
+				}
+				let sk: ?List[U8] = match plan.lowVal {
+					.Some(v) => .Some(storage.EncodeOrderKey(v))
+					.None => .None
+				}
+				let ek: ?List[U8] = match plan.highVal {
+					.Some(v) => .Some(storage.EncodeOrderKey(v))
+					.None => .None
+				}
+				let pairs = try (*st).storage.RangeScan(tbl.rootPageId, sk, plan.lowInc, ek, plan.highInc)
+				var i: I64 = 0
+				for i < pairs.Len() {
+					let vr = try storage.DecodeVersionedRow(pairs[i].value.AsSlice())
+					if snap.IsVersionVisible(vr, (*st).committedTxs) {
+						out.Push(.(pairs[i].key, vr.values))
+					}
+					i += 1
+				}
+				return .Ok(out)
+			}
+
+			let tlo = ToAsciiLowerFast(tbl.name)
+			let seenPk: Map[String, Bool] = [:]
+			var sk: ?List[U8] = .None
+			var sInc = true
+			var ek: ?List[U8] = .None
+			var eInc = false
+			if plan.prefixVals.Len() > 0 {
+				let basePref = storage.EncodeCompositeOrderKey(plan.prefixVals)
+				if let .Some(lv) = plan.lowVal {
+					let startBuf = List[U8].WithCapacity(basePref.Len() + 16)
+					startBuf.AppendSlice(basePref.AsSlice())
+					let tail = if plan.lowInc {
+						storage.EncodeOrderKey(lv)
+					} else {
+						storage.EncodeOrderKeyPrefixEnd(lv)
+					}
+					startBuf.AppendSlice(tail.AsSlice())
+					sk = .Some(startBuf)
+				} else {
+					sk = .Some(basePref)
+				}
+				sInc = true
+				if let .Some(hv) = plan.highVal {
+					let endBuf = List[U8].WithCapacity(basePref.Len() + 16)
+					endBuf.AppendSlice(basePref.AsSlice())
+					let tail = if plan.highInc {
+						storage.EncodeOrderKeyPrefixEnd(hv)
+					} else {
+						storage.EncodeOrderKey(hv)
+					}
+					endBuf.AppendSlice(tail.AsSlice())
+					ek = .Some(endBuf)
+				} else {
+					ek = .Some(storage.EncodeBytesPrefixEnd(basePref.AsSlice()))
+				}
+				eInc = false
+			} else if let .Some(eqv) = plan.eqVal {
+				sk = .Some(storage.EncodeOrderKey(eqv))
+				sInc = true
+				ek = .Some(storage.EncodeOrderKeyPrefixEnd(eqv))
+				eInc = false
+			} else {
+				if let .Some(lv) = plan.lowVal {
+					sk = .Some(if plan.lowInc {
+						storage.EncodeOrderKey(lv)
+					} else {
+						storage.EncodeOrderKeyPrefixEnd(lv)
+					})
+					sInc = true
+				}
+				if let .Some(hv) = plan.highVal {
+					ek = .Some(if plan.highInc {
+						storage.EncodeOrderKeyPrefixEnd(hv)
+					} else {
+						storage.EncodeOrderKey(hv)
+					})
+					eInc = false
+				}
+			}
+			let idxPairs = try (*st).storage.RangeScan(plan.indexRootPageId, sk, sInc, ek, eInc)
+			var i: I64 = 0
+			for i < idxPairs.Len() {
+				let pkBytes = idxPairs[i].value
+				let pkHex = storage.BytesToHexKey(pkBytes.AsSlice())
+				if !seenPk.Has(pkHex) {
+					seenPk.Set(pkHex, true)
+					if let .Some(row) = try self.ResolveVisibleRowForKeyLocked(tlo, tbl, pkBytes.AsSlice(), pkHex, txPtr) {
+						out.Push(.(pkBytes, row))
+					}
+				}
+				i += 1
+			}
+			return .Ok(out)
+		}
+
+		// Full B+Tree leaf scan + MVCC history + staged transaction writes overlay.
+		let tlo = ToAsciiLowerFast(tbl.name)
+		let seenPk: Map[String, Bool] = [:]
+		let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
+		var i: I64 = 0
+		for i < pairs.Len() {
+			let pkHex = storage.BytesToHexKey(pairs[i].key.AsSlice())
+			seenPk.Set(pkHex, true)
+			let rk = MakeRowKey(tlo, pkHex)
+			if let .Some(staged) = (*txPtr).writeMap.Get(rk) {
+				match staged.kind {
+					.Put(vals) => out.Push(.(pairs[i].key, vals))
+					.Delete => {}
+				}
+				i += 1
+				continue
+			}
+			let vr = try storage.DecodeVersionedRow(pairs[i].value.AsSlice())
+			if snap.IsVersionVisible(vr, (*st).committedTxs) {
+				out.Push(.(pairs[i].key, vr.values))
+			} else if let .Some(hist) = (*st).mvccHistory.Get(rk) {
+				var hi = hist.Len() - 1
+				for hi >= 0 {
+					if snap.IsVersionVisible(hist[hi], (*st).committedTxs) {
+						out.Push(.(pairs[i].key, hist[hi].values))
+						break
+					}
+					hi -= 1
+				}
+			}
+			i += 1
+		}
+
+		if (*st).mvccHistory.Len() > 0 {
+			let prefix = tlo + "\0"
+			let hKeys = (*st).mvccHistory.Keys()
+			var hk: I64 = 0
+			for hk < hKeys.Len() {
+				let rk = hKeys[hk]
+				if rk.StartsWith(prefix) {
+					let pkHex = rk.Slice(prefix.Len(), rk.Len())
+					if !seenPk.Has(pkHex) {
+						seenPk.Set(pkHex, true)
+						if let .Some(hist) = (*st).mvccHistory.Get(rk) {
+							var hi = hist.Len() - 1
+							for hi >= 0 {
+								if snap.IsVersionVisible(hist[hi], (*st).committedTxs) {
+									let pkBytes = ExtractPkKey(tbl, hist[hi].values)
+									out.Push(.(pkBytes, hist[hi].values))
+									break
+								}
+								hi -= 1
+							}
+						}
+					}
+				}
+				hk += 1
+			}
+		}
+
+		var wi: I64 = 0
+		for wi < (*txPtr).writes.Len() {
+			let w = (*txPtr).writes[wi]
+			if w.tableName == tlo && !seenPk.Has(w.pkHex) {
+				seenPk.Set(w.pkHex, true)
+				match w.kind {
+					.Put(vals) => out.Push(.(w.pkBytes, vals))
+					.Delete => {}
+				}
+			}
+			wi += 1
+		}
+		.Ok(out)
+	}
+}

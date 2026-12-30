@@ -1,0 +1,265 @@
+//! Storage crash-recovery & B+Tree torture tests: multi-offset WAL truncation & bit-flip
+//! fail-closed recovery, plus skewed cell-size byte-weighted B+Tree splits.
+
+@file:When(BuildTarget.IS_TEST)
+
+import storage_eng
+import std.fs
+import std.strings
+import std.testing
+
+@When(BuildTarget.HAS_FS)
+@Test
+pub fun TestV032WalMultiOffsetTruncationAndBitFlipCrashRecovery(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/torture.lindb"
+	let walPath = dbPath + ".wal"
+
+	// 1. Initialize schema + secondary index + keyless table, checkpoint, then capture STALE `.lindb`!
+	let db0 = t.AssertOk(Database.OpenFile(dbPath))
+	_ = t.AssertOk(db0.Exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, balance BIGINT NOT NULL)"))
+	_ = t.AssertOk(db0.Exec("CREATE INDEX idx_acc_owner ON accounts (owner)"))
+	_ = t.AssertOk(db0.Exec("CREATE TABLE audit_log (msg TEXT NOT NULL)"))
+	t.Assert(db0.Checkpoint().IsOk())
+	let staleDbBytes = t.AssertOk(fs.ReadBytes(dbPath))
+
+	// 2. Commit multiple transactions (INSERT / UPDATE / DELETE) AFTER the stale `.lindb` snapshot!
+	// T1: INSERT 5 rows + 2 keyless audit_log rows
+	let tx1 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx1.Exec("INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 200), (3, 'carol', 300), (4, 'dave', 400), (5, 'alice', 500)"))
+	_ = t.AssertOk(tx1.Exec("INSERT INTO audit_log VALUES ('init-1'), ('init-2')"))
+	t.Assert(tx1.Commit().IsOk())
+
+	// T2: UPDATE rows 1 and 2
+	let tx2 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx2.Exec("UPDATE accounts SET balance = 175 WHERE id = 1"))
+	_ = t.AssertOk(tx2.Exec("UPDATE accounts SET owner = 'bobby', balance = 250 WHERE id = 2"))
+	t.Assert(tx2.Commit().IsOk())
+
+	// T3: DELETE row 3
+	let tx3 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx3.Exec("DELETE FROM accounts WHERE id = 3"))
+	t.Assert(tx3.Commit().IsOk())
+
+	// T4: INSERT row 6
+	let tx4 = t.AssertOk(db0.BeginTx())
+	_ = t.AssertOk(tx4.Exec("INSERT INTO accounts VALUES (6, 'erin', 600)"))
+	t.Assert(tx4.Commit().IsOk())
+
+	// Capture committed WAL right after T4 commit, then close DB.
+	let committedWal = t.AssertOk(fs.ReadBytes(walPath))
+	let committedRec = t.AssertOk(storage_eng.RecoverWalBytes(committedWal.AsSlice(), MAX_WAL_RECORD_BYTES))
+	t.Assert(committedRec.corruptOffset < 0 && !committedRec.truncatedTail, "baseline committed WAL must be clean")
+	t.Assert(committedRec.records.Len() >= 10, "expected >= 10 WAL records across T1..T4")
+	_ = db0.Close()
+
+	// 3. Construct synthetic trailing uncommitted transaction T5 (TxBegin + RowPut ghost + RowDel id=1 + TxCommit)
+	// recording exact byte offsets for every frame!
+	let fullWal = List[U8].WithCapacity(committedWal.Len() + 512)
+	fullWal.AppendSlice(committedWal.AsSlice())
+
+	let t5TxId: I64 = 99_999
+	var lsn: U64 = committedRec.lastLsn + 1u64
+	let t5BeginOff = fullWal.Len()
+	let pBegin = t.AssertOk(EncodeWalAction(.TxBegin(t5TxId)))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	lsn += 1u64
+
+	let t5PutOff = fullWal.Len()
+	let ghostVr = t.AssertOk(EncodeVersionedRow(VersionedRow{
+		xmin: t5TxId
+		xmax: 0
+		values: [.Int(999), .Text("ghost"), .Int(999_999)]
+	}))
+	let pPut = t.AssertOk(EncodeWalAction(.RowPut(t5TxId, "accounts", EncodeOrderKey(.Int(999)), ghostVr)))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	lsn += 1u64
+
+	let t5DelOff = fullWal.Len()
+	let pDel = t.AssertOk(EncodeWalAction(.RowDel(t5TxId, "accounts", EncodeOrderKey(.Int(1)))))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pDel.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	lsn += 1u64
+
+	let t5CommitOff = fullWal.Len()
+	let pCommit = t.AssertOk(EncodeWalAction(.TxCommit(t5TxId)))
+	t.Assert(storage_eng.EncodeWalFrameInto(fullWal, lsn, pCommit.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	let t5EndOff = fullWal.Len()
+
+	// Helper closure validating that ALL T1..T4 committed rows survived and T5 was completely rolled back!
+	let verifyCommittedState = (label: String, expectTruncated: Bool) => {
+		let recDb = match Database.OpenFile(dbPath) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail(label + ": OpenFile failed: " + e.ToString())
+				return
+			}
+		}
+		let st = recDb.RecoveryStats()
+		if expectTruncated {
+			t.Assert(st.1, label + ": expected truncatedTail == true")
+		}
+		let res = t.AssertOk(recDb.Query("SELECT id, owner, balance FROM accounts ORDER BY id ASC"))
+		t.Equal(res.rows.Len(), 5, label + ": expected 5 surviving committed rows (1,2,4,5,6)")
+		t.Equal(res.rows[0][0].ToDisplay(), "1", label)
+		t.Equal(res.rows[0][1].ToDisplay(), "alice", label)
+		t.Equal(res.rows[0][2].ToDisplay(), "175", label + ": alice updated balance")
+		t.Equal(res.rows[1][0].ToDisplay(), "2", label)
+		t.Equal(res.rows[1][1].ToDisplay(), "bobby", label + ": bob updated owner")
+		t.Equal(res.rows[1][2].ToDisplay(), "250", label + ": bob updated balance")
+		t.Equal(res.rows[2][0].ToDisplay(), "4", label)
+		t.Equal(res.rows[3][0].ToDisplay(), "5", label)
+		t.Equal(res.rows[4][0].ToDisplay(), "6", label)
+		t.Equal(res.rows[4][1].ToDisplay(), "erin", label)
+
+		// Secondary index must reflect updates & deletes cleanly.
+		let idxAlice = t.AssertOk(recDb.Query("SELECT id FROM accounts WHERE owner = 'alice' ORDER BY id ASC"))
+		t.Equal(idxAlice.rows.Len(), 2, label + ": secondary index alice count")
+		let idxBobOld = t.AssertOk(recDb.Query("SELECT id FROM accounts WHERE owner = 'bob'"))
+		t.Equal(idxBobOld.rows.Len(), 0, label + ": old secondary index entry removed")
+		let idxBobby = t.AssertOk(recDb.Query("SELECT id FROM accounts WHERE owner = 'bobby'"))
+		t.Equal(idxBobby.rows.Len(), 1, label + ": updated secondary index entry present")
+
+		// Keyless table must preserve recovered rows and advance nextRowId so new INSERT never overwrites!
+		_ = t.AssertOk(recDb.Exec("INSERT INTO audit_log VALUES ('post-recovery')"))
+		let logs = t.AssertOk(recDb.Query("SELECT msg FROM audit_log ORDER BY msg ASC"))
+		t.Equal(logs.rows.Len(), 3, label + ": keyless audit_log must have 3 rows (no rowid collision)")
+		_ = recDb.Close()
+	}
+
+	// Phase A: Multi-offset truncation across T5 (mid-header, mid-payload, exact uncommitted, torn TxCommit)!
+	let putMidPayload = t5PutOff + storage_eng.WAL_HEADER_LEN + (t5DelOff - t5PutOff - storage_eng.WAL_HEADER_LEN) / 2
+	let truncOffsets: List[I64] = [
+		t5BeginOff + 1, t5BeginOff + 4, t5BeginOff + 12, t5BeginOff + 19, t5BeginOff + 23, t5PutOff,
+		t5PutOff + 2, t5PutOff + 15, t5PutOff + 24, putMidPayload, t5DelOff - 1, t5CommitOff,
+		t5CommitOff + 6, t5CommitOff + 18, t5EndOff - 1,
+	]
+	var ti: I64 = 0
+	for ti < truncOffsets.Len() {
+		let cut = truncOffsets[ti]
+		let expectTrunc = cut != t5PutOff && cut != t5CommitOff
+		t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+		t.Assert(fs.WriteBytes(walPath, fullWal.AsSlice()[0..cut]).IsOk())
+		verifyCommittedState("trunc@" + cut.ToString(), expectTrunc)
+		ti += 1
+	}
+
+	// Phase B1: Single-byte bit-flip INSIDE torn-tail bytes (incomplete header & incomplete payload) ->
+	// must still cleanly truncate the torn tail and preserve ALL committed rows!
+	let tornHeaderBuf = List[U8].WithCapacity(t5PutOff + 10)
+	tornHeaderBuf.AppendSlice(fullWal.AsSlice()[0..t5PutOff + 10])
+	tornHeaderBuf[t5PutOff + 5] = tornHeaderBuf[t5PutOff + 5] ^ 0x40u8
+	t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, tornHeaderBuf.AsSlice()).IsOk())
+	verifyCommittedState("bitflip-torn-header", true)
+
+	let tornPayloadBuf = List[U8].WithCapacity(putMidPayload)
+	tornPayloadBuf.AppendSlice(fullWal.AsSlice()[0..putMidPayload])
+	tornPayloadBuf[putMidPayload - 1] = tornPayloadBuf[putMidPayload - 1] ^ 0x80u8
+	t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, tornPayloadBuf.AsSlice()).IsOk())
+	verifyCommittedState("bitflip-torn-payload", true)
+
+	// Phase B2: Single-byte bit-flip across full WAL frames (magic, LSN, payloadLen, CRC32C, mid-payload) ->
+	// MUST fail-closed with Corruption AND must NOT destructively truncate the WAL file on disk!
+	let flipOffsets: List[I64] = [0, 6, 13, 17, 22, t5PutOff + 1, t5PutOff + 18, t5PutOff + 25]
+	// frame 0 magic byte
+	// frame 0 LSN byte
+	// frame 0 payloadLen byte
+	// frame 0 CRC32C byte
+	// frame 0 payload byte
+	// tail frame magic byte
+	// tail frame CRC32C byte
+	// tail frame payload byte
+	var fi: I64 = 0
+	for fi < flipOffsets.Len() {
+		let fOff = flipOffsets[fi]
+		let corrupted = List[U8].WithCapacity(fullWal.Len())
+		corrupted.AppendSlice(fullWal.AsSlice())
+		corrupted[fOff] = corrupted[fOff] ^ 0x01u8
+		t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+		t.Assert(fs.WriteBytes(walPath, corrupted.AsSlice()).IsOk())
+
+		// 1st OpenFile MUST return Corruption.
+		match Database.OpenFile(dbPath) {
+			.Ok(d) => {
+				_ = d.Close()
+				t.Fail("bit-flip at offset " + fOff.ToString() + " must fail with Corruption")
+				return
+			}
+			.Err(e) => t.Assert(
+				e.kind == .Corruption,
+				"expected Corruption at flip@" + fOff.ToString() + ": " + e.ToString(),
+			)
+		}
+		// WAL file on disk MUST remain intact (not destructively truncated!) so a 2nd OpenFile ALSO fails!
+		let afterBytes = t.AssertOk(fs.ReadBytes(walPath))
+		t.Equal(afterBytes.Len(), corrupted.Len(), "WAL must not be destructively truncated on Corruption")
+		match Database.OpenFile(dbPath) {
+			.Ok(d) => {
+				_ = d.Close()
+				t.Fail("2nd OpenFile after bit-flip at offset " + fOff.ToString() + " must STILL fail with Corruption")
+				return
+			}
+			.Err(e) => t.Assert(e.kind == .Corruption, "2nd OpenFile must still report Corruption")
+		}
+		fi += 1
+	}
+}
+
+@Test
+pub fun TestV032BtreeSkewedCellSizeSplitTorture(t: ^testing.Test) {
+	let io = t.AssertOk(storage_eng.MemPageIo.New(DB_PAGE_SIZE))
+	let pool = t.AssertOk(storage_eng.PageCache.New(io, 64))
+	let tree = BTree[storage_eng.MemPageIo].New(pool)
+	var root = t.AssertOk(tree.CreateTree())
+
+	let bigSb = StringBuilder.WithCapacity(1760)
+	var bi: I64 = 0
+	for bi < 1750 {
+		bigSb.AppendByte(b'B')
+		bi += 1
+	}
+	let bigVal = bigSb.Build()
+
+	// Insert 30 tiny cells at keys 0..29, then 12 huge 1750B cells at keys 100..111, then interleaved!
+	// Count-based mid = len/2 would overflow right page (>4096B); byte-weighted split handles cleanly!
+	var i: I64 = 0
+	for i < 30 {
+		let k = EncodeOrderKey(.Int(i))
+		root = t.AssertOk(tree.Put(root, k.AsSlice(), ("s-" + i.ToString()).Bytes()))
+		i += 1
+	}
+	var j: I64 = 0
+	for j < 12 {
+		let k = EncodeOrderKey(.Int(100 + j))
+		root = t.AssertOk(tree.Put(root, k.AsSlice(), (bigVal + "-" + j.ToString()).Bytes()))
+		j += 1
+	}
+	var m: I64 = 0
+	for m < 20 {
+		let k = EncodeOrderKey(.Int(50 + m))
+		let v = if m % 3 == 0 {
+			bigVal + "-m" + m.ToString()
+		} else {
+			"tiny-" + m.ToString()
+		}
+		root = t.AssertOk(tree.Put(root, k.AsSlice(), v.Bytes()))
+		m += 1
+	}
+
+	// Verify every single inserted key!
+	i = 0
+	for i < 30 {
+		let got = t.AssertSome(t.AssertOk(tree.Get(root, EncodeOrderKey(.Int(i)).AsSlice())))
+		t.Equal(String.FromBytes(got.AsSlice()), "s-" + i.ToString())
+		i += 1
+	}
+	j = 0
+	for j < 12 {
+		let got = t.AssertSome(t.AssertOk(tree.Get(root, EncodeOrderKey(.Int(100 + j)).AsSlice())))
+		t.Equal(String.FromBytes(got.AsSlice()), bigVal + "-" + j.ToString())
+		j += 1
+	}
+	let all = t.AssertOk(tree.RangeScan(root, .None, true, .None, true))
+	t.Equal(all.Len(), 62, "total skewed cells in B+Tree")
+}

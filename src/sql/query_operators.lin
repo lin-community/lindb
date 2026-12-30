@@ -1,0 +1,350 @@
+//! SELECT query execution operators: HashAggregate, Projection, Distinct, HeapSort, Limit/Offset.
+
+import lindb.storage
+import std.strings
+
+// --- In-Place HeapSort for ORDER BY (O(N log N) worst-case, zero recursion stack risk) ---
+
+fun CompareOrderKeys(a: List[storage.SqlValue], b: List[storage.SqlValue], orderBy: List[OrderByItem]) -> I64 {
+	var i: I64 = 0
+	for i < orderBy.Len() {
+		let cmp = storage.CompareSqlValues(a[i], b[i])
+		if cmp != 0 {
+			return if orderBy[i].desc { -cmp } else { cmp }
+		}
+		i += 1
+	}
+	0
+}
+
+fun SiftDownRows(
+	rows: List[List[storage.SqlValue]],
+	keys: List[List[storage.SqlValue]],
+	orderBy: List[OrderByItem],
+	start: I64,
+	end: I64,
+) {
+	var root = start
+	for root * 2 + 1 <= end {
+		let child = root * 2 + 1
+		var swapIdx = root
+		if CompareOrderKeys(keys[swapIdx], keys[child], orderBy) < 0 {
+			swapIdx = child
+		}
+		if child + 1 <= end && CompareOrderKeys(keys[swapIdx], keys[child + 1], orderBy) < 0 {
+			swapIdx = child + 1
+		}
+		if swapIdx == root {
+			return
+		}
+		let tr = rows[root]
+		rows[root] = rows[swapIdx]
+		rows[swapIdx] = tr
+		let tk = keys[root]
+		keys[root] = keys[swapIdx]
+		keys[swapIdx] = tk
+		root = swapIdx
+	}
+}
+
+fun SortRowsByKeys(rows: List[List[storage.SqlValue]], keys: List[List[storage.SqlValue]], orderBy: List[OrderByItem]) {
+	let n = rows.Len()
+	var start = (n - 2) / 2
+	for start >= 0 {
+		SiftDownRows(rows, keys, orderBy, start, n - 1)
+		start -= 1
+	}
+	var end = n - 1
+	for end > 0 {
+		let tr = rows[end]
+		rows[end] = rows[0]
+		rows[0] = tr
+		let tk = keys[end]
+		keys[end] = keys[0]
+		keys[0] = tk
+		end -= 1
+		SiftDownRows(rows, keys, orderBy, 0, end)
+	}
+}
+
+fun ExecuteAggregateOperator(
+	sel: SelectStmt,
+	filtered: List[RowScope],
+	params: List[storage.SqlValue],
+) -> struct(List[storage.ResultColumn], List[List[storage.SqlValue]], List[List[storage.SqlValue]]) ! storage.DbError {
+	let groupOrder: List[String] = []
+	let groupMap: Map[String, List[RowScope]] = [:]
+	if sel.groupBy.Len() == 0 {
+		groupOrder.Push("")
+		groupMap.Set("", filtered)
+	} else {
+		var fi: I64 = 0
+		for fi < filtered.Len() {
+			let gkBuf = List[U8].WithCapacity(32)
+			var gi: I64 = 0
+			for gi < sel.groupBy.Len() {
+				let gv = try EvalExpr(sel.groupBy[gi], .Some(filtered[fi]), params)
+				storage.EncodeOrderKeyInto(gkBuf, gv)
+				gi += 1
+			}
+			let gk = storage.BytesToHexKey(gkBuf.AsSlice())
+			if let .Some(bucket) = groupMap.Get(gk) {
+				bucket.Push(filtered[fi])
+			} else {
+				groupOrder.Push(gk)
+				groupMap.Set(gk, [filtered[fi]])
+			}
+			fi += 1
+		}
+	}
+
+	let resultCols = List[storage.ResultColumn].WithCapacity(sel.items.Len())
+	var ii: I64 = 0
+	for ii < sel.items.Len() {
+		resultCols.Push(storage.ResultColumn{
+			name: ExprDisplayName(sel.items[ii], ii)
+			sqlType: .Text
+			oid: storage.SqlType.Text.PgOid()
+		})
+		ii += 1
+	}
+
+	let outRows: List[List[storage.SqlValue]] = []
+	let sortKeysList: List[List[storage.SqlValue]] = []
+	var gi: I64 = 0
+	for gi < groupOrder.Len() {
+		if let .Some(gRows) = groupMap.Get(groupOrder[gi]) {
+			if let .Some(hav) = sel.havingExpr {
+				let hv = try EvalAggregateExpr(hav, gRows, params)
+				if hv.IsNull() || !ValueIsTruthy(hv) {
+					gi += 1
+					continue
+				}
+			}
+			let row = List[storage.SqlValue].WithCapacity(sel.items.Len())
+			var si: I64 = 0
+			for si < sel.items.Len() {
+				let v = try EvalAggregateExpr(sel.items[si].expr, gRows, params)
+				if outRows.Len() == 0 && !v.IsNull() {
+					let ty = v.SqlTypeOf()
+					resultCols[si] = storage.ResultColumn{ name: resultCols[si].name; sqlType: ty; oid: ty.PgOid() }
+				}
+				row.Push(v)
+				si += 1
+			}
+			let skeys = List[storage.SqlValue].WithCapacity(sel.orderBy.Len())
+			var oi: I64 = 0
+			for oi < sel.orderBy.Len() {
+				let obExpr = sel.orderBy[oi].expr
+				var resolvedAlias = false
+				match obExpr {
+					.Column(ta, cn) => {
+						if ta.Len() == 0 {
+							var ci: I64 = 0
+							for ci < resultCols.Len() {
+								if storage.AsciiEqIgnoreCase(resultCols[ci].name, cn) {
+									skeys.Push(row[ci].Clone())
+									resolvedAlias = true
+									break
+								}
+								ci += 1
+							}
+						}
+					}
+					_ => {}
+				}
+				if !resolvedAlias {
+					skeys.Push(try EvalAggregateExpr(obExpr, gRows, params))
+				}
+				oi += 1
+			}
+			outRows.Push(row)
+			sortKeysList.Push(skeys)
+		}
+		gi += 1
+	}
+	.Ok(.(resultCols, outRows, sortKeysList))
+}
+
+fun ExecuteProjectOperator(
+	sel: SelectStmt,
+	filtered: List[RowScope],
+	scopeAliases: List[String],
+	scopeCols: List[String],
+	scopeOrigCols: List[String],
+	scopeTypes: List[storage.SqlType],
+	params: List[storage.SqlValue],
+) -> struct(List[storage.ResultColumn], List[List[storage.SqlValue]], List[List[storage.SqlValue]]) ! storage.DbError {
+	let resultCols: List[storage.ResultColumn] = []
+	let expandedItems: List[SelectItem] = []
+	var ii: I64 = 0
+	for ii < sel.items.Len() {
+		match sel.items[ii].expr {
+			.Star(alias) => {
+				var sc: I64 = 0
+				for sc < scopeCols.Len() {
+					if alias.Len() == 0 || storage.AsciiEqIgnoreCase(scopeAliases[sc], alias) {
+						expandedItems.Push(SelectItem{
+							expr: .Column(scopeAliases[sc], scopeOrigCols[sc])
+							alias: scopeOrigCols[sc]
+						})
+						resultCols.Push(storage.ResultColumn{
+							name: scopeOrigCols[sc]
+							sqlType: scopeTypes[sc]
+							oid: scopeTypes[sc].PgOid()
+						})
+					}
+					sc += 1
+				}
+			}
+			_ => {
+				expandedItems.Push(sel.items[ii])
+				var ty = storage.SqlType.Text
+				match sel.items[ii].expr {
+					.Column(ta, cn) => {
+						var sc: I64 = 0
+						for sc < scopeCols.Len() {
+							if storage.AsciiEqIgnoreCase(scopeCols[sc], cn) &&
+									(ta.Len() == 0 || storage.AsciiEqIgnoreCase(scopeAliases[sc], ta)) {
+								ty = scopeTypes[sc]
+								break
+							}
+							sc += 1
+						}
+					}
+					_ => {}
+				}
+				resultCols.Push(storage.ResultColumn{
+					name: ExprDisplayName(sel.items[ii], ii)
+					sqlType: ty
+					oid: ty.PgOid()
+				})
+			}
+		}
+		ii += 1
+	}
+
+	let outRows = List[List[storage.SqlValue]].WithCapacity(filtered.Len())
+	let sortKeysList = List[List[storage.SqlValue]].WithCapacity(if sel.orderBy.Len() > 0 {
+		filtered.Len()
+	} else {
+		0
+	})
+	var fi: I64 = 0
+	for fi < filtered.Len() {
+		let sc = filtered[fi]
+		let row = List[storage.SqlValue].WithCapacity(expandedItems.Len())
+		var ei: I64 = 0
+		for ei < expandedItems.Len() {
+			let v = try EvalExpr(expandedItems[ei].expr, .Some(sc), params)
+			if outRows.Len() == 0 && !v.IsNull() && resultCols[ei].sqlType == .Text {
+				let ty = v.SqlTypeOf()
+				if ty != .Text {
+					resultCols[ei] = storage.ResultColumn{ name: resultCols[ei].name; sqlType: ty; oid: ty.PgOid() }
+				}
+			}
+			row.Push(v)
+			ei += 1
+		}
+		let skeys = List[storage.SqlValue].WithCapacity(sel.orderBy.Len())
+		var oi: I64 = 0
+		for oi < sel.orderBy.Len() {
+			let obExpr = sel.orderBy[oi].expr
+			var resolvedAlias = false
+			match obExpr {
+				.Column(ta, cn) => {
+					if ta.Len() == 0 {
+						var ci: I64 = 0
+						for ci < resultCols.Len() {
+							if storage.AsciiEqIgnoreCase(resultCols[ci].name, cn) {
+								skeys.Push(row[ci].Clone())
+								resolvedAlias = true
+								break
+							}
+							ci += 1
+						}
+					}
+				}
+				_ => {}
+			}
+			if !resolvedAlias {
+				skeys.Push(try EvalExpr(obExpr, .Some(sc), params))
+			}
+			oi += 1
+		}
+		outRows.Push(row)
+		sortKeysList.Push(skeys)
+		fi += 1
+	}
+	.Ok(.(resultCols, outRows, sortKeysList))
+}
+
+fun ApplyDistinctOperator(
+	outRows: List[List[storage.SqlValue]],
+	sortKeysList: List[List[storage.SqlValue]],
+) -> struct(List[List[storage.SqlValue]], List[List[storage.SqlValue]]) {
+	let dedupRows: List[List[storage.SqlValue]] = []
+	let dedupKeys: List[List[storage.SqlValue]] = []
+	let seen: Map[String, Bool] = [:]
+	var i: I64 = 0
+	for i < outRows.Len() {
+		let kb = List[U8].WithCapacity(32)
+		var c: I64 = 0
+		for c < outRows[i].Len() {
+			storage.EncodeOrderKeyInto(kb, outRows[i][c])
+			c += 1
+		}
+		let kh = storage.BytesToHexKey(kb.AsSlice())
+		if !seen.Has(kh) {
+			seen.Set(kh, true)
+			dedupRows.Push(outRows[i])
+			dedupKeys.Push(sortKeysList[i])
+		}
+		i += 1
+	}
+	.(dedupRows, dedupKeys)
+}
+
+fun ApplyLimitOffsetOperator(
+	outRows: List[List[storage.SqlValue]],
+	limitExpr: ?Expr,
+	offsetExpr: ?Expr,
+	params: List[storage.SqlValue],
+) -> List[List[storage.SqlValue]] ! storage.DbError {
+	var offsetVal: I64 = 0
+	if let .Some(oe) = offsetExpr {
+		let v = try EvalExpr(oe, .None, params)
+		match v.AsInt() {
+			.Some(n) => if n < 0 {
+				return .Err(storage.DbError.New(.Semantic, "OFFSET must not be negative"))
+			} else {
+				offsetVal = n
+			}
+			.None => return .Err(storage.DbError.New(.Semantic, "OFFSET must evaluate to integer"))
+		}
+	}
+	var limitVal: I64 = outRows.Len()
+	if let .Some(le) = limitExpr {
+		let v = try EvalExpr(le, .None, params)
+		match v.AsInt() {
+			.Some(n) => if n < 0 {
+				return .Err(storage.DbError.New(.Semantic, "LIMIT must not be negative"))
+			} else {
+				limitVal = n
+			}
+			.None => return .Err(storage.DbError.New(.Semantic, "LIMIT must evaluate to integer"))
+		}
+	}
+	if offsetVal == 0 && limitVal >= outRows.Len() {
+		return .Ok(outRows)
+	}
+	let sliced: List[List[storage.SqlValue]] = []
+	var idx = offsetVal
+	var taken: I64 = 0
+	for idx < outRows.Len() && taken < limitVal {
+		sliced.Push(outRows[idx])
+		idx += 1
+		taken += 1
+	}
+	.Ok(sliced)
+}

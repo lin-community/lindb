@@ -1,0 +1,481 @@
+//! `smart-socket` PG Wire v3 per-session state machine (startup, SCRAM auth, simple & extended queries).
+
+import lindb.sql
+import lindb.storage
+import core.atomic
+import smart_socket
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+struct SmartPgSessionState {
+	inStartup: ^atomic.Bool
+	authed: Bool
+	scramStep: I64
+	scram: ?ScramServer
+	backendPid: I32
+	connTraceparent: String
+	activeTx: ?sql.TxHandle
+	txFailed: Bool
+	skipUntilSync: Bool
+	stmts: Map[String, PreparedStmt]
+	portals: Map[String, BoundPortal]
+	pendingExt: List[U8]
+	pendingExtSegs: List[smart_socket.WriteSegment]
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def SmartPgSessionState {
+	fun Cleanup(var self) {
+		if let .Some(sc) = self.scram {
+			sc.Zeroize()
+			self.scram = .None
+		}
+		if let .Some(tx) = self.activeTx {
+			tx.Rollback()
+			self.activeTx = .None
+		}
+		self.txFailed = false
+		self.pendingExt.Clear()
+		self.pendingExtSegs.Clear()
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun FlushPendingExtBytesToSegs(st: ^SmartPgSessionState) {
+	if (*st).pendingExt.Len() > 0 {
+		let owned = List[U8].WithCapacity((*st).pendingExt.Len())
+		owned.AppendSlice((*st).pendingExt.AsSlice())
+		(*st).pendingExt.Clear()
+		(*st).pendingExtSegs.Push(.Owned(owned))
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun FlushPendingExt(session: smart_socket.Session, st: ^SmartPgSessionState) -> Bool {
+	FlushPendingExtBytesToSegs(st)
+	if (*st).pendingExtSegs.Len() == 0 {
+		return true
+	}
+	var segs = (*st).pendingExtSegs
+	(*st).pendingExtSegs = List[smart_socket.WriteSegment].WithCapacity(4)
+	WritePgSegments(session, var segs).IsOk()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun SendFatalAndClose(session: smart_socket.Session, pool: PgBufferPool, sqlState: String, msg: String) {
+	let buf = pool.Acquire(128)
+	WriteErrorResponse(buf, "FATAL", sqlState, msg)
+	_ = WritePooledAndRelease(session, pool, buf)
+	session.Close(false)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleSmartStartupPacket(
+	cfg: PgServerConfig,
+	hasTlsCfg: Bool,
+	pool: PgBufferPool,
+	statics: PgStaticFrames,
+	session: smart_socket.Session,
+	st: ^SmartPgSessionState,
+	code: I32,
+	payload: List[U8],
+) {
+	if code == PG_SSL_REQUEST_CODE {
+		if payload.Len() != 0 {
+			SendFatalAndClose(session, pool, "08P01", "invalid SSLRequest packet length")
+			return
+		}
+		if hasTlsCfg {
+			_ = session.WriteShared(statics.fatalSslActive)
+			session.Close(false)
+			return
+		}
+		_ = session.WriteShared(statics.sslNo)
+		return
+	}
+	if code == PG_CANCEL_REQUEST_CODE {
+		session.Close(false)
+		return
+	}
+	if code != PG_PROTOCOL_V3 {
+		SendFatalAndClose(session, pool, "0A000", "unsupported PostgreSQL protocol version")
+		return
+	}
+	var startupUser = ""
+	var p: I64 = 0
+	let end = payload.Len()
+	let sl = payload.AsSlice()
+	for p < end {
+		if sl[p] == 0u8 {
+			break
+		}
+		let kp = match ReadCStringChecked(sl, p, end) {
+			.Ok(pr) => pr
+			.Err(_) => {
+				session.Close(true)
+				return
+			}
+		}
+		let vp = match ReadCStringChecked(sl, kp.1, end) {
+			.Ok(pr) => pr
+			.Err(_) => {
+				session.Close(true)
+				return
+			}
+		}
+		if kp.0 == "user" {
+			startupUser = vp.0
+		} else if kp.0 == "traceparent" {
+			(*st).connTraceparent = vp.0
+		}
+		p = vp.1
+	}
+	(*(*st).inStartup).Store(false)
+
+	if cfg.trustMode {
+		(*st).authed = true
+		let out = pool.Acquire(256)
+		WriteAuthOk(out)
+		WriteStartupMetadata(out, (*st).backendPid)
+		if !WritePooledAndRelease(session, pool, out) {
+			session.Close(true)
+		}
+		return
+	}
+
+	let expectedUser = if cfg.user.Len() > 0 {
+		cfg.user
+	} else {
+		"postgres"
+	}
+	if startupUser != expectedUser {
+		SendFatalAndClose(session, pool, "28P01", "password authentication failed for user \"" + startupUser + "\"")
+		return
+	}
+	match ScramServer.New(expectedUser, cfg.password, SCRAM_DEFAULT_ITERATIONS) {
+		.Ok(sc) => {
+			(*st).scram = .Some(sc)
+			(*st).scramStep = 1
+			if !session.WriteShared(statics.authSasl).IsOk() {
+				session.Close(true)
+			}
+		}
+		.Err(e) => SendFatalAndClose(session, pool, e.sqlState, e.message)
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleSmartScramPacket(
+	pool: PgBufferPool,
+	session: smart_socket.Session,
+	st: ^SmartPgSessionState,
+	tag: U8,
+	payload: Slice[U8],
+) {
+	if tag != b'p' {
+		SendFatalAndClose(session, pool, "08P01", if (*st).scramStep == 1 {
+			"expected SASLInitialResponse"
+		} else {
+			"expected SASLResponse"
+		})
+		return
+	}
+	if (*st).scramStep == 1 {
+		let mechPair = match ReadCStringChecked(payload, 0, payload.Len()) {
+			.Ok(pr) => pr
+			.Err(_) => {
+				session.Close(true)
+				return
+			}
+		}
+		if mechPair.0 != "SCRAM-SHA-256" {
+			SendFatalAndClose(session, pool, "0A000", "unsupported SASL mechanism: " + mechPair.0)
+			return
+		}
+		let cFirstLen = match storage.ReadI32BEChecked(payload, mechPair.1) {
+			.Ok(v) => v as I64
+			.Err(_) => {
+				session.Close(true)
+				return
+			}
+		}
+		let cFirstStart = mechPair.1 + 4
+		if cFirstLen < 0 || payload.Len() - cFirstStart < cFirstLen {
+			SendFatalAndClose(session, pool, "08P01", "malformed SCRAM client-first-message")
+			return
+		}
+		let clientFirst = String.FromBytes(payload[cFirstStart..cFirstStart + cFirstLen])
+		match (*st).scram {
+			.Some(sc0) => {
+				var sc = sc0
+				let res = sc.ProcessClientFirst(clientFirst)
+				(*st).scram = .Some(sc)
+				match res {
+					.Ok(serverFirst) => {
+						(*st).scramStep = 2
+						let out = pool.Acquire(192)
+						WriteAuthSaslContinue(out, serverFirst)
+						if !WritePooledAndRelease(session, pool, out) {
+							session.Close(true)
+						}
+					}
+					.Err(e) => SendFatalAndClose(session, pool, e.sqlState, e.message)
+				}
+			}
+			.None => session.Close(true)
+		}
+		return
+	}
+
+	if (*st).scramStep == 2 {
+		let clientFinal = String.FromBytes(payload)
+		match (*st).scram {
+			.Some(sc) => {
+				let res = sc.ProcessClientFinal(clientFinal)
+				sc.Zeroize()
+				(*st).scram = .None
+				match res {
+					.Ok(serverFinal) => {
+						(*st).authed = true
+						(*st).scramStep = 3
+						let out = pool.Acquire(320)
+						WriteAuthSaslFinal(out, serverFinal)
+						WriteAuthOk(out)
+						WriteStartupMetadata(out, (*st).backendPid)
+						if !WritePooledAndRelease(session, pool, out) {
+							session.Close(true)
+						}
+					}
+					.Err(e) => SendFatalAndClose(session, pool, e.sqlState, e.message)
+				}
+			}
+			.None => session.Close(true)
+		}
+		return
+	}
+	session.Close(true)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleSmartSimpleQuery(
+	db: sql.Database,
+	statics: PgStaticFrames,
+	session: smart_socket.Session,
+	st: ^SmartPgSessionState,
+	payload: Slice[U8],
+) {
+	var segs = List[smart_socket.WriteSegment].WithCapacity(4)
+	let qPair = match ReadCStringChecked(payload, 0, payload.Len()) {
+		.Ok(pr) => pr
+		.Err(e) => {
+			let errBuf = List[U8].WithCapacity(128)
+			WriteErrorResponse(errBuf, "ERROR", e.sqlState, e.message)
+			segs.Push(.Owned(errBuf))
+			segs.Push(.Shared(statics.ReadyForStatus(CurrentTxStatusByte((*st).activeTx, (*st).txFailed))))
+			_ = WritePgSegments(session, var segs)
+			return
+		}
+	}
+	let parts = sql.SplitSqlStatements(qPair.0)
+	if parts.Len() == 0 {
+		segs.Push(.Shared(statics.emptyQuery))
+	} else {
+		var pi: I64 = 0
+		for pi < parts.Len() {
+			match sql.ParseSql(parts[pi]) {
+				.Ok(stmt) => {
+					var actTx = (*st).activeTx
+					var failed = (*st).txFailed
+					let execRes = ExecConnStmt(db, stmt, [], var actTx, var failed, (*st).connTraceparent)
+					(*st).activeTx = actTx
+					(*st).txFailed = failed
+					match execRes {
+						.Ok(res) => AppendQueryResultSegments(segs, res, true)
+						.Err(e) => {
+							let errBuf = List[U8].WithCapacity(128)
+							WriteErrorResponse(errBuf, "ERROR", e.sqlState, e.message)
+							segs.Push(.Owned(errBuf))
+							break
+						}
+					}
+				}
+				.Err(e) => {
+					if (*st).activeTx.IsSome() {
+						(*st).txFailed = true
+					}
+					let errBuf = List[U8].WithCapacity(128)
+					WriteErrorResponse(errBuf, "ERROR", e.sqlState, e.message)
+					segs.Push(.Owned(errBuf))
+					break
+				}
+			}
+			pi += 1
+		}
+	}
+	segs.Push(.Shared(statics.ReadyForStatus(CurrentTxStatusByte((*st).activeTx, (*st).txFailed))))
+	if WritePgSegments(session, var segs).IsErr() {
+		session.Close(true)
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleSmartPgPacket(
+	db: sql.Database,
+	cfg: PgServerConfig,
+	hasTlsCfg: Bool,
+	pool: PgBufferPool,
+	statics: PgStaticFrames,
+	session: smart_socket.Session,
+	st: ^SmartPgSessionState,
+	pkt: PgWirePacket,
+) {
+	match pkt {
+		.Startup(code, payload) => HandleSmartStartupPacket(cfg, hasTlsCfg, pool, statics, session, st, code, payload)
+		.Frontend(tag, payloadList) => {
+			let payload = payloadList.AsSlice()
+			if !(*st).authed {
+				HandleSmartScramPacket(pool, session, st, tag, payload)
+				return
+			}
+			if tag == b'X' {
+				session.Close(false)
+				return
+			}
+			if tag == b'S' {
+				(*st).skipUntilSync = false
+				let stByte = CurrentTxStatusByte((*st).activeTx, (*st).txFailed)
+				if (*st).pendingExt.Len() == 0 && (*st).pendingExtSegs.Len() == 0 {
+					if !session.WriteShared(statics.ReadyForStatus(stByte)).IsOk() {
+						session.Close(true)
+					}
+				} else {
+					FlushPendingExtBytesToSegs(st)
+					(*st).pendingExtSegs.Push(.Shared(statics.ReadyForStatus(stByte)))
+					if !FlushPendingExt(session, st) {
+						session.Close(true)
+					}
+				}
+				return
+			}
+			if tag == b'H' {
+				if !FlushPendingExt(session, st) {
+					session.Close(true)
+				}
+				return
+			}
+			if (*st).skipUntilSync && tag != b'Q' {
+				return
+			}
+			if tag == b'Q' {
+				HandleSmartSimpleQuery(db, statics, session, st, payload)
+			} else if tag == b'P' {
+				match HandleParseMsg(payload, (*st).stmts) {
+					.Ok(_) => {
+						FlushPendingExtBytesToSegs(st)
+						(*st).pendingExtSegs.Push(.Shared(statics.parseComplete))
+					}
+					.Err(e) => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
+						(*st).skipUntilSync = true
+						WriteErrorResponse((*st).pendingExt, "ERROR", e.sqlState, e.message)
+					}
+				}
+			} else if tag == b'B' {
+				match HandleBindMsg(payload, (*st).stmts, (*st).portals) {
+					.Ok(_) => {
+						FlushPendingExtBytesToSegs(st)
+						(*st).pendingExtSegs.Push(.Shared(statics.bindComplete))
+					}
+					.Err(e) => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
+						(*st).skipUntilSync = true
+						WriteErrorResponse((*st).pendingExt, "ERROR", e.sqlState, e.message)
+					}
+				}
+			} else if tag == b'D' {
+				FlushPendingExtBytesToSegs(st)
+				let descBuf = List[U8].WithCapacity(256)
+				match HandleDescribeMsg(db, payload, (*st).stmts, (*st).portals, descBuf) {
+					.Ok(_) => {
+						if descBuf.Len() > 0 {
+							(*st).pendingExtSegs.Push(.Owned(descBuf))
+						}
+					}
+					.Err(e) => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
+						(*st).skipUntilSync = true
+						WriteErrorResponse((*st).pendingExt, "ERROR", e.sqlState, e.message)
+					}
+				}
+			} else if tag == b'E' {
+				let pPair = match ReadCStringChecked(payload, 0, payload.Len()) {
+					.Ok(pr) => pr
+					.Err(e) => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
+						(*st).skipUntilSync = true
+						WriteErrorResponse((*st).pendingExt, "ERROR", e.sqlState, e.message)
+						return
+					}
+				}
+				match (*st).portals.Get(pPair.0) {
+					.Some(portal) => {
+						var actTx = (*st).activeTx
+						var failed = (*st).txFailed
+						let execRes = ExecConnStmt(
+							db,
+							portal.stmt,
+							portal.params,
+							var actTx,
+							var failed,
+							(*st).connTraceparent,
+						)
+						(*st).activeTx = actTx
+						(*st).txFailed = failed
+						match execRes {
+							.Ok(res) => {
+								FlushPendingExtBytesToSegs(st)
+								AppendQueryResultSegments((*st).pendingExtSegs, res, false)
+							}
+							.Err(e) => {
+								(*st).skipUntilSync = true
+								WriteErrorResponse((*st).pendingExt, "ERROR", e.sqlState, e.message)
+							}
+						}
+					}
+					.None => {
+						if (*st).activeTx.IsSome() {
+							(*st).txFailed = true
+						}
+						(*st).skipUntilSync = true
+						WriteErrorResponse((*st).pendingExt, "ERROR", "34000", "portal does not exist: " + pPair.0)
+					}
+				}
+			} else if tag == b'C' {
+				if payload.Len() >= 2 {
+					let kind = payload[0]
+					if let .Ok(np) = ReadCStringChecked(payload, 1, payload.Len()) {
+						if kind == b'S' {
+							_ = (*st).stmts.Delete(np.0)
+						} else if kind == b'P' {
+							_ = (*st).portals.Delete(np.0)
+						}
+					}
+				}
+				FlushPendingExtBytesToSegs(st)
+				(*st).pendingExtSegs.Push(.Shared(statics.closeComplete))
+			} else {
+				let out = pool.Acquire(128)
+				WriteErrorResponse(out, "ERROR", "08P01", "unsupported PostgreSQL frontend message tag")
+				WriteReadyForQuery(out, CurrentTxStatusByte((*st).activeTx, (*st).txFailed))
+				_ = WritePooledAndRelease(session, pool, out)
+			}
+		}
+	}
+}

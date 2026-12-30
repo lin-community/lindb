@@ -1,0 +1,256 @@
+//! PostgreSQL Wire server & TLS 1.3 (+mTLS) configuration validation and stream I/O helpers.
+
+import lindb.storage
+import smart_socket
+import std.crypto
+import std.net
+import tls
+
+/// TLS 1.3 (+ optional mTLS) configuration for PostgreSQL Wire v3.0 `SSLRequest` (`80877103`) upgrade.
+pub struct PgTlsConfig {
+	pub certPem: String = ""
+	pub keyPem: String = ""
+	pub requireClientAuth: Bool = false
+	pub clientRootCaPem: String = ""
+	/// When `true`, rejects unencrypted `StartupMessage` connections before SCRAM authentication.
+	pub requireTls: Bool = false
+	pub enablePostQuantum: Bool = true
+}
+
+/// Validates TLS 1.3 server PEM certificate, Ed25519 private key match, and optional mTLS root CA
+/// bundle fail-closed before binding `PgServer`.
+pub fun BuildValidatedPgTlsConfig(cfg: PgTlsConfig) -> tls.TlsServerConfig ! storage.DbError {
+	if cfg.certPem.Len() == 0 || cfg.keyPem.Len() == 0 {
+		return .Err(storage.DbError.New(.Protocol, "PG TLS requires both certPem and keyPem (fail-closed)"))
+	}
+	let certs = match tls.ParseX509PemBundle(cfg.certPem) {
+		.Ok(cs) => cs
+		.Err(e) => return .Err(storage.DbError.New(.Protocol, "invalid PG TLS certPem: " + e))
+	}
+	if certs.Len() == 0 {
+		return .Err(storage.DbError.New(.Protocol, "PG TLS certPem contains no certificates"))
+	}
+	let parsedKey = match crypto.PrivateKey.ParsePem(cfg.keyPem.Bytes()) {
+		.Ok(k) => k
+		.Err(e) => return .Err(storage.DbError.New(.Protocol, "invalid PG TLS keyPem: " + e.ToString()))
+	}
+	let pkBox = box parsedKey
+	defer {
+		(*pkBox).Zeroize()
+	}
+	if let .Err(e) = tls.ValidateLeafCertMatchesPrivateKey(certs[0], *pkBox) {
+		return .Err(storage.DbError.New(.Protocol, "PG TLS leaf cert does not match private key: " + e))
+	}
+	var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(cfg.certPem, cfg.keyPem) {
+		.Ok(c) => c
+		.Err(e) => return .Err(storage.DbError.New(.Protocol, "PG TLS Ed25519 config failed: " + e))
+	}
+	srvCfg.enablePostQuantum = cfg.enablePostQuantum
+	srvCfg.readTimeoutMs = 60000
+	srvCfg.writeTimeoutMs = 30000
+	if cfg.requireClientAuth {
+		if cfg.clientRootCaPem.Len() == 0 {
+			return .Err(storage.DbError.New(.Protocol, "PG mTLS requireClientAuth requires non-empty clientRootCaPem"))
+		}
+		let roots = match tls.ParseX509PemBundle(cfg.clientRootCaPem) {
+			.Ok(rs) => rs
+			.Err(e) => return .Err(storage.DbError.New(.Protocol, "invalid PG mTLS clientRootCaPem: " + e))
+		}
+		if roots.Len() == 0 {
+			return .Err(storage.DbError.New(.Protocol, "PG mTLS clientRootCaPem contains no certificates"))
+		}
+		srvCfg.requireClientAuth = true
+		srvCfg.clientRootCaPem = cfg.clientRootCaPem
+	}
+	.Ok(srvCfg)
+}
+
+/// Configuration for `PgServer`.
+pub struct PgServerConfig {
+	pub listenAddr: String
+	pub user: String
+	pub password: String
+	pub trustMode: Bool
+	pub maxConns: I64
+	/// Optional TLS 1.3 (+mTLS) configuration enabling `SSLRequest` `'S'` upgrade.
+	pub tlsConfig: ?PgTlsConfig = .None
+	/// Reject unencrypted `StartupMessage` connections before SCRAM authentication.
+	pub tlsRequire: Bool = false
+	/// Routes `PgServer` through the unified `smart-socket` PG-Wire v3 listener (default `true`).
+	/// Set `false` to use the legacy direct `std.net.TcpListener` loop for compatibility.
+	pub useSmartSocket: Bool = true
+	/// Bounded outbound write queue depth for `smart-socket` sessions.
+	pub writeQueueCap: I64 = 256
+	/// Maximum coalesced outbound write batch size in bytes for `smart-socket` sessions.
+	pub writeBatchMaxBytes: I64 = 65_536
+	/// Backpressure policy when a slow client's outbound `WriteBuffer` fills.
+	pub backpressure: smart_socket.BackpressurePolicy = .CloseSession
+}
+
+def PgServerConfig {
+	pub fun Default() -> PgServerConfig {
+		PgServerConfig{
+			listenAddr: "127.0.0.1:5432"
+			user: "postgres"
+			password: ""
+			trustMode: false
+			maxConns: 256
+			tlsConfig: .None
+			tlsRequire: false
+			useSmartSocket: true
+			writeQueueCap: 256
+			writeBatchMaxBytes: 65_536
+			backpressure: .CloseSession
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+enum PgWireStream {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def PgWireStream {
+	internal fun IsTls(self) -> Bool {
+		match self {
+			.Tls(_) => true
+			.Plain(_) => false
+		}
+	}
+
+	internal fun ReadInto(var self, buf: List[U8], want: I64) -> I64 {
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let r = match tcp.Read(buf, want) {
+					.Ok(n) => n
+					.Err(_) => -1
+				}
+				*self = .Plain(tcp)
+				r
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				let r = match ts.ReadIo(buf, want) {
+					.Ok(n) => n
+					.Err(_) => -1
+				}
+				*self = .Tls(ts)
+				r
+			}
+		}
+	}
+
+	internal fun WriteAll(var self, data: Slice[U8]) -> Bool {
+		if data.Len() == 0 {
+			return true
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				var pos: I64 = 0
+				let n = data.Len()
+				for pos < n {
+					match tcp.Write(data[pos..n]) {
+						.Ok(w) => {
+							if w <= 0 {
+								*self = .Plain(tcp)
+								return false
+							}
+							pos += w
+						}
+						.Err(_) => {
+							*self = .Plain(tcp)
+							return false
+						}
+					}
+				}
+				*self = .Plain(tcp)
+				true
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				let ok = ts.WriteIo(data).IsOk()
+				*self = .Tls(ts)
+				ok
+			}
+		}
+	}
+
+	internal fun Close(var self) {
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.Close()
+				*self = .Plain(tcp)
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				ts.Close()
+				*self = .Tls(ts)
+			}
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun WriteAllPg(var stream: PgWireStream, data: Slice[U8]) -> Bool {
+	stream.WriteAll(data)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadExactAtLeast(var stream: PgWireStream, buf: List[U8], pos: I64, need: I64) -> Bool {
+	for buf.Len() - pos < need {
+		let remain = need - (buf.Len() - pos)
+		let want = if remain > 16384 { remain } else { 16384 }
+		let n = stream.ReadInto(buf, want)
+		if n <= 0 {
+			return false
+		}
+	}
+	true
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun CompactPgBuf(buf: List[U8], pos: I64) -> I64 {
+	if pos == 0 {
+		return 0
+	}
+	let rem = buf.Len() - pos
+	if rem <= 0 {
+		buf.Clear()
+		return 0
+	}
+	if pos >= 8192 {
+		let next = List[U8].WithCapacity(rem)
+		next.AppendSlice(buf.AsSlice()[pos..buf.Len()])
+		buf.Clear()
+		buf.AppendSlice(next.AsSlice())
+		return 0
+	}
+	pos
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadOneFrontendFrame(
+	var stream: PgWireStream,
+	rxBuf: List[U8],
+	rxPos0: I64,
+) -> ?struct(PgFrontendFrame, I64) ! storage.DbError {
+	let pos = rxPos0
+	for true {
+		match ParsePgFrontendFrame(rxBuf.AsSlice(), pos) {
+			.Ok(.Some(fr)) => return .Ok(.Some(.(fr, pos + fr.consumed)))
+			.Ok(.None) => {
+				let n = stream.ReadInto(rxBuf, 16384)
+				if n <= 0 {
+					return .Ok(.None)
+				}
+			}
+			.Err(e) => return .Err(e)
+		}
+	}
+	.Ok(.None)
+}

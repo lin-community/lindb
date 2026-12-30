@@ -1,0 +1,511 @@
+//! `Database` & `TxHandle` public embedded SQL API, statement dispatcher, and core state helpers.
+
+import lindb.storage
+import lindb.telemetry
+import std.strings
+import std.time
+
+pub const MAX_FK_CASCADE_DEPTH: I64 = 16
+
+/// Query or command execution result returned by `Database` and encoded over PG Wire v3.
+pub struct QueryResult {
+	pub columns: List[storage.ResultColumn]
+	pub rows: List[List[storage.SqlValue]]
+	pub commandTag: String
+	pub rowsAffected: I64
+}
+
+def QueryResult {
+	pub fun Command(tag: String, affected: I64) -> QueryResult {
+		QueryResult{
+			columns: []
+			rows: []
+			commandTag: tag
+			rowsAffected: affected
+		}
+	}
+}
+
+struct DbInner {
+	storage: storage.StorageBackend
+	tables: Map[String, storage.TableSchema]
+	indexes: Map[String, storage.IndexDef]
+	nextTxId: I64
+	lastCommittedTxId: I64
+	persistedMaxTx: I64
+	checkpointLsn: U64
+	committedTxs: Map[I64, Bool]
+	activeTxs: Map[I64, ^storage.TxState]
+	// Historical MVCC versions for active snapshots: key = tableLower + "\0" + pkHex
+	mvccHistory: Map[String, List[storage.VersionedRow]]
+	// Latest committed writer txId per logical row key (tableLower + "\0" + pkHex) for First-Committer-Wins.
+	lastWriteTx: Map[String, I64]
+	// Last WAL recovery diagnostics (exposed for crash-recovery verification).
+	recoveredRecords: I64
+	truncatedWalTail: Bool
+	// Prometheus + OpenTelemetry low-cardinality observability hub.
+	obs: telemetry.DbObservability
+}
+
+/// Thread-safe embeddable SQL database engine (`:memory:` or single-file + CRC32C WAL).
+pub struct Database {
+	internal inner: ^DbInner
+	internal lock: storage.DbLock
+}
+
+/// Handle to an explicit MVCC snapshot-isolated transaction (`BEGIN` ... `COMMIT`/`ROLLBACK`).
+pub struct TxHandle {
+	internal db: Database
+	internal txId: I64
+}
+
+fun MakeRowKey(tableLower: String, pkHex: String) -> String {
+	tableLower + "\0" + pkHex
+}
+
+/// Zero-allocation fast ASCII lowercase: returns `s` directly if no `'A'..'Z'` bytes exist.
+fun ToAsciiLowerFast(s: String) -> String {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			return s.ToAsciiLower()
+		}
+		i += 1
+	}
+	s
+}
+
+fun ExtractIndexTuple(colIdxs: List[I64], row: List[storage.SqlValue]) -> List[storage.SqlValue] {
+	let out = List[storage.SqlValue].WithCapacity(colIdxs.Len())
+	var i: I64 = 0
+	for i < colIdxs.Len() {
+		let ci = colIdxs[i]
+		if ci < 0 || ci >= row.Len() {
+			return []
+		}
+		out.Push(row[ci])
+		i += 1
+	}
+	out
+}
+
+fun AllValuesNonNull(vals: List[storage.SqlValue]) -> Bool {
+	var i: I64 = 0
+	for i < vals.Len() {
+		if vals[i].IsNull() {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ExtractPkKey(tbl: storage.TableSchema, row: List[storage.SqlValue]) -> List[U8] {
+	if tbl.pkIndex >= 0 && tbl.pkIndex < row.Len() {
+		storage.EncodeOrderKey(row[tbl.pkIndex])
+	} else {
+		storage.EncodeOrderKey(row[0])
+	}
+}
+
+def Database {
+	/// Opens an in-memory `lindb` instance backed by `storage` `MemPageIo` + `WalMemoryLog`.
+	pub fun OpenMemory() -> Database ! storage.DbError {
+		let backend = try storage.StorageBackend.OpenMemory()
+		let obs = try telemetry.DbObservability.TryNew()
+		let inner = box DbInner{
+			storage: backend
+			tables: [:]
+			indexes: [:]
+			nextTxId: 1
+			lastCommittedTxId: 0
+			persistedMaxTx: 0
+			checkpointLsn: 0u64
+			committedTxs: [:]
+			activeTxs: [:]
+			mvccHistory: [:]
+			lastWriteTx: [:]
+			recoveredRecords: 0
+			truncatedWalTail: false
+			obs: obs
+		}
+		.Ok(Database{ inner: inner; lock: storage.DbLock.New() })
+	}
+
+	/// Opens (or creates) a single-file persistent `lindb` database at `dbPath` with CRC32C WAL
+	/// at `<dbPath>.wal`, automatically performing crash recovery & torn-tail truncation.
+	@When(BuildTarget.HAS_FS)
+	pub fun OpenFile(dbPath: String) -> Database ! storage.DbError {
+		let opened = try storage.StorageBackend.OpenFile(dbPath)
+		let backend = opened.0
+		let isExisting = opened.1
+		let recovery = opened.2
+		let obs = try telemetry.DbObservability.TryNew()
+
+		let inner = box DbInner{
+			storage: backend
+			tables: [:]
+			indexes: [:]
+			nextTxId: 1
+			lastCommittedTxId: 0
+			persistedMaxTx: 0
+			checkpointLsn: 0u64
+			committedTxs: [:]
+			activeTxs: [:]
+			mvccHistory: [:]
+			lastWriteTx: [:]
+			recoveredRecords: recovery.records.Len()
+			truncatedWalTail: recovery.truncatedTail
+			obs: obs
+		}
+		let db = Database{ inner: inner; lock: storage.DbLock.New() }
+		if isExisting {
+			if let .Some(cat) = try (*inner).storage.LoadCatalog() {
+				(*inner).nextTxId = if cat.nextTxId > 0 { cat.nextTxId } else { 1 }
+				(*inner).lastCommittedTxId = (*inner).nextTxId - 1
+				(*inner).persistedMaxTx = (*inner).lastCommittedTxId
+				(*inner).checkpointLsn = cat.checkpointLsn
+				(*inner).tables = cat.tables
+				(*inner).indexes = cat.indexes
+			}
+		}
+		if recovery.records.Len() > 0 {
+			try db.ReplayWalLocked(recovery.records)
+		}
+		.Ok(db)
+	}
+
+	/// Returns crash-recovery telemetry `(recoveredWalRecords, hadTruncatedTail)`.
+	pub fun RecoveryStats(self) -> struct(I64, Bool) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		.((*self.inner).recoveredRecords, (*self.inner).truncatedWalTail)
+	}
+
+	/// Returns the attached Prometheus + OpenTelemetry observability hub.
+	pub fun Observability(self) -> telemetry.DbObservability {
+		(*self.inner).obs
+	}
+
+	/// Renders Prometheus text exposition metrics for `/metrics`.
+	pub fun RenderMetrics(self) -> String {
+		(*self.inner).obs.RenderPrometheusText()
+	}
+
+	/// Returns root page ID for `tableName` (used by tests to verify 4KB page tamper detection).
+	pub fun TableRootPageId(self, tableName: String) -> ?I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		match (*self.inner).tables.Get(ToAsciiLowerFast(tableName)) {
+			.Some(t) => .Some(t.rootPageId)
+			.None => .None
+		}
+	}
+
+	/// Corrupts 1 byte of a backing `MemPageIo` page for CRC32C tamper detection tests.
+	pub fun CorruptMemPageByteForTest(self, pageId: I64, offset: I64) -> Bool {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.inner).storage.CorruptMemPageByteForTest(pageId, offset)
+	}
+
+	internal fun SaveCatalogLocked(self) -> Unit ! storage.DbError {
+		let st = self.inner
+		let cat = storage.CatalogState{
+			nextTxId: (*st).nextTxId
+			checkpointLsn: (*st).checkpointLsn
+			tables: (*st).tables
+			indexes: (*st).indexes
+		}
+		(*st).storage.SaveCatalogAndFlush(cat)
+	}
+
+	/// Flushes all dirty 4KB pages + superblock catalog to disk and truncates the WAL cleanly.
+	pub fun Checkpoint(self) -> Unit ! storage.DbError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		try self.SaveCatalogLocked()
+		(*self.inner).storage.ResetWalAfterCheckpoint()
+	}
+
+	/// Closes the database cleanly (flushing pending catalog/pages on file backend).
+	pub fun Close(self) -> Unit ! storage.DbError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		try self.SaveCatalogLocked()
+		(*self.inner).storage.Close()
+	}
+
+	pub fun BeginTx(self) -> TxHandle ! storage.DbError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let txId = self.AllocTxLocked()
+		.Ok(TxHandle{ db: self; txId: txId })
+	}
+
+	// --- Public SQL Entry Points ---
+
+	pub fun Exec(self, sql: String) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, [])
+	}
+
+	pub fun Query(self, sql: String) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, [])
+	}
+
+	pub fun QueryParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, params)
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		let stmt = try ParseSql(sql)
+		self.ExecParsed(stmt, params, 0)
+	}
+
+	/// Executes a pre-parsed `Stmt` (used by PG Extended Query `Execute` without re-parsing).
+	pub fun ExecParsed(
+		self,
+		stmt: Stmt,
+		params: List[storage.SqlValue],
+		explicitTxId: I64,
+	) -> QueryResult ! storage.DbError {
+		self.ExecParsedWithTrace(stmt, params, explicitTxId, "")
+	}
+
+	/// Executes a pre-parsed `Stmt` with optional W3C `traceparent` propagation & Prometheus/OTel metrics.
+	pub fun ExecParsedWithTrace(
+		self,
+		stmt: Stmt,
+		params: List[storage.SqlValue],
+		explicitTxId: I64,
+		traceparent: String,
+	) -> QueryResult ! storage.DbError {
+		let op = ClassifyStmtOp(stmt)
+		let t0 = time.NowNanos()
+		self.lock.Lock()
+		let res = self.ExecStmtLocked(stmt, params, explicitTxId)
+		self.lock.Unlock()
+		let elapsed = time.NowNanos() - t0
+		(*self.inner).obs.RecordQuery(op, res.IsOk(), elapsed, traceparent)
+		res
+	}
+
+	/// Describes output columns for a parsed statement (used by PG `Describe`).
+	pub fun DescribeParsed(self, stmt: Stmt) -> List[storage.ResultColumn] ! storage.DbError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		match stmt {
+			.Select(sel) => self.DescribeSelectLocked(sel)
+			.Explain(_) => .Ok([
+				storage.ResultColumn{
+					name: "QUERY PLAN"
+					sqlType: .Text
+					oid: storage.SqlType.Text.PgOid()
+				},
+			])
+			.ShowParam(p) => .Ok([storage.ResultColumn{ name: p; sqlType: .Text; oid: storage.SqlType.Text.PgOid() }])
+			_ => .Ok([])
+		}
+	}
+
+	internal fun DescribeSelectLocked(self, sel: SelectStmt) -> List[storage.ResultColumn] ! storage.DbError {
+		let st = self.inner
+		if sel.fromTable.Len() == 0 {
+			let cols: List[storage.ResultColumn] = []
+			var i: I64 = 0
+			for i < sel.items.Len() {
+				cols.Push(storage.ResultColumn{
+					name: ExprDisplayName(sel.items[i], i)
+					sqlType: .Text
+					oid: storage.SqlType.Text.PgOid()
+				})
+				i += 1
+			}
+			return .Ok(cols)
+		}
+		let tbl = match (*st).tables.Get(ToAsciiLowerFast(sel.fromTable)) {
+			.Some(t) => t
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
+		}
+		let cols: List[storage.ResultColumn] = []
+		var i: I64 = 0
+		for i < sel.items.Len() {
+			match sel.items[i].expr {
+				.Star(_) => {
+					var ci: I64 = 0
+					for ci < tbl.columns.Len() {
+						let c = tbl.columns[ci]
+						cols.Push(storage.ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+						ci += 1
+					}
+					var ji: I64 = 0
+					for ji < sel.joins.Len() {
+						if let .Some(jt) = (*st).tables.Get(ToAsciiLowerFast(sel.joins[ji].tableName)) {
+							var jc: I64 = 0
+							for jc < jt.columns.Len() {
+								let c = jt.columns[jc]
+								cols.Push(storage.ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+								jc += 1
+							}
+						}
+						ji += 1
+					}
+				}
+				.Column(_, cn) => {
+					let cIdx = tbl.FindColumn(cn)
+					let ty = if cIdx >= 0 {
+						tbl.columns[cIdx].sqlType
+					} else {
+						storage.SqlType.Text
+					}
+					cols.Push(storage.ResultColumn{ name: ExprDisplayName(sel.items[i], i); sqlType: ty; oid: ty.PgOid() })
+				}
+				_ => {
+					cols.Push(storage.ResultColumn{
+						name: ExprDisplayName(sel.items[i], i)
+						sqlType: .Text
+						oid: storage.SqlType.Text.PgOid()
+					})
+				}
+			}
+			i += 1
+		}
+		.Ok(cols)
+	}
+
+	internal fun ExecStmtLocked(
+		self,
+		stmt: Stmt,
+		params: List[storage.SqlValue],
+		explicitTxId: I64,
+	) -> QueryResult ! storage.DbError {
+		match stmt {
+			.Begin => .Ok(QueryResult.Command("BEGIN", 0))
+			.Commit => .Ok(QueryResult.Command("COMMIT", 0))
+			.Rollback => .Ok(QueryResult.Command("ROLLBACK", 0))
+			.Checkpoint => {
+				try self.SaveCatalogLocked()
+				try (*self.inner).storage.ResetWalAfterCheckpoint()
+				.Ok(QueryResult.Command("CHECKPOINT", 0))
+			}
+			.SetNoop(_) => .Ok(QueryResult.Command("SET", 0))
+			.ShowParam(p) => {
+				let val = if p == "server_version" {
+					"16.0 (lindb 0.3.3)"
+				} else if p == "transaction_isolation" {
+					"repeatable read"
+				} else {
+					"UTF8"
+				}
+				.Ok(QueryResult{
+					columns: [
+						storage.ResultColumn{ name: p; sqlType: .Text; oid: storage.SqlType.Text.PgOid() },
+					]
+					rows: [[storage.SqlValue.Text(val)]]
+					commandTag: "SHOW"
+					rowsAffected: 1
+				})
+			}
+			.Explain(innerPtr) => self.ExecExplainLocked(*innerPtr, params)
+			.CreateTable(ifNotExists, name, cols, fks) => self.ExecCreateTableLocked(ifNotExists, name, cols, fks)
+			.DropTable(ifExists, name) => self.ExecDropTableLocked(ifExists, name)
+			.AlterTable(name, action) => self.ExecAlterTableLocked(name, action)
+			.CreateIndex(ifNotExists, unique, idxName, tblName, colNames) => {
+				self.ExecCreateIndexLocked(ifNotExists, unique, idxName, tblName, colNames)
+			}
+			.Select(sel) => {
+				if explicitTxId > 0 {
+					return self.ExecSelectLocked(sel, params, explicitTxId, 0)
+				}
+				if let .Some(fastRes) = try self.TryExecPkPointSelectFastLocked(sel, params) {
+					return .Ok(fastRes)
+				}
+				let autoTx = self.AllocTxLocked()
+				defer self.RollbackTxIdLocked(autoTx)
+				self.ExecSelectLocked(sel, params, autoTx, 0)
+			}
+			.Insert(tblName, colNames, valueRows) => {
+				if explicitTxId > 0 {
+					return self.ExecInsertLocked(tblName, colNames, valueRows, params, explicitTxId)
+				}
+				let autoTx = self.AllocTxLocked()
+				let res = match self.ExecInsertLocked(tblName, colNames, valueRows, params, autoTx) {
+					.Ok(r) => r
+					.Err(e) => {
+						self.RollbackTxIdLocked(autoTx)
+						return .Err(e)
+					}
+				}
+				try self.CommitTxIdLocked(autoTx)
+				.Ok(res)
+			}
+			.Update(tblName, assigns, whereExpr) => {
+				if explicitTxId > 0 {
+					return self.ExecUpdateLocked(tblName, assigns, whereExpr, params, explicitTxId)
+				}
+				let autoTx = self.AllocTxLocked()
+				let res = match self.ExecUpdateLocked(tblName, assigns, whereExpr, params, autoTx) {
+					.Ok(r) => r
+					.Err(e) => {
+						self.RollbackTxIdLocked(autoTx)
+						return .Err(e)
+					}
+				}
+				try self.CommitTxIdLocked(autoTx)
+				.Ok(res)
+			}
+			.Delete(tblName, whereExpr) => {
+				if explicitTxId > 0 {
+					return self.ExecDeleteLocked(tblName, whereExpr, params, explicitTxId)
+				}
+				let autoTx = self.AllocTxLocked()
+				let res = match self.ExecDeleteLocked(tblName, whereExpr, params, autoTx) {
+					.Ok(r) => r
+					.Err(e) => {
+						self.RollbackTxIdLocked(autoTx)
+						return .Err(e)
+					}
+				}
+				try self.CommitTxIdLocked(autoTx)
+				.Ok(res)
+			}
+		}
+	}
+}
+
+def TxHandle {
+	pub fun TxId(self) -> I64 {
+		self.txId
+	}
+
+	pub fun Exec(self, sql: String) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, [])
+	}
+
+	pub fun Query(self, sql: String) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, [])
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		let stmt = try ParseSql(sql)
+		self.db.ExecParsed(stmt, params, self.txId)
+	}
+
+	pub fun QueryParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, params)
+	}
+
+	pub fun Commit(self) -> Unit ! storage.DbError {
+		self.db.lock.Lock()
+		defer self.db.lock.Unlock()
+		self.db.CommitTxIdLocked(self.txId)
+	}
+
+	pub fun Rollback(self) {
+		self.db.lock.Lock()
+		defer self.db.lock.Unlock()
+		self.db.RollbackTxIdLocked(self.txId)
+	}
+}

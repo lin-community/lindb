@@ -193,6 +193,32 @@ pub struct ColumnDef {
 	pub defaultVal: ?SqlValue = .None
 }
 
+/// Zero-allocation ASCII case-insensitive string equality.
+pub fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca != cb {
+			if ca >= b'A' && ca <= b'Z' {
+				ca = ca + 32u8
+			}
+			if cb >= b'A' && cb <= b'Z' {
+				cb = cb + 32u8
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
 /// Secondary B+Tree index definition attached to a table (supports both single-column and composite indexes).
 pub struct IndexDef {
 	pub name: String
@@ -227,11 +253,10 @@ def IndexDef {
 	}
 
 	pub fun ReferencesColumn(self, colName: String) -> Bool {
-		let lo = colName.ToAsciiLower()
 		let cols = self.EffectiveColNames()
 		var i: I64 = 0
 		for i < cols.Len() {
-			if cols[i].ToAsciiLower() == lo {
+			if AsciiEqIgnoreCase(cols[i], colName) {
 				return true
 			}
 			i += 1
@@ -252,10 +277,9 @@ pub struct TableSchema {
 
 def TableSchema {
 	pub fun FindColumn(self, colName: String) -> I64 {
-		let lower = colName.ToAsciiLower()
 		var i: I64 = 0
 		for i < self.columns.Len() {
-			if self.columns[i].name.ToAsciiLower() == lower {
+			if AsciiEqIgnoreCase(self.columns[i].name, colName) {
 				return i
 			}
 			i += 1

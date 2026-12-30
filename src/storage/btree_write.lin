@@ -1,0 +1,392 @@
+//! B+Tree write paths: zero-copy in-place slotted insert/update, zero-per-cell-alloc leaf
+//! compaction & split, and byte-weighted internal node splits.
+
+import storage_eng
+
+def[P] BTree[P] where P: storage_eng.PageIo {
+	/// Inserts or updates `(key, val)` in the B+Tree, splitting leaf/internal nodes and growing
+	/// the root when necessary. Returns the (possibly new) `rootPageId`.
+	pub fun Put(self, rootPageId: I64, key: Slice[U8], val: Slice[U8]) -> I64 ! DbError {
+		if key.Len() > 512 || 4 + key.Len() + val.Len() > MAX_BTREE_CELL_BYTES {
+			return .Err(DbError.New(.Constraint, "B+Tree key/value exceeds single-page cell budget (1900B)"))
+		}
+		let split = try self.PutRecursive(rootPageId, key, val, 0)
+		if !split.didSplit {
+			return .Ok(rootPageId)
+		}
+		let rootCells: List[InternalCell] = [
+			InternalCell{ childPageId: rootPageId; sepKey: split.sepKey },
+		]
+		let pf = match self.pool.PinNewFrame() {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		match PackInternalPageSlice(pf.data, rootCells, 0, 1, split.rightPageId) {
+			.Ok(_) => {
+				self.MarkPageVerified(pf.pageId)
+				match self.pool.UnpinFrame(pf.frameId, true) {
+					.Ok(_) => .Ok(pf.pageId)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.Err(e) => {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				.Err(e)
+			}
+		}
+	}
+
+	fun PutLeafLocked(
+		self,
+		pageId: I64,
+		pf: storage_eng.PinnedFrame,
+		slotCount: I64,
+		key: Slice[U8],
+		val: Slice[U8],
+	) -> SplitResult ! DbError {
+		let page = pf.data
+		let nextLeaf = storage_eng.ReadU64LE(page, 16) as I64
+		let posPair = match BinarySearchLeaf(page, slotCount, key) {
+			.Ok(v) => v
+			.Err(e) => {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Err(e)
+			}
+		}
+		let idx = posPair.0
+		let exists = posPair.1
+		let cellLen = 4 + key.Len() + val.Len()
+		let freeStart = ReadU16LEFast(page, 12)
+		let freeEnd = ReadU16LEFast(page, 14)
+
+		// Fast path 1: zero-copy O(slotCount) in-place insert directly into pinned frame.
+		if !exists && freeEnd - freeStart >= SLOT_SIZE + cellLen {
+			let newOff = freeEnd - cellLen
+			WriteU16LEAtSlice(page, newOff, key.Len() as U16)
+			WriteU16LEAtSlice(page, newOff + 2, val.Len() as U16)
+			if key.Len() > 0 {
+				CopySliceIntoSlice(page, newOff + 4, key, 0, key.Len())
+			}
+			if val.Len() > 0 {
+				CopySliceIntoSlice(page, newOff + 4 + key.Len(), val, 0, val.Len())
+			}
+			var s = slotCount - 1
+			for s >= idx {
+				let srcOff = PAGE_HEADER_SIZE + s * SLOT_SIZE
+				let dstOff = srcOff + SLOT_SIZE
+				page[dstOff] = page[srcOff]
+				page[dstOff + 1] = page[srcOff + 1]
+				page[dstOff + 2] = page[srcOff + 2]
+				page[dstOff + 3] = page[srcOff + 3]
+				s -= 1
+			}
+			let insSlot = PAGE_HEADER_SIZE + idx * SLOT_SIZE
+			WriteU16LEAtSlice(page, insSlot, newOff as U16)
+			WriteU16LEAtSlice(page, insSlot + 2, cellLen as U16)
+			WriteU16LEAtSlice(page, 10, (slotCount + 1) as U16)
+			WriteU16LEAtSlice(page, 12, (freeStart + SLOT_SIZE) as U16)
+			WriteU16LEAtSlice(page, 14, newOff as U16)
+			self.MarkPageVerified(pageId)
+			return match self.pool.UnpinFrame(pf.frameId, true) {
+				.Ok(_) => .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+				.Err(e) => .Err(DbError.FromStorage(e))
+			}
+		}
+
+		// Fast path 2: zero-copy in-place update directly into pinned frame.
+		if exists {
+			let sb = match ReadSlotBounds(page, idx, slotCount) {
+				.Ok(v) => v
+				.Err(e) => {
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return .Err(e)
+				}
+			}
+			if cellLen <= sb.1 {
+				let off = sb.0
+				WriteU16LEAtSlice(page, off, key.Len() as U16)
+				WriteU16LEAtSlice(page, off + 2, val.Len() as U16)
+				if key.Len() > 0 {
+					CopySliceIntoSlice(page, off + 4, key, 0, key.Len())
+				}
+				if val.Len() > 0 {
+					CopySliceIntoSlice(page, off + 4 + key.Len(), val, 0, val.Len())
+				}
+				WriteU16LEAtSlice(page, PAGE_HEADER_SIZE + idx * SLOT_SIZE + 2, cellLen as U16)
+				self.MarkPageVerified(pageId)
+				return match self.pool.UnpinFrame(pf.frameId, true) {
+					.Ok(_) => .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+
+		// Slow path (compaction or leaf split): snapshot 4KB page once into reusable scratch buffer
+		// and pack directly from `LeafCellRef` slices with zero per-cell heap allocations.
+		if self.scratch.Len() < DB_PAGE_SIZE {
+			storage_eng.EnsureListLen(self.scratch, DB_PAGE_SIZE)
+		}
+		let snap = self.scratch.AsSlice()
+		CopySliceIntoSlice(snap, 0, page, 0, DB_PAGE_SIZE)
+
+		let newCount = if exists { slotCount } else { slotCount + 1 }
+		let refs = List[LeafCellRef].WithCapacity(newCount)
+		var totalBytes: I64 = 0
+		var i: I64 = 0
+		for i < slotCount {
+			if i == idx {
+				let nr = LeafCellRef{
+					isNew: true
+					off: 0
+					kLen: key.Len()
+					vLen: val.Len()
+				}
+				refs.Push(nr)
+				totalBytes += SLOT_SIZE + 4 + nr.kLen + nr.vLen
+				if exists {
+					i += 1
+					continue
+				}
+			}
+			let cr = match ReadLeafCellRef(snap, i, slotCount) {
+				.Ok(c) => c
+				.Err(e) => {
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return .Err(e)
+				}
+			}
+			refs.Push(cr)
+			totalBytes += SLOT_SIZE + 4 + cr.kLen + cr.vLen
+			i += 1
+		}
+		if !exists && idx == slotCount {
+			let nr = LeafCellRef{
+				isNew: true
+				off: 0
+				kLen: key.Len()
+				vLen: val.Len()
+			}
+			refs.Push(nr)
+			totalBytes += SLOT_SIZE + 4 + nr.kLen + nr.vLen
+		}
+
+		if PAGE_HEADER_SIZE + totalBytes <= DB_PAGE_SIZE {
+			match PackLeafPageFromRefs(page, snap, refs, 0, refs.Len(), key, val, nextLeaf) {
+				.Ok(_) => {
+					self.MarkPageVerified(pageId)
+					return match self.pool.UnpinFrame(pf.frameId, true) {
+						.Ok(_) => .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+						.Err(e) => .Err(DbError.FromStorage(e))
+					}
+				}
+				.Err(e) => {
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return .Err(e)
+				}
+			}
+		}
+
+		// Unpin left page before allocating right page so tiny pools never exhaust pinned slots.
+		_ = self.pool.UnpinFrame(pf.frameId, false)
+
+		let mid = ChooseLeafSplitIndexRef(refs, totalBytes)
+		let rpf = match self.pool.PinNewFrame() {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let rightId = rpf.pageId
+		match PackLeafPageFromRefs(rpf.data, snap, refs, mid, refs.Len(), key, val, nextLeaf) {
+			.Ok(_) => {
+				self.MarkPageVerified(rightId)
+				match self.pool.UnpinFrame(rpf.frameId, true) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+			}
+			.Err(e) => {
+				_ = self.pool.UnpinFrame(rpf.frameId, false)
+				return .Err(e)
+			}
+		}
+
+		let lpf = match self.pool.PinFrame(pageId) {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		match PackLeafPageFromRefs(lpf.data, snap, refs, 0, mid, key, val, rightId) {
+			.Ok(_) => {
+				self.MarkPageVerified(pageId)
+				match self.pool.UnpinFrame(lpf.frameId, true) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+			}
+			.Err(e) => {
+				_ = self.pool.UnpinFrame(lpf.frameId, false)
+				return .Err(e)
+			}
+		}
+
+		let midRef = refs[mid]
+		let sepCopy = List[U8].WithCapacity(midRef.kLen)
+		if midRef.kLen > 0 {
+			if midRef.isNew {
+				sepCopy.AppendSlice(key)
+			} else {
+				sepCopy.AppendSlice(snap[midRef.off + 4..midRef.off + 4 + midRef.kLen])
+			}
+		}
+		.Ok(SplitResult{ didSplit: true; sepKey: sepCopy; rightPageId: rightId })
+	}
+
+	fun PutRecursive(self, pageId: I64, key: Slice[U8], val: Slice[U8], depth: I64) -> SplitResult ! DbError {
+		if depth >= 32 {
+			return .Err(DbError.New(.Corruption, "B+Tree recursion depth exceeded"))
+		}
+		let pf = try self.PinAndVerify(pageId)
+		let page = pf.data
+		let pType = page[8]
+		let slotCount = ReadU16LEFast(page, 10)
+
+		if pType == PAGE_TYPE_LEAF {
+			return self.PutLeafLocked(pageId, pf, slotCount, key, val)
+		}
+
+		if pType == PAGE_TYPE_INTERNAL {
+			let rightChild = storage_eng.ReadU64LE(page, 16) as I64
+			var lo: I64 = 0
+			var hi: I64 = slotCount
+			for lo < hi {
+				let mid = lo + (hi - lo) / 2
+				let sep = match ReadInternalKeySlice(page, mid, slotCount) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				if storage_eng.CompareBytes(key, sep) < 0 {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			let childSlot = lo
+			let childPageId = if childSlot < slotCount {
+				match ReadInternalChild(page, childSlot, slotCount) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+			} else {
+				rightChild
+			}
+			_ = self.pool.UnpinFrame(pf.frameId, false)
+
+			let childSplit = try self.PutRecursive(childPageId, key, val, depth + 1)
+			if !childSplit.didSplit {
+				return .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+			}
+
+			let pf2 = try self.PinAndVerify(pageId)
+			let page2 = pf2.data
+			let sc2 = ReadU16LEFast(page2, 10)
+			var rc2 = storage_eng.ReadU64LE(page2, 16) as I64
+			let icells = List[InternalCell].WithCapacity(sc2 + 1)
+			var i: I64 = 0
+			for i < sc2 {
+				match ReadInternalCell(page2, i, sc2) {
+					.Ok(c) => icells.Push(c)
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf2.frameId, false)
+						return .Err(e)
+					}
+				}
+				i += 1
+			}
+			if childSlot < sc2 {
+				icells[childSlot] = InternalCell{
+					childPageId: childSplit.rightPageId
+					sepKey: icells[childSlot].sepKey
+				}
+				let ins = InternalCell{ childPageId: childPageId; sepKey: childSplit.sepKey }
+				icells.Push(ins)
+				var j = icells.Len() - 1
+				for j > childSlot {
+					icells[j] = icells[j - 1]
+					j -= 1
+				}
+				icells[childSlot] = ins
+			} else {
+				icells.Push(InternalCell{ childPageId: childPageId; sepKey: childSplit.sepKey })
+				rc2 = childSplit.rightPageId
+			}
+
+			if InternalCellsFit(icells, 0, icells.Len()) {
+				match PackInternalPageSlice(page2, icells, 0, icells.Len(), rc2) {
+					.Ok(_) => {
+						self.MarkPageVerified(pageId)
+						return match self.pool.UnpinFrame(pf2.frameId, true) {
+							.Ok(_) => .Ok(SplitResult{ didSplit: false; sepKey: []; rightPageId: -1 })
+							.Err(e) => .Err(DbError.FromStorage(e))
+						}
+					}
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf2.frameId, false)
+						return .Err(e)
+					}
+				}
+			}
+
+			_ = self.pool.UnpinFrame(pf2.frameId, false)
+
+			let mid = ChooseInternalSplitIndex(icells)
+			let promotedKey = icells[mid].sepKey
+			let leftRightChild = icells[mid].childPageId
+
+			let rpf = match self.pool.PinNewFrame() {
+				.Ok(frame) => frame
+				.Err(e) => return .Err(DbError.FromStorage(e))
+			}
+			let rightId = rpf.pageId
+			match PackInternalPageSlice(rpf.data, icells, mid + 1, icells.Len(), rc2) {
+				.Ok(_) => {
+					self.MarkPageVerified(rightId)
+					match self.pool.UnpinFrame(rpf.frameId, true) {
+						.Ok(_) => {}
+						.Err(e) => return .Err(DbError.FromStorage(e))
+					}
+				}
+				.Err(e) => {
+					_ = self.pool.UnpinFrame(rpf.frameId, false)
+					return .Err(e)
+				}
+			}
+
+			let lpf = match self.pool.PinFrame(pageId) {
+				.Ok(frame) => frame
+				.Err(e) => return .Err(DbError.FromStorage(e))
+			}
+			match PackInternalPageSlice(lpf.data, icells, 0, mid, leftRightChild) {
+				.Ok(_) => {
+					self.MarkPageVerified(pageId)
+					match self.pool.UnpinFrame(lpf.frameId, true) {
+						.Ok(_) => {}
+						.Err(e) => return .Err(DbError.FromStorage(e))
+					}
+				}
+				.Err(e) => {
+					_ = self.pool.UnpinFrame(lpf.frameId, false)
+					return .Err(e)
+				}
+			}
+
+			return .Ok(SplitResult{ didSplit: true; sepKey: promotedKey; rightPageId: rightId })
+		}
+
+		_ = self.pool.UnpinFrame(pf.frameId, false)
+		.Err(DbError.New(.Corruption, "invalid page type during B+Tree Put"))
+	}
+}

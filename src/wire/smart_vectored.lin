@@ -1,0 +1,169 @@
+//! Zero-copy vectored PostgreSQL Wire v3 response writers (`WritePgSegments`, query results, COPY).
+
+import lindb.sql
+import lindb.storage
+import smart_socket
+import std.net
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun SplitHostPortPg(listenAddr: String) -> struct(String, U16) ! storage.DbError {
+	let sa = match net.SocketAddr.Parse(listenAddr) {
+		.Some(a) => a
+		.None => return .Err(storage.DbError.New(.Protocol, "invalid listen address: " + listenAddr))
+	}
+	.Ok(.(sa.ip.ToString(), sa.port))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun WritePooledAndRelease(session: smart_socket.Session, pool: PgBufferPool, buf: List[U8]) -> Bool {
+	if buf.Len() == 0 {
+		pool.Release(buf)
+		return true
+	}
+	let ok = session.Write(buf.AsSlice()).IsOk()
+	pool.Release(buf)
+	ok
+}
+
+/// Appends a query result's PostgreSQL wire frames (`RowDescription`, chunked `DataRow` batches,
+/// and `CommandComplete`) into `segs` as independent `smart_socket.WriteSegment`s, avoiding
+/// single-buffer reallocation/concatenation on large multi-row result sets.
+pub fun AppendQueryResultSegments(segs: List[smart_socket.WriteSegment], res: sql.QueryResult, includeRowDesc: Bool) {
+	if includeRowDesc && res.columns.Len() > 0 {
+		let rowDesc = List[U8].WithCapacity(32 + res.columns.Len() * 32)
+		WriteRowDescription(rowDesc, res.columns)
+		segs.Push(.Owned(rowDesc))
+	}
+	if res.rows.Len() > 0 {
+		var chunk = List[U8].WithCapacity(if res.rows.Len() > 16 { 4096 } else { 512 })
+		var ri: I64 = 0
+		for ri < res.rows.Len() {
+			WriteDataRow(chunk, res.rows[ri])
+			if chunk.Len() >= PG_VECTORED_CHUNK_BYTES {
+				segs.Push(.Owned(chunk))
+				chunk = List[U8].WithCapacity(4096)
+			}
+			ri += 1
+		}
+		if chunk.Len() > 0 {
+			segs.Push(.Owned(chunk))
+		}
+	}
+	let cmdBuf = List[U8].WithCapacity(16 + res.commandTag.Len())
+	WriteCommandComplete(cmdBuf, res.commandTag)
+	segs.Push(.Owned(cmdBuf))
+}
+
+/// Dispatches `segs` onto `session` using `smart-socket 0.2.3` zero-copy vectored I/O
+/// (`WriteVectoredPair`, `WriteVectoredHeadShared`, or `WriteVectoredSegments`) with zero
+/// full-response buffer concatenation.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgSegments(
+	session: smart_socket.Session,
+	var segs: List[smart_socket.WriteSegment],
+) -> Unit ! smart_socket.SocketError {
+	let n = segs.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	if n == 1 {
+		return match segs[0] {
+			.Owned(b) => {
+				var owned = b
+				session.WriteOwned(var owned)
+			}
+			.Shared(sh) => session.WriteShared(sh)
+		}
+	}
+	if n == 2 {
+		return match .(segs[0], segs[1]) {
+			.(.Owned(a), .Owned(b)) => {
+				var head = a
+				var body = b
+				session.WriteVectoredPair(var head, var body)
+			}
+			.(.Owned(a), .Shared(b)) => {
+				var head = a
+				session.WriteVectoredHeadShared(var head, b)
+			}
+			_ => session.WriteVectoredSegments(var segs)
+		}
+	}
+	session.WriteVectoredSegments(var segs)
+}
+
+/// Emits a PostgreSQL query result (`RowDescription` + chunked `DataRow` + `CommandComplete`
+/// + optional immutable `ReadyForQuery`) via zero-copy vectored writes.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgQueryResultVectored(
+	session: smart_socket.Session,
+	res: sql.QueryResult,
+	includeRowDesc: Bool,
+	readyFrame: ?smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	var segs = List[smart_socket.WriteSegment].WithCapacity(4)
+	AppendQueryResultSegments(segs, res, includeRowDesc)
+	if let .Some(rf) = readyFrame {
+		segs.Push(.Shared(rf))
+	}
+	WritePgSegments(session, var segs)
+}
+
+/// Emits a PostgreSQL `CopyData` (`'d'`) frame with ZERO payload copying by pairing a 5-byte
+/// frame header with `payload` via `Session.WriteVectoredPair`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgCopyDataVectored(
+	session: smart_socket.Session,
+	var payload: List[U8],
+) -> Unit ! smart_socket.SocketError {
+	var hdr = List[U8].WithCapacity(5)
+	hdr.Push(b'd')
+	storage.AppendU32BE(hdr, (4 + payload.Len()) as U32)
+	session.WriteVectoredPair(var hdr, var payload)
+}
+
+/// Emits a PostgreSQL `CopyData` (`'d'`) frame over an immutable `SharedBytes` payload with ZERO
+/// copying via `Session.WriteVectoredHeadShared`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgCopyDataShared(
+	session: smart_socket.Session,
+	payload: smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	var hdr = List[U8].WithCapacity(5)
+	hdr.Push(b'd')
+	storage.AppendU32BE(hdr, (4 + payload.Len()) as U32)
+	session.WriteVectoredHeadShared(var hdr, payload)
+}
+
+/// Emits a complete multi-chunk PostgreSQL COPY response (`CopyData*` + `CopyDone` +
+/// `CommandComplete` + optional `ReadyForQuery`) in a single `WriteVectoredSegments` call without
+/// concatenating any chunk payload.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun WritePgCopyStreamVectored(
+	session: smart_socket.Session,
+	chunks: List[smart_socket.SharedBytes],
+	commandTag: String,
+	readyFrame: ?smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	var segs = List[smart_socket.WriteSegment].WithCapacity(chunks.Len() * 2 + 2)
+	var i: I64 = 0
+	for i < chunks.Len() {
+		let ch = chunks[i]
+		let hdr = List[U8].WithCapacity(5)
+		hdr.Push(b'd')
+		storage.AppendU32BE(hdr, (4 + ch.Len()) as U32)
+		segs.Push(.Owned(hdr))
+		if ch.Len() > 0 {
+			segs.Push(.Shared(ch))
+		}
+		i += 1
+	}
+	let tail = List[U8].WithCapacity(24 + commandTag.Len())
+	WriteCopyDone(tail)
+	WriteCommandComplete(tail, commandTag)
+	segs.Push(.Owned(tail))
+	if let .Some(rf) = readyFrame {
+		segs.Push(.Shared(rf))
+	}
+	WritePgSegments(session, var segs)
+}

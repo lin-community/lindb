@@ -1,0 +1,450 @@
+//! Catalog serialization (TableSchema, IndexDef, CatalogState) and CRC32C WAL action framing.
+
+import storage_eng
+import std.strings
+
+pub const MAX_WAL_RECORD_BYTES: I64 = 4 * 1024 * 1024
+pub const SUPERBLOCK_PAGE_ID: I64 = 0
+const SUPERBLOCK_MAGIC: U32 = 0x4C494E44u32 // "LIND"
+const SUPERBLOCK_VERSION: U32 = 2u32
+
+// WAL record opcodes framed inside `storage` CRC32C WAL records.
+pub const WAL_OP_TX_BEGIN: U8 = 1u8
+pub const WAL_OP_ROW_PUT: U8 = 2u8
+pub const WAL_OP_ROW_DEL: U8 = 3u8
+pub const WAL_OP_CREATE_TABLE: U8 = 4u8
+pub const WAL_OP_DROP_TABLE: U8 = 5u8
+pub const WAL_OP_CREATE_INDEX: U8 = 6u8
+pub const WAL_OP_TX_COMMIT: U8 = 7u8
+pub const WAL_OP_TX_ABORT: U8 = 8u8
+pub const WAL_OP_ALTER_TABLE: U8 = 9u8
+
+// --- Catalog Serialization (Superblock Page 0 + Linked Catalog Pages) ---
+
+pub struct CatalogState {
+	pub nextTxId: I64
+	pub checkpointLsn: U64
+	pub tables: Map[String, TableSchema]
+	pub indexes: Map[String, IndexDef]
+}
+
+pub fun EncodeTableSchemaInto(dst: List[U8], tbl: TableSchema) -> Unit ! DbError {
+	try AppendStringLenU16(dst, tbl.name)
+	storage_eng.AppendU64LE(dst, tbl.pkIndex as U64)
+	storage_eng.AppendU64LE(dst, tbl.rootPageId as U64)
+	storage_eng.AppendU64LE(dst, tbl.nextRowId as U64)
+	AppendU16LE(dst, tbl.columns.Len() as U16)
+	var i: I64 = 0
+	for i < tbl.columns.Len() {
+		let c = tbl.columns[i]
+		try AppendStringLenU16(dst, c.name)
+		dst.Push(c.sqlType.ToTag())
+		var flags: U8 = 0u8
+		if c.primaryKey {
+			flags = flags | 1u8
+		}
+		if c.notNull {
+			flags = flags | 2u8
+		}
+		if c.unique {
+			flags = flags | 4u8
+		}
+		if c.defaultVal.IsSome() {
+			flags = flags | 8u8
+		}
+		dst.Push(flags)
+		if let .Some(dv) = c.defaultVal {
+			try EncodeSingleValueInto(dst, dv)
+		}
+		i += 1
+	}
+	// Foreign key constraints attached to this table.
+	AppendU16LE(dst, tbl.foreignKeys.Len() as U16)
+	var fi: I64 = 0
+	for fi < tbl.foreignKeys.Len() {
+		let fk = tbl.foreignKeys[fi]
+		try AppendStringLenU16(dst, fk.name)
+		try AppendStringLenU16(dst, fk.columnName)
+		try AppendStringLenU16(dst, fk.refTable)
+		try AppendStringLenU16(dst, fk.refColumn)
+		dst.Push(fk.onDelete.ToTag())
+		fi += 1
+	}
+	.Ok(.())
+}
+
+pub fun DecodeTableSchema(data: Slice[U8], startOff: I64) -> struct(TableSchema, I64) ! DbError {
+	let namePair = try ReadStringLenU16(data, startOff)
+	var pos = namePair.1
+	let pkIndex = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let rootPageId = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let nextRowId = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let colCount = try ReadU16LEChecked(data, pos) as I64
+	pos += 2
+	if colCount > MAX_ROW_COLS {
+		return .Err(DbError.New(.Corruption, "catalog table column count exceeds limit"))
+	}
+	let cols = List[ColumnDef].WithCapacity(colCount)
+	var i: I64 = 0
+	for i < colCount {
+		let cn = try ReadStringLenU16(data, pos)
+		pos = cn.1
+		if data.Len() - pos < 2 {
+			return .Err(DbError.New(.Corruption, "truncated catalog column def"))
+		}
+		let sqlType = match SqlType.FromTag(data[pos]) {
+			.Some(t) => t
+			.None => return .Err(DbError.New(.Corruption, "unknown catalog SqlType tag"))
+		}
+		let flags = data[pos + 1]
+		pos += 2
+		var defVal: ?SqlValue = .None
+		if (flags & 8u8) != 0u8 {
+			let dvp = try DecodeSingleValue(data, pos)
+			defVal = .Some(dvp.0)
+			pos = dvp.1
+		}
+		cols.Push(ColumnDef{
+			name: cn.0
+			sqlType: sqlType
+			primaryKey: (flags & 1u8) != 0u8
+			notNull: (flags & 2u8) != 0u8
+			unique: (flags & 4u8) != 0u8
+			defaultVal: defVal
+		})
+		i += 1
+	}
+	let fkCount = try ReadU16LEChecked(data, pos) as I64
+	pos += 2
+	if fkCount > 256 {
+		return .Err(DbError.New(.Corruption, "catalog foreign key count exceeds limit"))
+	}
+	let fks = List[ForeignKeyDef].WithCapacity(fkCount)
+	var fi: I64 = 0
+	for fi < fkCount {
+		let fName = try ReadStringLenU16(data, pos)
+		let fCol = try ReadStringLenU16(data, fName.1)
+		let fRefT = try ReadStringLenU16(data, fCol.1)
+		let fRefC = try ReadStringLenU16(data, fRefT.1)
+		pos = fRefC.1
+		if data.Len() - pos < 1 {
+			return .Err(DbError.New(.Corruption, "truncated catalog foreign key action"))
+		}
+		let act = match FkOnDelete.FromTag(data[pos]) {
+			.Some(a) => a
+			.None => return .Err(DbError.New(.Corruption, "unknown catalog FK action tag"))
+		}
+		pos += 1
+		fks.Push(ForeignKeyDef{
+			name: fName.0
+			columnName: fCol.0
+			refTable: fRefT.0
+			refColumn: fRefC.0
+			onDelete: act
+		})
+		fi += 1
+	}
+	.Ok(.(TableSchema{
+		name: namePair.0
+		columns: cols
+		pkIndex: pkIndex
+		rootPageId: rootPageId
+		nextRowId: nextRowId
+		foreignKeys: fks
+	}, pos))
+}
+
+pub fun EncodeIndexDefInto(dst: List[U8], idx: IndexDef) -> Unit ! DbError {
+	let cols = idx.EffectiveColNames()
+	let idxs = idx.EffectiveColIndices()
+	let firstCol = if cols.Len() > 0 {
+		cols[0]
+	} else {
+		idx.columnName
+	}
+	let firstIdx = if idxs.Len() > 0 {
+		idxs[0]
+	} else {
+		idx.colIndex
+	}
+	try AppendStringLenU16(dst, idx.name)
+	try AppendStringLenU16(dst, idx.tableName)
+	try AppendStringLenU16(dst, firstCol)
+	storage_eng.AppendU64LE(dst, firstIdx as U64)
+	dst.Push(if idx.unique { 1u8 } else { 0u8 })
+	storage_eng.AppendU64LE(dst, idx.rootPageId as U64)
+	AppendU16LE(dst, cols.Len() as U16)
+	var i: I64 = 0
+	for i < cols.Len() {
+		try AppendStringLenU16(dst, cols[i])
+		storage_eng.AppendU64LE(dst, idxs[i] as U64)
+		i += 1
+	}
+	.Ok(.())
+}
+
+pub fun DecodeIndexDef(data: Slice[U8], startOff: I64) -> struct(IndexDef, I64) ! DbError {
+	let n = try ReadStringLenU16(data, startOff)
+	let t = try ReadStringLenU16(data, n.1)
+	let c = try ReadStringLenU16(data, t.1)
+	var pos = c.1
+	let colIdx = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	if data.Len() - pos < 9 {
+		return .Err(DbError.New(.Corruption, "truncated catalog index def"))
+	}
+	let uniq = data[pos] != 0u8
+	pos += 1
+	let rootId = try ReadU64LEChecked(data, pos) as I64
+	pos += 8
+	let compCount = try ReadU16LEChecked(data, pos) as I64
+	pos += 2
+	if compCount > 64 {
+		return .Err(DbError.New(.Corruption, "composite index column count exceeds limit"))
+	}
+	let colNames = List[String].WithCapacity(compCount)
+	let colIdxs = List[I64].WithCapacity(compCount)
+	var i: I64 = 0
+	for i < compCount {
+		let cp = try ReadStringLenU16(data, pos)
+		pos = cp.1
+		let ci = try ReadU64LEChecked(data, pos) as I64
+		pos += 8
+		colNames.Push(cp.0)
+		colIdxs.Push(ci)
+		i += 1
+	}
+	.Ok(.(IndexDef{
+		name: n.0
+		tableName: t.0
+		columnName: c.0
+		colIndex: colIdx
+		unique: uniq
+		rootPageId: rootId
+		columnNames: colNames
+		colIndices: colIdxs
+	}, pos))
+}
+
+pub fun EncodeCatalogPayload(cat: CatalogState) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(256)
+	storage_eng.AppendU64LE(dst, cat.nextTxId as U64)
+	storage_eng.AppendU64LE(dst, cat.checkpointLsn)
+	let tKeys = cat.tables.Keys()
+	storage_eng.AppendU32LE(dst, tKeys.Len() as U32)
+	var i: I64 = 0
+	for i < tKeys.Len() {
+		if let .Some(tbl) = cat.tables.Get(tKeys[i]) {
+			try EncodeTableSchemaInto(dst, tbl)
+		}
+		i += 1
+	}
+	let iKeys = cat.indexes.Keys()
+	storage_eng.AppendU32LE(dst, iKeys.Len() as U32)
+	var j: I64 = 0
+	for j < iKeys.Len() {
+		if let .Some(idx) = cat.indexes.Get(iKeys[j]) {
+			try EncodeIndexDefInto(dst, idx)
+		}
+		j += 1
+	}
+	.Ok(dst)
+}
+
+pub fun DecodeCatalogPayload(data: Slice[U8]) -> CatalogState ! DbError {
+	let nextTx = try ReadU64LEChecked(data, 0) as I64
+	let ckptLsn = try ReadU64LEChecked(data, 8)
+	let tCount = try ReadU32LEChecked(data, 16) as I64
+	var pos: I64 = 20
+	if tCount < 0 || tCount > 10000 {
+		return .Err(DbError.New(.Corruption, "invalid catalog table count"))
+	}
+	let tables: Map[String, TableSchema] = [:]
+	var i: I64 = 0
+	for i < tCount {
+		let pair = try DecodeTableSchema(data, pos)
+		tables.Set(pair.0.name.ToAsciiLower(), pair.0)
+		pos = pair.1
+		i += 1
+	}
+	let iCount = try ReadU32LEChecked(data, pos) as I64
+	pos += 4
+	if iCount < 0 || iCount > 20000 {
+		return .Err(DbError.New(.Corruption, "invalid catalog index count"))
+	}
+	let indexes: Map[String, IndexDef] = [:]
+	var j: I64 = 0
+	for j < iCount {
+		let pair = try DecodeIndexDef(data, pos)
+		indexes.Set(pair.0.name.ToAsciiLower(), pair.0)
+		pos = pair.1
+		j += 1
+	}
+	.Ok(CatalogState{
+		nextTxId: nextTx
+		checkpointLsn: ckptLsn
+		tables: tables
+		indexes: indexes
+	})
+}
+
+// --- WAL Record Encoding & Decoding ---
+
+pub enum WalAction {
+	TxBegin(I64)
+	RowPut(I64, String, List[U8], List[U8])
+	RowDel(I64, String, List[U8])
+	CreateTable(I64, TableSchema)
+	DropTable(I64, String)
+	CreateIndex(I64, IndexDef)
+	AlterTable(I64, String, TableSchema, List[IndexDef])
+	TxCommit(I64)
+	TxAbort(I64)
+}
+
+pub fun EncodeWalAction(act: WalAction) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(64)
+	match act {
+		.TxBegin(txId) => {
+			dst.Push(WAL_OP_TX_BEGIN)
+			storage_eng.AppendU64LE(dst, txId as U64)
+		}
+		.RowPut(txId, tableName, pkKey, valBytes) => {
+			dst.Push(WAL_OP_ROW_PUT)
+			storage_eng.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, tableName)
+			AppendU16LE(dst, pkKey.Len() as U16)
+			if pkKey.Len() > 0 {
+				dst.AppendSlice(pkKey.AsSlice())
+			}
+			AppendBytesLenU32(dst, valBytes.AsSlice())
+		}
+		.RowDel(txId, tableName, pkKey) => {
+			dst.Push(WAL_OP_ROW_DEL)
+			storage_eng.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, tableName)
+			AppendU16LE(dst, pkKey.Len() as U16)
+			if pkKey.Len() > 0 {
+				dst.AppendSlice(pkKey.AsSlice())
+			}
+		}
+		.CreateTable(txId, schema) => {
+			dst.Push(WAL_OP_CREATE_TABLE)
+			storage_eng.AppendU64LE(dst, txId as U64)
+			try EncodeTableSchemaInto(dst, schema)
+		}
+		.DropTable(txId, tableName) => {
+			dst.Push(WAL_OP_DROP_TABLE)
+			storage_eng.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, tableName)
+		}
+		.CreateIndex(txId, idx) => {
+			dst.Push(WAL_OP_CREATE_INDEX)
+			storage_eng.AppendU64LE(dst, txId as U64)
+			try EncodeIndexDefInto(dst, idx)
+		}
+		.AlterTable(txId, oldTableName, newSchema, updatedIndexes) => {
+			dst.Push(WAL_OP_ALTER_TABLE)
+			storage_eng.AppendU64LE(dst, txId as U64)
+			try AppendStringLenU16(dst, oldTableName)
+			try EncodeTableSchemaInto(dst, newSchema)
+			AppendU16LE(dst, updatedIndexes.Len() as U16)
+			var ii: I64 = 0
+			for ii < updatedIndexes.Len() {
+				try EncodeIndexDefInto(dst, updatedIndexes[ii])
+				ii += 1
+			}
+		}
+		.TxCommit(txId) => {
+			dst.Push(WAL_OP_TX_COMMIT)
+			storage_eng.AppendU64LE(dst, txId as U64)
+		}
+		.TxAbort(txId) => {
+			dst.Push(WAL_OP_TX_ABORT)
+			storage_eng.AppendU64LE(dst, txId as U64)
+		}
+	}
+	.Ok(dst)
+}
+
+pub fun DecodeWalAction(data: Slice[U8]) -> WalAction ! DbError {
+	if data.Len() < 9 {
+		return .Err(DbError.New(.Corruption, "truncated WAL action payload"))
+	}
+	let op = data[0]
+	let txId = try ReadU64LEChecked(data, 1) as I64
+	if op == WAL_OP_TX_BEGIN {
+		return .Ok(.TxBegin(txId))
+	}
+	if op == WAL_OP_TX_COMMIT {
+		return .Ok(.TxCommit(txId))
+	}
+	if op == WAL_OP_TX_ABORT {
+		return .Ok(.TxAbort(txId))
+	}
+	if op == WAL_OP_ROW_PUT {
+		let tn = try ReadStringLenU16(data, 9)
+		var pos = tn.1
+		let pkLen = try ReadU16LEChecked(data, pos) as I64
+		pos += 2
+		if data.Len() - pos < pkLen {
+			return .Err(DbError.New(.Corruption, "truncated WAL ROW_PUT key"))
+		}
+		let pk = List[U8].WithCapacity(pkLen)
+		if pkLen > 0 {
+			pk.AppendSlice(data[pos..pos + pkLen])
+		}
+		pos += pkLen
+		let vp = try ReadBytesLenU32(data, pos, MAX_WAL_RECORD_BYTES)
+		return .Ok(.RowPut(txId, tn.0, pk, vp.0))
+	}
+	if op == WAL_OP_ROW_DEL {
+		let tn = try ReadStringLenU16(data, 9)
+		var pos = tn.1
+		let pkLen = try ReadU16LEChecked(data, pos) as I64
+		pos += 2
+		if data.Len() - pos < pkLen {
+			return .Err(DbError.New(.Corruption, "truncated WAL ROW_DEL key"))
+		}
+		let pk = List[U8].WithCapacity(pkLen)
+		if pkLen > 0 {
+			pk.AppendSlice(data[pos..pos + pkLen])
+		}
+		return .Ok(.RowDel(txId, tn.0, pk))
+	}
+	if op == WAL_OP_CREATE_TABLE {
+		let tp = try DecodeTableSchema(data, 9)
+		return .Ok(.CreateTable(txId, tp.0))
+	}
+	if op == WAL_OP_DROP_TABLE {
+		let tn = try ReadStringLenU16(data, 9)
+		return .Ok(.DropTable(txId, tn.0))
+	}
+	if op == WAL_OP_CREATE_INDEX {
+		let ip = try DecodeIndexDef(data, 9)
+		return .Ok(.CreateIndex(txId, ip.0))
+	}
+	if op == WAL_OP_ALTER_TABLE {
+		let oldName = try ReadStringLenU16(data, 9)
+		let tp = try DecodeTableSchema(data, oldName.1)
+		var pos = tp.1
+		let idxCnt = try ReadU16LEChecked(data, pos) as I64
+		pos += 2
+		if idxCnt > 1024 {
+			return .Err(DbError.New(.Corruption, "WAL ALTER_TABLE index count exceeds limit"))
+		}
+		let idxs = List[IndexDef].WithCapacity(idxCnt)
+		var ii: I64 = 0
+		for ii < idxCnt {
+			let ip = try DecodeIndexDef(data, pos)
+			idxs.Push(ip.0)
+			pos = ip.1
+			ii += 1
+		}
+		return .Ok(.AlterTable(txId, oldName.0, tp.0, idxs))
+	}
+	.Err(DbError.New(.Corruption, "unknown WAL action opcode"))
+}

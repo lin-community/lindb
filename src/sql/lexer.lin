@@ -1,0 +1,423 @@
+//! SQL lexer (`TokenizeSql`) and multi-statement splitter (`SplitSqlStatements`).
+
+import lindb.storage
+import std.strings
+
+enum TokKind {
+	Eof
+	Ident
+	IntLit
+	FloatLit
+	StrLit
+	Param
+	LParen
+	RParen
+	Comma
+	Dot
+	Semi
+	Plus
+	Minus
+	Star
+	Slash
+	Percent
+	Concat
+	Eq
+	Neq
+	Lt
+	Le
+	Gt
+	Ge
+}
+
+def TokKind: Eq {
+	pub fun Eq(self, other: TokKind) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+struct Token {
+	kind: TokKind
+	text: String
+	upper: String
+	pos: I64
+}
+
+fun IsIdentStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fun IsIdentCont(b: U8) -> Bool {
+	IsIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+fun TokenizeSql(sql: String) -> List[Token] ! storage.DbError {
+	let raw = sql.Bytes()
+	let n = raw.Len()
+	if n > MAX_SQL_BYTES {
+		return .Err(storage.DbError.New(.Syntax, "SQL statement exceeds MAX_SQL_BYTES (1 MiB)"))
+	}
+	let toks: List[Token] = []
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			i += 1
+			continue
+		}
+		if b == b'-' && n - i >= 2 && raw[i + 1] == b'-' {
+			i += 2
+			for i < n && raw[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if b == b'/' && n - i >= 2 && raw[i + 1] == b'*' {
+			i += 2
+			var closed = false
+			for n - i >= 2 {
+				if raw[i] == b'*' && raw[i + 1] == b'/' {
+					i += 2
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed {
+				return .Err(storage.DbError.New(.Syntax, "unterminated block comment"))
+			}
+			continue
+		}
+		let start = i
+		if b == b'\'' {
+			i += 1
+			let sb = StringBuilder.WithCapacity(16)
+			var closed = false
+			for i < n {
+				let c = raw[i]
+				if c == b'\'' {
+					if n - i >= 2 && raw[i + 1] == b'\'' {
+						sb.AppendByte(b'\'')
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					sb.AppendByte(c)
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(storage.DbError.New(.Syntax, "unterminated string literal"))
+			}
+			let val = sb.Build()
+			toks.Push(Token{
+				kind: .StrLit
+				text: val
+				upper: val
+				pos: start
+			})
+			continue
+		}
+		if b == b'"' {
+			i += 1
+			let sb = StringBuilder.WithCapacity(16)
+			var closed = false
+			for i < n {
+				let c = raw[i]
+				if c == b'"' {
+					if n - i >= 2 && raw[i + 1] == b'"' {
+						sb.AppendByte(b'"')
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					sb.AppendByte(c)
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(storage.DbError.New(.Syntax, "unterminated quoted identifier"))
+			}
+			let id = sb.Build()
+			toks.Push(Token{
+				kind: .Ident
+				text: id
+				upper: id.ToAsciiUpper()
+				pos: start
+			})
+			continue
+		}
+		if b == b'$' {
+			i += 1
+			let dStart = i
+			for i < n && raw[i] >= b'0' && raw[i] <= b'9' {
+				i += 1
+			}
+			if i == dStart {
+				return .Err(storage.DbError.New(.Syntax, "expected parameter index after '$'"))
+			}
+			let numStr = String.FromBytes(raw[dStart..i])
+			toks.Push(Token{
+				kind: .Param
+				text: numStr
+				upper: numStr
+				pos: start
+			})
+			continue
+		}
+		if b >= b'0' && b <= b'9' {
+			var isFloat = false
+			for i < n && raw[i] >= b'0' && raw[i] <= b'9' {
+				i += 1
+			}
+			if i < n && raw[i] == b'.' && n - i >= 2 && raw[i + 1] >= b'0' && raw[i + 1] <= b'9' {
+				isFloat = true
+				i += 1
+				for i < n && raw[i] >= b'0' && raw[i] <= b'9' {
+					i += 1
+				}
+			}
+			let lit = String.FromBytes(raw[start..i])
+			toks.Push(Token{
+				kind: if isFloat {
+					TokKind.FloatLit
+				} else {
+					TokKind.IntLit
+				}
+				text: lit
+				upper: lit
+				pos: start
+			})
+			continue
+		}
+		if IsIdentStart(b) {
+			i += 1
+			for i < n && IsIdentCont(raw[i]) {
+				i += 1
+			}
+			let s = String.FromBytes(raw[start..i])
+			toks.Push(Token{
+				kind: .Ident
+				text: s
+				upper: s.ToAsciiUpper()
+				pos: start
+			})
+			continue
+		}
+		if n - i >= 2 {
+			let b2 = raw[i + 1]
+			if (b == b'!' && b2 == b'=') || (b == b'<' && b2 == b'>') {
+				toks.Push(Token{
+					kind: .Neq
+					text: "!="
+					upper: "!="
+					pos: start
+				})
+				i += 2
+				continue
+			}
+			if b == b'<' && b2 == b'=' {
+				toks.Push(Token{
+					kind: .Le
+					text: "<="
+					upper: "<="
+					pos: start
+				})
+				i += 2
+				continue
+			}
+			if b == b'>' && b2 == b'=' {
+				toks.Push(Token{
+					kind: .Ge
+					text: ">="
+					upper: ">="
+					pos: start
+				})
+				i += 2
+				continue
+			}
+			if b == b'|' && b2 == b'|' {
+				toks.Push(Token{
+					kind: .Concat
+					text: "||"
+					upper: "||"
+					pos: start
+				})
+				i += 2
+				continue
+			}
+		}
+		i += 1
+		if b == b'(' {
+			toks.Push(Token{
+				kind: .LParen
+				text: "("
+				upper: "("
+				pos: start
+			})
+		} else if b == b')' {
+			toks.Push(Token{
+				kind: .RParen
+				text: ")"
+				upper: ")"
+				pos: start
+			})
+		} else if b == b',' {
+			toks.Push(Token{
+				kind: .Comma
+				text: ","
+				upper: ","
+				pos: start
+			})
+		} else if b == b'.' {
+			toks.Push(Token{
+				kind: .Dot
+				text: "."
+				upper: "."
+				pos: start
+			})
+		} else if b == b';' {
+			toks.Push(Token{
+				kind: .Semi
+				text: ";"
+				upper: ";"
+				pos: start
+			})
+		} else if b == b'+' {
+			toks.Push(Token{
+				kind: .Plus
+				text: "+"
+				upper: "+"
+				pos: start
+			})
+		} else if b == b'-' {
+			toks.Push(Token{
+				kind: .Minus
+				text: "-"
+				upper: "-"
+				pos: start
+			})
+		} else if b == b'*' {
+			toks.Push(Token{
+				kind: .Star
+				text: "*"
+				upper: "*"
+				pos: start
+			})
+		} else if b == b'/' {
+			toks.Push(Token{
+				kind: .Slash
+				text: "/"
+				upper: "/"
+				pos: start
+			})
+		} else if b == b'%' {
+			toks.Push(Token{
+				kind: .Percent
+				text: "%"
+				upper: "%"
+				pos: start
+			})
+		} else if b == b'=' {
+			toks.Push(Token{
+				kind: .Eq
+				text: "="
+				upper: "="
+				pos: start
+			})
+		} else if b == b'<' {
+			toks.Push(Token{
+				kind: .Lt
+				text: "<"
+				upper: "<"
+				pos: start
+			})
+		} else if b == b'>' {
+			toks.Push(Token{
+				kind: .Gt
+				text: ">"
+				upper: ">"
+				pos: start
+			})
+		} else {
+			return .Err(storage.DbError.New(.Syntax, "unexpected character in SQL at byte " + start.ToString()))
+		}
+	}
+	toks.Push(Token{
+		kind: .Eof
+		text: ""
+		upper: ""
+		pos: n
+	})
+	.Ok(toks)
+}
+
+/// Splits a PostgreSQL simple-query string into individual statements separated by `;`
+/// while respecting single-quoted strings, double-quoted identifiers, and comments.
+pub fun SplitSqlStatements(sql: String) -> List[String] {
+	let raw = sql.Bytes()
+	let n = raw.Len()
+	let out: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	var inSingle = false
+	var inDouble = false
+	for i < n {
+		let b = raw[i]
+		if inSingle {
+			if b == b'\'' {
+				if n - i >= 2 && raw[i + 1] == b'\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i += 1
+			continue
+		}
+		if inDouble {
+			if b == b'"' {
+				if n - i >= 2 && raw[i + 1] == b'"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'\'' {
+			inSingle = true
+			i += 1
+		} else if b == b'"' {
+			inDouble = true
+			i += 1
+		} else if b == b'-' && n - i >= 2 && raw[i + 1] == b'-' {
+			i += 2
+			for i < n && raw[i] != b'\n' {
+				i += 1
+			}
+		} else if b == b';' {
+			let seg = String.FromBytes(raw[start..i]).Trim()
+			if seg.Len() > 0 {
+				out.Push(seg)
+			}
+			i += 1
+			start = i
+		} else {
+			i += 1
+		}
+	}
+	if start < n {
+		let tail = String.FromBytes(raw[start..n]).Trim()
+		if tail.Len() > 0 {
+			out.Push(tail)
+		}
+	}
+	out
+}

@@ -1,0 +1,377 @@
+//! Recursive-descent SQL statement parser (`ParseSql`, DML, SELECT, TCL, EXPLAIN).
+
+import lindb.storage
+import std.strings
+
+struct SqlParser {
+	toks: List[Token]
+	pos: I64
+	subqueryDepth: I64
+}
+
+def SqlParser {
+	internal fun Peek(self) -> Token {
+		self.toks[self.pos]
+	}
+
+	internal fun PeekAt(self, delta: I64) -> Token {
+		let idx = self.pos + delta
+		if idx < self.toks.Len() {
+			self.toks[idx]
+		} else {
+			self.toks[self.toks.Len() - 1]
+		}
+	}
+
+	internal fun Next(var self) -> Token {
+		let t = self.toks[self.pos]
+		if self.pos + 1 < self.toks.Len() {
+			self.pos += 1
+		}
+		t
+	}
+
+	internal fun IsKw(self, kw: String) -> Bool {
+		let t = self.Peek()
+		t.kind == .Ident && t.upper == kw
+	}
+
+	internal fun EatKw(var self, kw: String) -> Bool {
+		if self.IsKw(kw) {
+			_ = self.Next()
+			true
+		} else {
+			false
+		}
+	}
+
+	internal fun ExpectKw(var self, kw: String) -> Unit ! storage.DbError {
+		if !self.EatKw(kw) {
+			return .Err(storage.DbError.New(.Syntax, "expected keyword " + kw + ", got '" + self.Peek().text + "'"))
+		}
+		.Ok(.())
+	}
+
+	internal fun ExpectKind(var self, kind: TokKind, label: String) -> Token ! storage.DbError {
+		let t = self.Peek()
+		if t.kind != kind {
+			return .Err(storage.DbError.New(.Syntax, "expected " + label + ", got '" + t.text + "'"))
+		}
+		.Ok(self.Next())
+	}
+
+	internal fun ExpectIdent(var self) -> String ! storage.DbError {
+		let t = self.Peek()
+		if t.kind != .Ident {
+			return .Err(storage.DbError.New(.Syntax, "expected identifier, got '" + t.text + "'"))
+		}
+		_ = self.Next()
+		.Ok(t.text)
+	}
+
+	internal fun ParseStmt(var self, depth: I64) -> Stmt ! storage.DbError {
+		if depth > 8 {
+			return .Err(storage.DbError.New(.DepthExceeded, "nested EXPLAIN depth exceeded"))
+		}
+		if self.EatKw("EXPLAIN") {
+			let inner = try self.ParseStmt(depth + 1)
+			return .Ok(.Explain(box inner))
+		}
+		if self.EatKw("BEGIN") {
+			_ = self.EatKw("TRANSACTION")
+			return .Ok(.Begin)
+		}
+		if self.EatKw("START") {
+			try self.ExpectKw("TRANSACTION")
+			return .Ok(.Begin)
+		}
+		if self.EatKw("COMMIT") {
+			_ = self.EatKw("TRANSACTION")
+			return .Ok(.Commit)
+		}
+		if self.EatKw("ROLLBACK") {
+			_ = self.EatKw("TRANSACTION")
+			return .Ok(.Rollback)
+		}
+		if self.EatKw("CHECKPOINT") {
+			return .Ok(.Checkpoint)
+		}
+		if self.EatKw("SET") {
+			let sb = StringBuilder.WithCapacity(32)
+			for self.Peek().kind != .Eof && self.Peek().kind != .Semi {
+				if sb.Len() > 0 {
+					sb.AppendByte(b' ')
+				}
+				sb.Append(self.Next().text)
+			}
+			return .Ok(.SetNoop(sb.Build().Trim()))
+		}
+		if self.EatKw("SHOW") {
+			let param = try self.ExpectIdent()
+			return .Ok(.ShowParam(param.ToAsciiLower()))
+		}
+		if self.EatKw("CREATE") {
+			return self.ParseCreate()
+		}
+		if self.EatKw("ALTER") {
+			return self.ParseAlterTable()
+		}
+		if self.EatKw("DROP") {
+			try self.ExpectKw("TABLE")
+			var ifExists = false
+			if self.EatKw("IF") {
+				try self.ExpectKw("EXISTS")
+				ifExists = true
+			}
+			let name = try self.ExpectIdent()
+			return .Ok(.DropTable(ifExists, name))
+		}
+		if self.EatKw("INSERT") {
+			return self.ParseInsert()
+		}
+		if self.EatKw("SELECT") {
+			let s = try self.ParseSelect()
+			return .Ok(.Select(s))
+		}
+		if self.EatKw("UPDATE") {
+			return self.ParseUpdate()
+		}
+		if self.EatKw("DELETE") {
+			return self.ParseDelete()
+		}
+		.Err(storage.DbError.New(.Syntax, "unexpected SQL token: '" + self.Peek().text + "'"))
+	}
+
+	internal fun ParseInsert(var self) -> Stmt ! storage.DbError {
+		try self.ExpectKw("INTO")
+		let tblName = try self.ExpectIdent()
+		let colNames: List[String] = []
+		if self.Peek().kind == .LParen {
+			_ = self.Next()
+			for true {
+				colNames.Push(try self.ExpectIdent())
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+		}
+		try self.ExpectKw("VALUES")
+		let rows: List[List[Expr]] = []
+		for true {
+			_ = try self.ExpectKind(.LParen, "'('")
+			let rowExprs: List[Expr] = []
+			for true {
+				rowExprs.Push(try self.ParseExpr(0))
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+			rows.Push(rowExprs)
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		.Ok(.Insert(tblName, colNames, rows))
+	}
+
+	internal fun IsClauseStarter(self) -> Bool {
+		self.IsKw("FROM") || self.IsKw("WHERE") || self.IsKw("JOIN") || self.IsKw("INNER") ||
+			self.IsKw("LEFT") || self.IsKw("ON") || self.IsKw("GROUP") || self.IsKw("HAVING") ||
+			self.IsKw("ORDER") || self.IsKw("LIMIT") || self.IsKw("OFFSET")
+	}
+
+	internal fun ParseSelect(var self) -> SelectStmt ! storage.DbError {
+		let distinct = self.EatKw("DISTINCT")
+		let items: List[SelectItem] = []
+		for true {
+			let expr = if self.Peek().kind == .Star {
+				_ = self.Next()
+				Expr.Star("")
+			} else if self.Peek().kind == .Ident && self.PeekAt(1).kind == .Dot && self.PeekAt(2).kind == .Star {
+				let alias = self.Next().text
+				_ = self.Next()
+				_ = self.Next()
+				Expr.Star(alias)
+			} else {
+				try self.ParseExpr(0)
+			}
+			var alias = ""
+			if self.EatKw("AS") {
+				alias = try self.ExpectIdent()
+			} else if self.Peek().kind == .Ident && !self.IsClauseStarter() {
+				alias = self.Next().text
+			}
+			items.Push(SelectItem{ expr: expr; alias: alias })
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+
+		var fromTable = ""
+		var fromAlias = ""
+		let joins: List[JoinClause] = []
+		if self.EatKw("FROM") {
+			fromTable = try self.ExpectIdent()
+			if self.EatKw("AS") {
+				fromAlias = try self.ExpectIdent()
+			} else if self.Peek().kind == .Ident && !self.IsClauseStarter() {
+				fromAlias = self.Next().text
+			}
+			for true {
+				var jk = JoinKind.Inner
+				var hasJoin = false
+				if self.EatKw("JOIN") {
+					hasJoin = true
+				} else if self.EatKw("INNER") {
+					try self.ExpectKw("JOIN")
+					hasJoin = true
+				} else if self.EatKw("LEFT") {
+					_ = self.EatKw("OUTER")
+					try self.ExpectKw("JOIN")
+					jk = .Left
+					hasJoin = true
+				}
+				if !hasJoin {
+					break
+				}
+				let jt = try self.ExpectIdent()
+				var ja = ""
+				if self.EatKw("AS") {
+					ja = try self.ExpectIdent()
+				} else if self.Peek().kind == .Ident && !self.IsClauseStarter() {
+					ja = self.Next().text
+				}
+				try self.ExpectKw("ON")
+				let onExpr = try self.ParseExpr(0)
+				joins.Push(JoinClause{
+					kind: jk
+					tableName: jt
+					alias: ja
+					onExpr: onExpr
+				})
+			}
+		}
+
+		var whereExpr: ?Expr = .None
+		if self.EatKw("WHERE") {
+			whereExpr = .Some(try self.ParseExpr(0))
+		}
+
+		let groupBy: List[Expr] = []
+		if self.EatKw("GROUP") {
+			try self.ExpectKw("BY")
+			for true {
+				groupBy.Push(try self.ParseExpr(0))
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+		}
+
+		var havingExpr: ?Expr = .None
+		if self.EatKw("HAVING") {
+			havingExpr = .Some(try self.ParseExpr(0))
+		}
+
+		let orderBy: List[OrderByItem] = []
+		if self.EatKw("ORDER") {
+			try self.ExpectKw("BY")
+			for true {
+				let e = try self.ParseExpr(0)
+				var desc = false
+				if self.EatKw("DESC") {
+					desc = true
+				} else {
+					_ = self.EatKw("ASC")
+				}
+				orderBy.Push(OrderByItem{ expr: e; desc: desc })
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+		}
+
+		var limitExpr: ?Expr = .None
+		if self.EatKw("LIMIT") {
+			limitExpr = .Some(try self.ParseExpr(0))
+		}
+		var offsetExpr: ?Expr = .None
+		if self.EatKw("OFFSET") {
+			offsetExpr = .Some(try self.ParseExpr(0))
+		}
+
+		.Ok(SelectStmt{
+			distinct: distinct
+			items: items
+			fromTable: fromTable
+			fromAlias: fromAlias
+			joins: joins
+			whereExpr: whereExpr
+			groupBy: groupBy
+			havingExpr: havingExpr
+			orderBy: orderBy
+			limitExpr: limitExpr
+			offsetExpr: offsetExpr
+		})
+	}
+
+	internal fun ParseUpdate(var self) -> Stmt ! storage.DbError {
+		let tblName = try self.ExpectIdent()
+		try self.ExpectKw("SET")
+		let assigns: List[Assignment] = []
+		for true {
+			let col = try self.ExpectIdent()
+			_ = try self.ExpectKind(.Eq, "'='")
+			let val = try self.ParseExpr(0)
+			assigns.Push(Assignment{ colName: col; value: val })
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		var whereExpr: ?Expr = .None
+		if self.EatKw("WHERE") {
+			whereExpr = .Some(try self.ParseExpr(0))
+		}
+		.Ok(.Update(tblName, assigns, whereExpr))
+	}
+
+	internal fun ParseDelete(var self) -> Stmt ! storage.DbError {
+		try self.ExpectKw("FROM")
+		let tblName = try self.ExpectIdent()
+		var whereExpr: ?Expr = .None
+		if self.EatKw("WHERE") {
+			whereExpr = .Some(try self.ParseExpr(0))
+		}
+		.Ok(.Delete(tblName, whereExpr))
+	}
+}
+
+/// Parses a single SQL statement (ignoring optional trailing semicolons).
+pub fun ParseSql(sql: String) -> Stmt ! storage.DbError {
+	let toks = try TokenizeSql(sql)
+	var p = SqlParser{ toks: toks; pos: 0; subqueryDepth: 0 }
+	let stmt = try p.ParseStmt(0)
+	for p.Peek().kind == .Semi {
+		_ = p.Next()
+	}
+	if p.Peek().kind != .Eof {
+		return .Err(storage.DbError.New(.Syntax, "unexpected trailing token: '" + p.Peek().text + "'"))
+	}
+	.Ok(stmt)
+}

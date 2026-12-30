@@ -1,0 +1,124 @@
+//! MVCC Snapshot Isolation types (`MvccSnapshot`, `StagedWrite`, `TxState`) and fast hex-key encoding.
+
+/// Immutable snapshot captured at `BEGIN` (or per-statement in autocommit).
+pub struct MvccSnapshot {
+	pub txId: I64
+	pub maxCommittedAtStart: I64
+	pub persistedMaxTx: I64
+	pub activeAtStart: List[I64]
+}
+
+def MvccSnapshot {
+	pub fun IsTxVisible(self, writerTxId: I64, committedTxs: Map[I64, Bool]) -> Bool {
+		if writerTxId == self.txId {
+			return true
+		}
+		if writerTxId <= 0 {
+			return true
+		}
+		if writerTxId > self.maxCommittedAtStart {
+			return false
+		}
+		if writerTxId > self.persistedMaxTx && !committedTxs.Has(writerTxId) {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.activeAtStart.Len() {
+			if self.activeAtStart[i] == writerTxId {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+
+	/// Returns `true` if `ver` is visible under this snapshot.
+	pub fun IsVersionVisible(self, ver: VersionedRow, committedTxs: Map[I64, Bool]) -> Bool {
+		if !self.IsTxVisible(ver.xmin, committedTxs) {
+			return false
+		}
+		if ver.xmax == 0 {
+			return true
+		}
+		!self.IsTxVisible(ver.xmax, committedTxs)
+	}
+}
+
+/// Staged write operation buffered in an explicit transaction until `COMMIT`.
+pub enum StagedWriteKind {
+	Put(List[SqlValue])
+	Delete
+}
+
+pub struct StagedWrite {
+	pub tableName: String
+	pub pkHex: String
+	pub pkBytes: List[U8]
+	pub kind: StagedWriteKind
+	pub rowKey: String = ""
+}
+
+/// Active MVCC transaction state.
+pub struct TxState {
+	pub snapshot: MvccSnapshot
+	pub writes: List[StagedWrite]
+	pub writeMap: Map[String, StagedWrite]
+	pub active: Bool
+	pub failed: Bool
+}
+
+def TxState {
+	pub fun New(snap: MvccSnapshot) -> TxState {
+		TxState{
+			snapshot: snap
+			writes: []
+			writeMap: [:]
+			active: true
+			failed: false
+		}
+	}
+}
+
+pub fun BytesToHexKey(b: Slice[U8]) -> String {
+	let n = b.Len()
+	if n <= 32 {
+		var buf: Array[U8, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			let v = b[i]
+			let hi = (v >> 4u8) & 0x0Fu8
+			let lo = v & 0x0Fu8
+			buf[i * 2] = if hi < 10u8 {
+				b'0' + hi
+			} else {
+				b'a' + (hi - 10u8)
+			}
+			buf[i * 2 + 1] = if lo < 10u8 {
+				b'0' + lo
+			} else {
+				b'a' + (lo - 10u8)
+			}
+			i += 1
+		}
+		return String.FromBytes(buf.AsSlice()[0..n * 2])
+	}
+	let out = List[U8].WithCapacity(n * 2)
+	var i: I64 = 0
+	for i < n {
+		let v = b[i]
+		let hi = (v >> 4u8) & 0x0Fu8
+		let lo = v & 0x0Fu8
+		out.Push(if hi < 10u8 {
+			b'0' + hi
+		} else {
+			b'a' + (hi - 10u8)
+		})
+		out.Push(if lo < 10u8 {
+			b'0' + lo
+		} else {
+			b'a' + (lo - 10u8)
+		})
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}

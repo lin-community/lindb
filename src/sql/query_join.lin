@@ -1,0 +1,244 @@
+//! SQL Join Operator strategies: O(N+M) Hash Join for equi-joins with Nested-Loop fallback.
+
+import lindb.storage
+
+struct EquiJoinSpec {
+	leftColIdx: I64
+	rightColIdx: I64
+	hasResidual: Bool
+}
+
+fun FindUniqueColInLeft(leftAliases: List[String], leftCols: List[String], ta: String, cn: String) -> I64 {
+	let hasTa = ta.Len() > 0
+	var found: I64 = -1
+	var i: I64 = 0
+	for i < leftCols.Len() {
+		if storage.AsciiEqIgnoreCase(leftCols[i], cn) {
+			if !hasTa || storage.AsciiEqIgnoreCase(leftAliases[i], ta) {
+				if found >= 0 {
+					return -1
+				}
+				found = i
+			}
+		}
+		i += 1
+	}
+	found
+}
+
+fun FindUniqueColInRight(rightAlias: String, rightTbl: storage.TableSchema, ta: String, cn: String) -> I64 {
+	if ta.Len() > 0 && !storage.AsciiEqIgnoreCase(ta, rightAlias) {
+		return -1
+	}
+	rightTbl.FindColumn(cn)
+}
+
+/// Attempts to extract an equi-join key pair `(leftColIdx, rightColIdx)` from `onExpr` so
+/// the query engine can dispatch to O(N+M) HashJoin instead of O(N*M) NestedLoopJoin.
+fun TryExtractEquiJoin(
+	onExpr: Expr,
+	leftAliases: List[String],
+	leftCols: List[String],
+	rightAlias: String,
+	rightTbl: storage.TableSchema,
+) -> ?EquiJoinSpec {
+	let conjuncts: List[Expr] = []
+	CollectAndConjuncts(onExpr, conjuncts)
+	let hasRes = conjuncts.Len() > 1
+	var i: I64 = 0
+	for i < conjuncts.Len() {
+		match conjuncts[i] {
+			.Binary(.Eq, lPtr, rPtr) => {
+				match *lPtr {
+					.Column(lta, lcn) => match *rPtr {
+						.Column(rta, rcn) => {
+							// Case 1: left = right
+							let l1 = FindUniqueColInLeft(leftAliases, leftCols, lta, lcn)
+							let r1 = FindUniqueColInRight(rightAlias, rightTbl, rta, rcn)
+							if l1 >= 0 && r1 >= 0 {
+								let ambigL = lta.Len() == 0 && FindUniqueColInRight(rightAlias, rightTbl, "", lcn) >= 0
+								let ambigR = rta.Len() == 0 && FindUniqueColInLeft(leftAliases, leftCols, "", rcn) >= 0
+								if !ambigL && !ambigR {
+									return .Some(EquiJoinSpec{ leftColIdx: l1; rightColIdx: r1; hasResidual: hasRes })
+								}
+							}
+							// Case 2: right = left
+							let l2 = FindUniqueColInLeft(leftAliases, leftCols, rta, rcn)
+							let r2 = FindUniqueColInRight(rightAlias, rightTbl, lta, lcn)
+							if l2 >= 0 && r2 >= 0 {
+								let ambigL = rta.Len() == 0 && FindUniqueColInRight(rightAlias, rightTbl, "", rcn) >= 0
+								let ambigR = lta.Len() == 0 && FindUniqueColInLeft(leftAliases, leftCols, "", lcn) >= 0
+								if !ambigL && !ambigR {
+									return .Some(EquiJoinSpec{ leftColIdx: l2; rightColIdx: r2; hasResidual: hasRes })
+								}
+							}
+						}
+						_ => {}
+					}
+					_ => {}
+				}
+			}
+			_ => {}
+		}
+		i += 1
+	}
+	.None
+}
+
+fun HashJoinKey(v: storage.SqlValue) -> String {
+	match v {
+		.Float(f) => {
+			// Normalize -0.0 to +0.0 so hash matches SQL CompareSqlValues equality.
+			let norm = if f == 0.0 { 0.0 } else { f }
+			storage.BytesToHexKey(storage.EncodeOrderKey(.Float(norm)).AsSlice())
+		}
+		_ => storage.BytesToHexKey(storage.EncodeOrderKey(v).AsSlice())
+	}
+}
+
+fun MergeJoinRowValues(leftVals: List[storage.SqlValue], rightVals: List[storage.SqlValue]) -> List[storage.SqlValue] {
+	let merged = List[storage.SqlValue].WithCapacity(leftVals.Len() + rightVals.Len())
+	var a: I64 = 0
+	for a < leftVals.Len() {
+		merged.Push(leftVals[a])
+		a += 1
+	}
+	var b: I64 = 0
+	for b < rightVals.Len() {
+		merged.Push(rightVals[b])
+		b += 1
+	}
+	merged
+}
+
+fun BuildNullPaddedJoinScope(
+	lw: RowScope,
+	rightColCount: I64,
+	nextAliases: List[String],
+	nextCols: List[String],
+	nextTypes: List[storage.SqlType],
+) -> RowScope {
+	let merged = List[storage.SqlValue].WithCapacity(lw.values.Len() + rightColCount)
+	var a: I64 = 0
+	for a < lw.values.Len() {
+		merged.Push(lw.values[a])
+		a += 1
+	}
+	var b: I64 = 0
+	for b < rightColCount {
+		merged.Push(.Null)
+		b += 1
+	}
+	RowScope{
+		tableAliases: nextAliases
+		colNames: nextCols
+		colTypes: nextTypes
+		values: merged
+	}
+}
+
+/// Executes one `JoinClause` via O(N+M) HashJoin when an equi-join key exists on matching types,
+/// falling back cleanly to NestedLoopJoin for non-equi or cross-numeric predicates.
+fun ExecuteJoinClause(
+	jc: JoinClause,
+	working: List[RowScope],
+	rightRows: List[struct(List[U8], List[storage.SqlValue])],
+	scopeAliases: List[String],
+	scopeCols: List[String],
+	scopeTypes: List[storage.SqlType],
+	rightAlias: String,
+	rightTbl: storage.TableSchema,
+	nextAliases: List[String],
+	nextCols: List[String],
+	nextTypes: List[storage.SqlType],
+	params: List[storage.SqlValue],
+) -> List[RowScope] ! storage.DbError {
+	let isLeftJoin = jc.kind as I64 == JoinKind.Left as I64
+	let joined: List[RowScope] = []
+
+	if let .Some(spec) = TryExtractEquiJoin(jc.onExpr, scopeAliases, scopeCols, rightAlias, rightTbl) {
+		if scopeTypes[spec.leftColIdx] == rightTbl.columns[spec.rightColIdx].sqlType {
+			// Build hash table on right-side rows (ignoring NULL keys per SQL 3VL).
+			let hashTable: Map[String, List[I64]] = [:]
+			var ri: I64 = 0
+			for ri < rightRows.Len() {
+				let rv = rightRows[ri].1[spec.rightColIdx]
+				if !rv.IsNull() {
+					let hk = HashJoinKey(rv)
+					if let .Some(bucket) = hashTable.Get(hk) {
+						bucket.Push(ri)
+					} else {
+						hashTable.Set(hk, [ri])
+					}
+				}
+				ri += 1
+			}
+
+			// Probe with each left row in O(1).
+			var li: I64 = 0
+			for li < working.Len() {
+				let lw = working[li]
+				let lv = lw.values[spec.leftColIdx]
+				var matchedAny = false
+				if !lv.IsNull() {
+					let hk = HashJoinKey(lv)
+					if let .Some(bucket) = hashTable.Get(hk) {
+						var bi: I64 = 0
+						for bi < bucket.Len() {
+							let rRow = rightRows[bucket[bi]].1
+							let cand = RowScope{
+								tableAliases: nextAliases
+								colNames: nextCols
+								colTypes: nextTypes
+								values: MergeJoinRowValues(lw.values, rRow)
+							}
+							if !spec.hasResidual {
+								joined.Push(cand)
+								matchedAny = true
+							} else {
+								let onVal = try EvalExpr(jc.onExpr, .Some(cand), params)
+								if !onVal.IsNull() && ValueIsTruthy(onVal) {
+									joined.Push(cand)
+									matchedAny = true
+								}
+							}
+							bi += 1
+						}
+					}
+				}
+				if !matchedAny && isLeftJoin {
+					joined.Push(BuildNullPaddedJoinScope(lw, rightTbl.columns.Len(), nextAliases, nextCols, nextTypes))
+				}
+				li += 1
+			}
+			return .Ok(joined)
+		}
+	}
+
+	// Fallback: general NestedLoopJoin for non-equi or cross-type ON predicates.
+	var li: I64 = 0
+	for li < working.Len() {
+		let lw = working[li]
+		var matchedAny = false
+		var ri: I64 = 0
+		for ri < rightRows.Len() {
+			let cand = RowScope{
+				tableAliases: nextAliases
+				colNames: nextCols
+				colTypes: nextTypes
+				values: MergeJoinRowValues(lw.values, rightRows[ri].1)
+			}
+			let onVal = try EvalExpr(jc.onExpr, .Some(cand), params)
+			if !onVal.IsNull() && ValueIsTruthy(onVal) {
+				joined.Push(cand)
+				matchedAny = true
+			}
+			ri += 1
+		}
+		if !matchedAny && isLeftJoin {
+			joined.Push(BuildNullPaddedJoinScope(lw, rightTbl.columns.Len(), nextAliases, nextCols, nextTypes))
+		}
+		li += 1
+	}
+	.Ok(joined)
+}

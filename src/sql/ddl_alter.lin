@@ -1,0 +1,469 @@
+//! `ALTER TABLE` DDL strategies (`ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, `RENAME TABLE`).
+
+import lindb.storage
+import std.strings
+
+def Database {
+	internal fun ExecAlterTableLocked(self, tblName: String, action: AlterAction) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let tlo = tblName.ToAsciiLower()
+		let tbl = match (*st).tables.Get(tlo) {
+			.Some(t) => t
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+		}
+		let txId = (*st).nextTxId
+		(*st).nextTxId += 1
+
+		match action {
+			.AddColumn(newCol) => self.ExecAlterAddColumnLocked(tlo, tbl, txId, newCol)
+			.DropColumn(colName) => self.ExecAlterDropColumnLocked(tlo, tbl, txId, colName)
+			.RenameColumn(oldCol, newCol) => self.ExecAlterRenameColumnLocked(tlo, tbl, txId, oldCol, newCol)
+			.RenameTable(newName) => self.ExecAlterRenameTableLocked(tlo, tbl, txId, newName)
+		}
+	}
+
+	internal fun ExecAlterAddColumnLocked(
+		self,
+		tlo: String,
+		tbl: storage.TableSchema,
+		txId: I64,
+		newCol: storage.ColumnDef,
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		if tbl.FindColumn(newCol.name) >= 0 {
+			return .Err(storage.DbError.WithState(.Constraint, "42701", "column already exists: " + newCol.name))
+		}
+		if newCol.primaryKey {
+			return .Err(storage.DbError.New(.Constraint, "ALTER TABLE ADD COLUMN cannot add PRIMARY KEY"))
+		}
+		let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
+		var liveRows: I64 = 0
+		var pi: I64 = 0
+		for pi < pairs.Len() {
+			let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
+			if vr.xmax == 0 {
+				liveRows += 1
+			}
+			pi += 1
+		}
+		let fillVal = match newCol.defaultVal {
+			.Some(dv) => try storage.CoerceValueToType(dv, newCol.sqlType)
+			.None => storage.SqlValue.Null
+		}
+		if newCol.notNull && fillVal.IsNull() && liveRows > 0 {
+			return .Err(storage.DbError.WithState(
+				.Constraint,
+				"23502",
+				"cannot add NOT NULL column \"" + newCol.name + "\" without DEFAULT to non-empty table",
+			))
+		}
+		if newCol.unique && !fillVal.IsNull() && liveRows > 1 {
+			return .Err(storage.DbError.WithState(
+				.Constraint,
+				"23505",
+				"cannot add UNIQUE column \"" + newCol.name + "\" with identical non-NULL DEFAULT across multiple rows",
+			))
+		}
+
+		let newCols = List[storage.ColumnDef].WithCapacity(tbl.columns.Len() + 1)
+		var ci: I64 = 0
+		for ci < tbl.columns.Len() {
+			newCols.Push(tbl.columns[ci])
+			ci += 1
+		}
+		newCols.Push(newCol)
+		var newSchema = tbl
+		newSchema.columns = newCols
+
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, [])),
+		]
+		let rewritten: List[struct(List[U8], List[U8])] = []
+		pi = 0
+		for pi < pairs.Len() {
+			let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
+			if vr.xmax == 0 {
+				let nr = storage.CloneRow(vr.values)
+				nr.Push(fillVal.Clone())
+				let nvr = storage.VersionedRow{ xmin: txId; xmax: 0; values: nr }
+				let nvrBytes = try storage.EncodeVersionedRow(nvr)
+				walBatch.Push(try storage.EncodeWalAction(.RowPut(txId, newSchema.name, pairs[pi].key, nvrBytes)))
+				rewritten.Push(.(pairs[pi].key, nvrBytes))
+			}
+			pi += 1
+		}
+		walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
+		_ = try (*st).storage.AppendWalBatch(walBatch)
+		(*st).obs.RecordWalCommit()
+
+		var ri: I64 = 0
+		for ri < rewritten.Len() {
+			newSchema.rootPageId = try (*st).storage.Put(newSchema.rootPageId, rewritten[ri].0.AsSlice(), rewritten[ri].1.AsSlice())
+			ri += 1
+		}
+		(*st).tables.Set(tlo, newSchema)
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("ALTER TABLE", 0))
+	}
+
+	internal fun ExecAlterDropColumnLocked(
+		self,
+		tlo: String,
+		tbl: storage.TableSchema,
+		txId: I64,
+		colName: String,
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let dropIdx = tbl.FindColumn(colName)
+		if dropIdx < 0 {
+			return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + colName))
+		}
+		if tbl.columns.Len() <= 1 {
+			return .Err(storage.DbError.New(.Constraint, "cannot drop the only remaining column of table " + tbl.name))
+		}
+		if dropIdx == tbl.pkIndex {
+			return .Err(storage.DbError.WithState(.Constraint, "2BP01", "cannot drop PRIMARY KEY column: " + colName))
+		}
+		let colLo = colName.ToAsciiLower()
+		let iks = (*st).indexes.Keys()
+		var ii: I64 = 0
+		for ii < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+				if idx.tableName.ToAsciiLower() == tlo && idx.ReferencesColumn(colName) {
+					return .Err(storage.DbError.WithState(
+						.Constraint,
+						"2BP01",
+						"cannot drop column \"" + colName + #"" because index ""# + idx.name + "\" depends on it",
+					))
+				}
+			}
+			ii += 1
+		}
+		var fi: I64 = 0
+		for fi < tbl.foreignKeys.Len() {
+			if tbl.foreignKeys[fi].columnName.ToAsciiLower() == colLo {
+				return .Err(storage.DbError.WithState(
+					.Constraint,
+					"2BP01",
+					"cannot drop column \"" + colName + #"" because foreign key ""# +
+						tbl.foreignKeys[fi].name + "\" depends on it",
+				))
+			}
+			fi += 1
+		}
+		let tKeys = (*st).tables.Keys()
+		var ti: I64 = 0
+		for ti < tKeys.Len() {
+			if let .Some(other) = (*st).tables.Get(tKeys[ti]) {
+				var ofi: I64 = 0
+				for ofi < other.foreignKeys.Len() {
+					let fk = other.foreignKeys[ofi]
+					if fk.refTable.ToAsciiLower() == tlo && fk.refColumn.ToAsciiLower() == colLo {
+						return .Err(storage.DbError.WithState(
+							.Constraint,
+							"2BP01",
+							"cannot drop column \"" + colName + #"" because foreign key on ""# +
+								other.name + "\" references it",
+						))
+					}
+					ofi += 1
+				}
+			}
+			ti += 1
+		}
+
+		let newCols = List[storage.ColumnDef].WithCapacity(tbl.columns.Len() - 1)
+		var ci: I64 = 0
+		for ci < tbl.columns.Len() {
+			if ci != dropIdx {
+				newCols.Push(tbl.columns[ci])
+			}
+			ci += 1
+		}
+		var newSchema = tbl
+		newSchema.columns = newCols
+		if newSchema.pkIndex > dropIdx {
+			newSchema.pkIndex -= 1
+		}
+
+		let updatedIdxs: List[storage.IndexDef] = []
+		ii = 0
+		for ii < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+				if idx.tableName.ToAsciiLower() == tlo {
+					var uIdx = idx
+					let oldIdxs = idx.EffectiveColIndices()
+					let newIdxs = List[I64].WithCapacity(oldIdxs.Len())
+					var k: I64 = 0
+					for k < oldIdxs.Len() {
+						let v = oldIdxs[k]
+						newIdxs.Push(if v > dropIdx { v - 1 } else { v })
+						k += 1
+					}
+					uIdx.colIndices = newIdxs
+					if newIdxs.Len() > 0 {
+						uIdx.colIndex = newIdxs[0]
+					}
+					updatedIdxs.Push(uIdx)
+				}
+			}
+			ii += 1
+		}
+
+		let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
+		]
+		let rewritten: List[struct(List[U8], List[U8])] = []
+		var pi: I64 = 0
+		for pi < pairs.Len() {
+			let vr = try storage.DecodeVersionedRow(pairs[pi].value.AsSlice())
+			if vr.xmax == 0 {
+				let nr = List[storage.SqlValue].WithCapacity(newCols.Len())
+				var k: I64 = 0
+				for k < vr.values.Len() {
+					if k != dropIdx {
+						nr.Push(vr.values[k].Clone())
+					}
+					k += 1
+				}
+				let nvrBytes = try storage.EncodeVersionedRow(storage.VersionedRow{ xmin: txId; xmax: 0; values: nr })
+				walBatch.Push(try storage.EncodeWalAction(.RowPut(txId, newSchema.name, pairs[pi].key, nvrBytes)))
+				rewritten.Push(.(pairs[pi].key, nvrBytes))
+			}
+			pi += 1
+		}
+		walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
+		_ = try (*st).storage.AppendWalBatch(walBatch)
+		(*st).obs.RecordWalCommit()
+
+		var ri: I64 = 0
+		for ri < rewritten.Len() {
+			newSchema.rootPageId = try (*st).storage.Put(newSchema.rootPageId, rewritten[ri].0.AsSlice(), rewritten[ri].1.AsSlice())
+			ri += 1
+		}
+		(*st).tables.Set(tlo, newSchema)
+		var ui: I64 = 0
+		for ui < updatedIdxs.Len() {
+			(*st).indexes.Set(updatedIdxs[ui].name.ToAsciiLower(), updatedIdxs[ui])
+			ui += 1
+		}
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("ALTER TABLE", 0))
+	}
+
+	internal fun ExecAlterRenameColumnLocked(
+		self,
+		tlo: String,
+		tbl: storage.TableSchema,
+		txId: I64,
+		oldCol: String,
+		newCol: String,
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let cIdx = tbl.FindColumn(oldCol)
+		if cIdx < 0 {
+			return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + oldCol))
+		}
+		if tbl.FindColumn(newCol) >= 0 {
+			return .Err(storage.DbError.WithState(.Constraint, "42701", "column already exists: " + newCol))
+		}
+		let oldLo = oldCol.ToAsciiLower()
+		var newSchema = tbl
+		var colCopy = newSchema.columns[cIdx]
+		colCopy.name = newCol
+		newSchema.columns[cIdx] = colCopy
+		var fi: I64 = 0
+		for fi < newSchema.foreignKeys.Len() {
+			if newSchema.foreignKeys[fi].columnName.ToAsciiLower() == oldLo {
+				var fk = newSchema.foreignKeys[fi]
+				fk.columnName = newCol
+				newSchema.foreignKeys[fi] = fk
+			}
+			fi += 1
+		}
+		let updatedIdxs: List[storage.IndexDef] = []
+		let iks = (*st).indexes.Keys()
+		var ii: I64 = 0
+		for ii < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+				if idx.tableName.ToAsciiLower() == tlo && idx.ReferencesColumn(oldCol) {
+					var uIdx = idx
+					let names = idx.EffectiveColNames()
+					let newNames = List[String].WithCapacity(names.Len())
+					var k: I64 = 0
+					for k < names.Len() {
+						newNames.Push(if names[k].ToAsciiLower() == oldLo {
+							newCol
+						} else {
+							names[k]
+						})
+						k += 1
+					}
+					uIdx.columnNames = newNames
+					if newNames.Len() > 0 {
+						uIdx.columnName = newNames[0]
+					}
+					updatedIdxs.Push(uIdx)
+				}
+			}
+			ii += 1
+		}
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
+		]
+		let childUpdates: List[storage.TableSchema] = []
+		let tKeys = (*st).tables.Keys()
+		var ti: I64 = 0
+		for ti < tKeys.Len() {
+			let ck = tKeys[ti]
+			if let .Some(other) = (*st).tables.Get(ck) {
+				var changed = false
+				let oCopy = other
+				var ofi: I64 = 0
+				for ofi < oCopy.foreignKeys.Len() {
+					let fk = oCopy.foreignKeys[ofi]
+					if fk.refTable.ToAsciiLower() == tlo && fk.refColumn.ToAsciiLower() == oldLo {
+						var nfk = fk
+						nfk.refColumn = newCol
+						oCopy.foreignKeys[ofi] = nfk
+						changed = true
+					}
+					ofi += 1
+				}
+				if changed {
+					if ck == tlo {
+						newSchema.foreignKeys = oCopy.foreignKeys
+					} else {
+						childUpdates.Push(oCopy)
+						walBatch.Push(try storage.EncodeWalAction(.AlterTable(txId, oCopy.name, oCopy, [])))
+					}
+				}
+			}
+			ti += 1
+		}
+		walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
+		_ = try (*st).storage.AppendWalBatch(walBatch)
+		(*st).obs.RecordWalCommit()
+
+		(*st).tables.Set(tlo, newSchema)
+		var ui: I64 = 0
+		for ui < updatedIdxs.Len() {
+			(*st).indexes.Set(updatedIdxs[ui].name.ToAsciiLower(), updatedIdxs[ui])
+			ui += 1
+		}
+		var cui: I64 = 0
+		for cui < childUpdates.Len() {
+			(*st).tables.Set(childUpdates[cui].name.ToAsciiLower(), childUpdates[cui])
+			cui += 1
+		}
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("ALTER TABLE", 0))
+	}
+
+	internal fun ExecAlterRenameTableLocked(
+		self,
+		tlo: String,
+		tbl: storage.TableSchema,
+		txId: I64,
+		newName: String,
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let newLo = newName.ToAsciiLower()
+		if (*st).tables.Has(newLo) {
+			return .Err(storage.DbError.WithState(.Constraint, "42P07", "relation already exists: " + newName))
+		}
+		var newSchema = tbl
+		newSchema.name = newName
+		var sfi: I64 = 0
+		for sfi < newSchema.foreignKeys.Len() {
+			if newSchema.foreignKeys[sfi].refTable.ToAsciiLower() == tlo {
+				var nfk = newSchema.foreignKeys[sfi]
+				nfk.refTable = newName
+				newSchema.foreignKeys[sfi] = nfk
+			}
+			sfi += 1
+		}
+		let updatedIdxs: List[storage.IndexDef] = []
+		let iks = (*st).indexes.Keys()
+		var ii: I64 = 0
+		for ii < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+				if idx.tableName.ToAsciiLower() == tlo {
+					var uIdx = idx
+					uIdx.tableName = newName
+					updatedIdxs.Push(uIdx)
+				}
+			}
+			ii += 1
+		}
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.AlterTable(txId, tbl.name, newSchema, updatedIdxs)),
+		]
+		let childUpdates: List[storage.TableSchema] = []
+		let tKeys = (*st).tables.Keys()
+		var ti: I64 = 0
+		for ti < tKeys.Len() {
+			let ck = tKeys[ti]
+			if ck != tlo {
+				if let .Some(other) = (*st).tables.Get(ck) {
+					var changed = false
+					let oCopy = other
+					var ofi: I64 = 0
+					for ofi < oCopy.foreignKeys.Len() {
+						if oCopy.foreignKeys[ofi].refTable.ToAsciiLower() == tlo {
+							var nfk = oCopy.foreignKeys[ofi]
+							nfk.refTable = newName
+							oCopy.foreignKeys[ofi] = nfk
+							changed = true
+						}
+						ofi += 1
+					}
+					if changed {
+						childUpdates.Push(oCopy)
+						walBatch.Push(try storage.EncodeWalAction(.AlterTable(txId, oCopy.name, oCopy, [])))
+					}
+				}
+			}
+			ti += 1
+		}
+		walBatch.Push(try storage.EncodeWalAction(.TxCommit(txId)))
+		_ = try (*st).storage.AppendWalBatch(walBatch)
+		(*st).obs.RecordWalCommit()
+
+		_ = (*st).tables.Delete(tlo)
+		(*st).tables.Set(newLo, newSchema)
+		var ui: I64 = 0
+		for ui < updatedIdxs.Len() {
+			(*st).indexes.Set(updatedIdxs[ui].name.ToAsciiLower(), updatedIdxs[ui])
+			ui += 1
+		}
+		var cui: I64 = 0
+		for cui < childUpdates.Len() {
+			(*st).tables.Set(childUpdates[cui].name.ToAsciiLower(), childUpdates[cui])
+			cui += 1
+		}
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("ALTER TABLE", 0))
+	}
+}

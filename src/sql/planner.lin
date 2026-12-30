@@ -1,0 +1,507 @@
+//! Cost/rule-based SQL query planner: primary/secondary/composite index selection & `EXPLAIN` output.
+
+import lindb.storage
+import std.strings
+
+struct ScanPlan {
+	isIndex: Bool
+	isPrimary: Bool
+	indexName: String
+	indexRootPageId: I64
+	colIndex: I64
+	colType: storage.SqlType
+	eqVal: ?storage.SqlValue
+	lowVal: ?storage.SqlValue
+	lowInc: Bool
+	highVal: ?storage.SqlValue
+	highInc: Bool
+	prefixVals: List[storage.SqlValue] = []
+}
+
+def ScanPlan {
+	internal fun Seq(rootPageId: I64) -> ScanPlan {
+		ScanPlan{
+			isIndex: false
+			isPrimary: false
+			indexName: ""
+			indexRootPageId: rootPageId
+			colIndex: -1
+			colType: .Int
+			eqVal: .None
+			lowVal: .None
+			lowInc: false
+			highVal: .None
+			highInc: false
+			prefixVals: []
+		}
+	}
+}
+
+fun CollectAndConjuncts(expr: Expr, out: List[Expr]) {
+	match expr {
+		.Binary(.And, l, r) => {
+			CollectAndConjuncts(*l, out)
+			CollectAndConjuncts(*r, out)
+		}
+		_ => out.Push(expr)
+	}
+}
+
+fun MatchColLiteralPredicate(
+	e: Expr,
+	targetColLower: String,
+	tblAliasLower: String,
+	params: List[storage.SqlValue],
+) -> ?struct(I64, storage.SqlValue) {
+	// opKind: 0 = Eq, 1 = Gt, 2 = Ge, 3 = Lt, 4 = Le
+	match e {
+		.Binary(op, lPtr, rPtr) => {
+			match *lPtr {
+				.Column(ta, cn) => {
+					if storage.AsciiEqIgnoreCase(cn, targetColLower) &&
+							(ta.Len() == 0 || storage.AsciiEqIgnoreCase(ta, tblAliasLower)) {
+						match EvalExpr(*rPtr, .None, params) {
+							.Ok(v) => if !v.IsNull() {
+								match op {
+									.Eq => return .Some(.(0, v))
+									.Gt => return .Some(.(1, v))
+									.Ge => return .Some(.(2, v))
+									.Lt => return .Some(.(3, v))
+									.Le => return .Some(.(4, v))
+									_ => {}
+								}
+							}
+							.Err(_) => {}
+						}
+					}
+				}
+				_ => {}
+			}
+			match *rPtr {
+				.Column(ta, cn) => {
+					if storage.AsciiEqIgnoreCase(cn, targetColLower) &&
+							(ta.Len() == 0 || storage.AsciiEqIgnoreCase(ta, tblAliasLower)) {
+						match EvalExpr(*lPtr, .None, params) {
+							.Ok(v) => if !v.IsNull() {
+								match op {
+									.Eq => return .Some(.(0, v))
+									.Gt => return .Some(.(3, v))
+									.Ge => return .Some(.(4, v))
+									.Lt => return .Some(.(1, v))
+									.Le => return .Some(.(2, v))
+									_ => {}
+								}
+							}
+							.Err(_) => {}
+						}
+					}
+				}
+				_ => {}
+			}
+			.None
+		}
+		_ => .None
+	}
+}
+
+fun TryBuildScanPlanForColumn(
+	conjuncts: List[Expr],
+	colName: String,
+	colIndex: I64,
+	colType: storage.SqlType,
+	tblAliasLower: String,
+	indexName: String,
+	indexRoot: I64,
+	isPrimary: Bool,
+	params: List[storage.SqlValue],
+) -> ?ScanPlan {
+	let colLo = colName.ToAsciiLower()
+	var eqVal: ?storage.SqlValue = .None
+	var lowVal: ?storage.SqlValue = .None
+	var lowInc = false
+	var highVal: ?storage.SqlValue = .None
+	var highInc = false
+	var matched = false
+
+	var i: I64 = 0
+	for i < conjuncts.Len() {
+		let c = conjuncts[i]
+		match c {
+			.Between(ePtr, loPtr, hiPtr, negated) => {
+				if !negated {
+					match *ePtr {
+						.Column(ta, cn) => {
+							if storage.AsciiEqIgnoreCase(cn, colLo) &&
+									(ta.Len() == 0 || storage.AsciiEqIgnoreCase(ta, tblAliasLower)) {
+								let rlo = EvalExpr(*loPtr, .None, params)
+								let rhi = EvalExpr(*hiPtr, .None, params)
+								match rlo {
+									.Ok(vlo) => match rhi {
+										.Ok(vhi) => if !vlo.IsNull() && !vhi.IsNull() {
+											if let .Ok(clo) = storage.CoerceValueToType(vlo, colType) {
+												if let .Ok(chi) = storage.CoerceValueToType(vhi, colType) {
+													lowVal = .Some(clo)
+													lowInc = true
+													highVal = .Some(chi)
+													highInc = true
+													matched = true
+												}
+											}
+										}
+										.Err(_) => {}
+									}
+									.Err(_) => {}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			_ => {
+				if let .Some(pair) = MatchColLiteralPredicate(c, colLo, tblAliasLower, params) {
+					if let .Ok(coerced) = storage.CoerceValueToType(pair.1, colType) {
+						let opk = pair.0
+						matched = true
+						if opk == 0 {
+							eqVal = .Some(coerced)
+						} else if opk == 1 {
+							lowVal = .Some(coerced)
+							lowInc = false
+						} else if opk == 2 {
+							lowVal = .Some(coerced)
+							lowInc = true
+						} else if opk == 3 {
+							highVal = .Some(coerced)
+							highInc = false
+						} else if opk == 4 {
+							highVal = .Some(coerced)
+							highInc = true
+						}
+					}
+				}
+			}
+		}
+		i += 1
+	}
+
+	if !matched {
+		return .None
+	}
+	.Some(ScanPlan{
+		isIndex: true
+		isPrimary: isPrimary
+		indexName: indexName
+		indexRootPageId: indexRoot
+		colIndex: colIndex
+		colType: colType
+		eqVal: eqVal
+		lowVal: lowVal
+		lowInc: lowInc
+		highVal: highVal
+		highInc: highInc
+	})
+}
+
+fun TryBuildCompositeScanPlan(
+	conjuncts: List[Expr],
+	idx: storage.IndexDef,
+	tbl: storage.TableSchema,
+	tblAliasLower: String,
+	params: List[storage.SqlValue],
+) -> ?ScanPlan {
+	let colNames = idx.EffectiveColNames()
+	let colIdxs = idx.EffectiveColIndices()
+	if colNames.Len() == 0 || colNames.Len() != colIdxs.Len() {
+		return .None
+	}
+	let prefixVals: List[storage.SqlValue] = []
+	var lowVal: ?storage.SqlValue = .None
+	var lowInc = false
+	var highVal: ?storage.SqlValue = .None
+	var highInc = false
+
+	var k: I64 = 0
+	for k < colNames.Len() {
+		let cIdx = colIdxs[k]
+		if cIdx < 0 || cIdx >= tbl.columns.Len() {
+			return .None
+		}
+		let colType = tbl.columns[cIdx].sqlType
+		match TryBuildScanPlanForColumn(
+			conjuncts,
+			colNames[k],
+			cIdx,
+			colType,
+			tblAliasLower,
+			idx.name,
+			idx.rootPageId,
+			false,
+			params,
+		) {
+			.Some(p) => {
+				if let .Some(ev) = p.eqVal {
+					prefixVals.Push(ev)
+					k += 1
+					continue
+				}
+				lowVal = p.lowVal
+				lowInc = p.lowInc
+				highVal = p.highVal
+				highInc = p.highInc
+				break
+			}
+			.None => break
+		}
+	}
+
+	if prefixVals.Len() == 0 && lowVal.IsNone() && highVal.IsNone() {
+		return .None
+	}
+	let leadIdx = colIdxs[0]
+	let eqSingle: ?storage.SqlValue = if prefixVals.Len() == 1 && colNames.Len() == 1 {
+		.Some(prefixVals[0])
+	} else {
+		.None
+	}
+	.Some(ScanPlan{
+		isIndex: true
+		isPrimary: false
+		indexName: idx.name
+		indexRootPageId: idx.rootPageId
+		colIndex: leadIdx
+		colType: tbl.columns[leadIdx].sqlType
+		eqVal: eqSingle
+		lowVal: lowVal
+		lowInc: lowInc
+		highVal: highVal
+		highInc: highInc
+		prefixVals: prefixVals
+	})
+}
+
+fun ChooseScanPlan(
+	st: ^DbInner,
+	tbl: storage.TableSchema,
+	tblAlias: String,
+	whereExpr: ?Expr,
+	params: List[storage.SqlValue],
+) -> ScanPlan {
+	let seq = ScanPlan.Seq(tbl.rootPageId)
+	let w = match whereExpr {
+		.Some(e) => e
+		.None => return seq
+	}
+	let conjuncts: List[Expr] = []
+	CollectAndConjuncts(w, conjuncts)
+	let aliasLo = if tblAlias.Len() > 0 {
+		tblAlias.ToAsciiLower()
+	} else {
+		tbl.name.ToAsciiLower()
+	}
+
+	var bestRange: ?ScanPlan = .None
+	if tbl.pkIndex >= 0 && tbl.pkIndex < tbl.columns.Len() {
+		let pkCol = tbl.columns[tbl.pkIndex]
+		if let .Some(plan) = TryBuildScanPlanForColumn(
+			conjuncts,
+			pkCol.name,
+			tbl.pkIndex,
+			pkCol.sqlType,
+			aliasLo,
+			"PRIMARY",
+			tbl.rootPageId,
+			true,
+			params,
+		) {
+			if let .Some(_) = plan.eqVal {
+				return plan
+			}
+			bestRange = .Some(plan)
+		}
+	}
+
+	let tblLo = tbl.name.ToAsciiLower()
+	let idxKeys = (*st).indexes.Keys()
+	var bestPrefix: ?ScanPlan = .None
+	var bestPrefixLen: I64 = 0
+	var i: I64 = 0
+	for i < idxKeys.Len() {
+		if let .Some(idx) = (*st).indexes.Get(idxKeys[i]) {
+			if idx.tableName.ToAsciiLower() == tblLo {
+				if let .Some(plan) = TryBuildCompositeScanPlan(conjuncts, idx, tbl, aliasLo, params) {
+					if plan.prefixVals.Len() > 0 {
+						let score = plan.prefixVals.Len() * 2 + (if plan.lowVal.IsSome() || plan.highVal.IsSome() {
+							1
+						} else {
+							0
+						})
+						if score > bestPrefixLen {
+							bestPrefixLen = score
+							bestPrefix = .Some(plan)
+						}
+					} else {
+						match bestRange {
+							.None => bestRange = .Some(plan)
+							.Some(_) => {}
+						}
+					}
+				}
+			}
+		}
+		i += 1
+	}
+
+	if let .Some(bp) = bestPrefix {
+		return bp
+	}
+	match bestRange {
+		.Some(p) => p
+		.None => seq
+	}
+}
+
+def Database {
+	internal fun ExecExplainLocked(self, inner: Stmt, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let lines: List[String] = []
+		match inner {
+			.Select(sel) => {
+				if sel.fromTable.Len() == 0 {
+					lines.Push("Result (constant projection)")
+				} else {
+					let tbl = match (*st).tables.Get(sel.fromTable.ToAsciiLower()) {
+						.Some(t) => t
+						.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
+					}
+					let baseAlias = if sel.fromAlias.Len() > 0 {
+						sel.fromAlias
+					} else {
+						tbl.name
+					}
+					var indent = ""
+					if let .Some(_) = sel.limitExpr {
+						lines.Push(indent + "Limit")
+						indent = indent + "  -> "
+					}
+					if sel.orderBy.Len() > 0 {
+						lines.Push(indent + "Sort")
+						indent = indent + "  -> "
+					}
+					if sel.distinct {
+						lines.Push(indent + "HashUnique (DISTINCT)")
+						indent = indent + "  -> "
+					}
+					if sel.groupBy.Len() > 0 {
+						lines.Push(indent + "HashAggregate (GROUP BY)")
+						indent = indent + "  -> "
+					}
+					if sel.joins.Len() > 0 {
+						let curAliases: List[String] = []
+						let curCols: List[String] = []
+						let baseLo = baseAlias.ToAsciiLower()
+						var ci: I64 = 0
+						for ci < tbl.columns.Len() {
+							curAliases.Push(baseLo)
+							curCols.Push(tbl.columns[ci].name.ToAsciiLower())
+							ci += 1
+						}
+						var ji: I64 = 0
+						for ji < sel.joins.Len() {
+							let jc = sel.joins[ji]
+							let jk = if jc.kind as I64 == JoinKind.Left as I64 {
+								"LEFT"
+							} else {
+								"INNER"
+							}
+							var joinAlgo = "NestedLoopJoin"
+							if let .Some(rt) = (*st).tables.Get(jc.tableName.ToAsciiLower()) {
+								let ra = if jc.alias.Len() > 0 {
+									jc.alias.ToAsciiLower()
+								} else {
+									rt.name.ToAsciiLower()
+								}
+								if TryExtractEquiJoin(jc.onExpr, curAliases, curCols, ra, rt).IsSome() {
+									joinAlgo = "HashJoin"
+								}
+								var rci: I64 = 0
+								for rci < rt.columns.Len() {
+									curAliases.Push(ra)
+									curCols.Push(rt.columns[rci].name.ToAsciiLower())
+									rci += 1
+								}
+							}
+							lines.Push(indent + joinAlgo + " (" + jk + " JOIN " + jc.tableName + ")")
+							indent = indent + "  -> "
+							ji += 1
+						}
+					}
+					if let .Some(_) = sel.whereExpr {
+						lines.Push(indent + "Filter")
+						indent = indent + "  -> "
+					}
+					let plan = if sel.joins.Len() == 0 {
+						ChooseScanPlan(st, tbl, baseAlias, sel.whereExpr, params)
+					} else {
+						ScanPlan.Seq(tbl.rootPageId)
+					}
+					if plan.isIndex {
+						let prefInfo = if plan.prefixVals.Len() > 0 {
+							" (prefix=" + plan.prefixVals.Len().ToString() + ")"
+						} else {
+							""
+						}
+						lines.Push(indent + "IndexScan on " + tbl.name + " using " + plan.indexName + prefInfo)
+					} else {
+						lines.Push(indent + "SeqScan on " + tbl.name)
+					}
+				}
+			}
+			.Update(tblName, _, whereExpr) => {
+				if let .Some(tbl) = (*st).tables.Get(tblName.ToAsciiLower()) {
+					let plan = ChooseScanPlan(st, tbl, tbl.name, whereExpr, params)
+					lines.Push("Update on " + tbl.name)
+					if plan.isIndex {
+						lines.Push("  -> IndexScan on " + tbl.name + " using " + plan.indexName)
+					} else {
+						lines.Push("  -> SeqScan on " + tbl.name)
+					}
+				} else {
+					return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+				}
+			}
+			.Delete(tblName, whereExpr) => {
+				if let .Some(tbl) = (*st).tables.Get(tblName.ToAsciiLower()) {
+					let plan = ChooseScanPlan(st, tbl, tbl.name, whereExpr, params)
+					lines.Push("Delete on " + tbl.name)
+					if plan.isIndex {
+						lines.Push("  -> IndexScan on " + tbl.name + " using " + plan.indexName)
+					} else {
+						lines.Push("  -> SeqScan on " + tbl.name)
+					}
+				} else {
+					return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+				}
+			}
+			_ => lines.Push("UtilityCommand")
+		}
+		let rows: List[List[storage.SqlValue]] = []
+		var i: I64 = 0
+		for i < lines.Len() {
+			rows.Push([storage.SqlValue.Text(lines[i])])
+			i += 1
+		}
+		.Ok(QueryResult{
+			columns: [
+				storage.ResultColumn{
+					name: "QUERY PLAN"
+					sqlType: .Text
+					oid: storage.SqlType.Text.PgOid()
+				},
+			]
+			rows: rows
+			commandTag: "EXPLAIN"
+			rowsAffected: rows.Len()
+		})
+	}
+}

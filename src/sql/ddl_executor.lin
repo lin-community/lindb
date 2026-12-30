@@ -1,0 +1,338 @@
+//! DDL executors (`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`) and secondary index maintenance.
+
+import lindb.storage
+import std.strings
+
+def Database {
+	internal fun ExecCreateTableLocked(
+		self,
+		ifNotExists: Bool,
+		name: String,
+		cols: List[storage.ColumnDef],
+		fks: List[storage.ForeignKeyDef],
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let tlo = name.ToAsciiLower()
+		if (*st).tables.Has(tlo) {
+			if ifNotExists {
+				return .Ok(QueryResult.Command("CREATE TABLE", 0))
+			}
+			return .Err(storage.DbError.WithState(.Constraint, "42P07", "relation already exists: " + name))
+		}
+		var pkIdx: I64 = -1
+		var i: I64 = 0
+		for i < cols.Len() {
+			if cols[i].primaryKey {
+				if pkIdx >= 0 {
+					return .Err(storage.DbError.New(.Syntax, "multiple PRIMARY KEY columns not supported"))
+				}
+				pkIdx = i
+			}
+			i += 1
+		}
+		let draftSchema = storage.TableSchema{
+			name: name
+			columns: cols
+			pkIndex: pkIdx
+			rootPageId: -1
+			nextRowId: 1
+			foreignKeys: fks
+		}
+		var fi: I64 = 0
+		for fi < fks.Len() {
+			let fk = fks[fi]
+			if draftSchema.FindColumn(fk.columnName) < 0 {
+				return .Err(storage.DbError.WithState(.Semantic, "42703", "foreign key column does not exist: " + fk.columnName))
+			}
+			let refLo = fk.refTable.ToAsciiLower()
+			let parentTbl = if refLo == tlo {
+				draftSchema
+			} else {
+				match (*st).tables.Get(refLo) {
+					.Some(pt) => pt
+					.None => return .Err(storage.DbError.WithState(
+						.NotFound,
+						"42P01",
+						"referenced parent table does not exist: " + fk.refTable,
+					))
+				}
+			}
+			let refColIdx = parentTbl.FindColumn(fk.refColumn)
+			if refColIdx < 0 {
+				return .Err(storage.DbError.WithState(
+					.Semantic,
+					"42703",
+					"referenced parent column does not exist: " + fk.refTable + "." + fk.refColumn,
+				))
+			}
+			let pCol = parentTbl.columns[refColIdx]
+			if !pCol.primaryKey && !pCol.unique {
+				var hasUniqIdx = false
+				let iks = (*st).indexes.Keys()
+				var ii: I64 = 0
+				for ii < iks.Len() {
+					if let .Some(idx) = (*st).indexes.Get(iks[ii]) {
+						let eCols = idx.EffectiveColIndices()
+						if idx.tableName.ToAsciiLower() == refLo && idx.unique &&
+								eCols.Len() == 1 && eCols[0] == refColIdx {
+							hasUniqIdx = true
+							break
+						}
+					}
+					ii += 1
+				}
+				if !hasUniqIdx {
+					return .Err(storage.DbError.WithState(
+						.Constraint,
+						"42830",
+						"referenced column must have PRIMARY KEY or UNIQUE constraint: " +
+							fk.refTable + "." + fk.refColumn,
+					))
+				}
+			}
+			fi += 1
+		}
+
+		let rootId = try (*st).storage.CreateTree()
+		let schema = storage.TableSchema{
+			name: name
+			columns: cols
+			pkIndex: pkIdx
+			rootPageId: rootId
+			nextRowId: 1
+			foreignKeys: fks
+		}
+		let txId = (*st).nextTxId
+		(*st).nextTxId += 1
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.CreateTable(txId, schema)),
+			try storage.EncodeWalAction(.TxCommit(txId)),
+		]
+		let lsn = try (*st).storage.AppendWalBatch(walBatch)
+		if lsn > (*st).checkpointLsn {
+			(*st).checkpointLsn = lsn
+		}
+		(*st).obs.RecordWalCommit()
+		(*st).tables.Set(tlo, schema)
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("CREATE TABLE", 0))
+	}
+
+	internal fun ExecDropTableLocked(self, ifExists: Bool, name: String) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let tlo = name.ToAsciiLower()
+		if !(*st).tables.Has(tlo) {
+			if ifExists {
+				return .Ok(QueryResult.Command("DROP TABLE", 0))
+			}
+			return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + name))
+		}
+		let tKeys = (*st).tables.Keys()
+		var ti: I64 = 0
+		for ti < tKeys.Len() {
+			let ck = tKeys[ti]
+			if ck != tlo {
+				if let .Some(ct) = (*st).tables.Get(ck) {
+					var fi: I64 = 0
+					for fi < ct.foreignKeys.Len() {
+						if ct.foreignKeys[fi].refTable.ToAsciiLower() == tlo {
+							return .Err(storage.DbError.WithState(
+								.Constraint,
+								"2BP01",
+								"cannot drop table \"" + name + #"" because foreign key on ""# +
+									ct.name + "\" depends on it",
+							))
+						}
+						fi += 1
+					}
+				}
+			}
+			ti += 1
+		}
+		let txId = (*st).nextTxId
+		(*st).nextTxId += 1
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.DropTable(txId, name)),
+			try storage.EncodeWalAction(.TxCommit(txId)),
+		]
+		let lsn = try (*st).storage.AppendWalBatch(walBatch)
+		if lsn > (*st).checkpointLsn {
+			(*st).checkpointLsn = lsn
+		}
+		(*st).obs.RecordWalCommit()
+		_ = (*st).tables.Delete(tlo)
+		let iks = (*st).indexes.Keys()
+		var i: I64 = 0
+		for i < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[i]) {
+				if idx.tableName.ToAsciiLower() == tlo {
+					_ = (*st).indexes.Delete(iks[i])
+				}
+			}
+			i += 1
+		}
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("DROP TABLE", 0))
+	}
+
+	internal fun ExecCreateIndexLocked(
+		self,
+		ifNotExists: Bool,
+		unique: Bool,
+		idxName: String,
+		tblName: String,
+		colNames: List[String],
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let ilo = idxName.ToAsciiLower()
+		if (*st).indexes.Has(ilo) {
+			if ifNotExists {
+				return .Ok(QueryResult.Command("CREATE INDEX", 0))
+			}
+			return .Err(storage.DbError.WithState(.Constraint, "42P07", "index already exists: " + idxName))
+		}
+		let tlo = tblName.ToAsciiLower()
+		let tbl = match (*st).tables.Get(tlo) {
+			.Some(t) => t
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + tblName))
+		}
+		if colNames.Len() == 0 || colNames.Len() > 16 {
+			return .Err(storage.DbError.New(.Syntax, "CREATE INDEX column count must be between 1 and 16"))
+		}
+		let resolvedNames = List[String].WithCapacity(colNames.Len())
+		let resolvedIdxs = List[I64].WithCapacity(colNames.Len())
+		var ci: I64 = 0
+		for ci < colNames.Len() {
+			let colIdx = tbl.FindColumn(colNames[ci])
+			if colIdx < 0 {
+				return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + colNames[ci]))
+			}
+			resolvedNames.Push(tbl.columns[colIdx].name)
+			resolvedIdxs.Push(colIdx)
+			ci += 1
+		}
+		var rootId = try (*st).storage.CreateTree()
+		let pairs = try (*st).storage.RangeScan(tbl.rootPageId, .None, true, .None, true)
+		let seenUniq: Map[String, Bool] = [:]
+		var i: I64 = 0
+		for i < pairs.Len() {
+			let vr = try storage.DecodeVersionedRow(pairs[i].value.AsSlice())
+			if vr.xmax == 0 {
+				let vals = ExtractIndexTuple(resolvedIdxs, vr.values)
+				if vals.Len() == resolvedIdxs.Len() {
+					if unique && AllValuesNonNull(vals) {
+						let vk = storage.BytesToHexKey(storage.EncodeCompositeOrderKey(vals).AsSlice())
+						if seenUniq.Has(vk) {
+							return .Err(storage.DbError.WithState(
+								.Constraint,
+								"23505",
+								"duplicate key violates unique index " + idxName,
+							))
+						}
+						seenUniq.Set(vk, true)
+					}
+					let sk = storage.EncodeCompositeSecondaryIndexKey(vals, pairs[i].key.AsSlice())
+					rootId = try (*st).storage.Put(rootId, sk.AsSlice(), pairs[i].key.AsSlice())
+				}
+			}
+			i += 1
+		}
+		let idxDef = storage.IndexDef{
+			name: idxName
+			tableName: tbl.name
+			columnName: resolvedNames[0]
+			colIndex: resolvedIdxs[0]
+			unique: unique
+			rootPageId: rootId
+			columnNames: resolvedNames
+			colIndices: resolvedIdxs
+		}
+		let txId = (*st).nextTxId
+		(*st).nextTxId += 1
+		let walBatch: List[List[U8]] = [
+			try storage.EncodeWalAction(.TxBegin(txId)),
+			try storage.EncodeWalAction(.CreateIndex(txId, idxDef)),
+			try storage.EncodeWalAction(.TxCommit(txId)),
+		]
+		let lsn = try (*st).storage.AppendWalBatch(walBatch)
+		if lsn > (*st).checkpointLsn {
+			(*st).checkpointLsn = lsn
+		}
+		(*st).obs.RecordWalCommit()
+		(*st).indexes.Set(ilo, idxDef)
+		(*st).committedTxs.Set(txId, true)
+		if txId > (*st).lastCommittedTxId {
+			(*st).lastCommittedTxId = txId
+		}
+		try self.SaveCatalogLocked()
+		.Ok(QueryResult.Command("CREATE INDEX", 0))
+	}
+
+	internal fun InsertRowIntoIndexesLocked(
+		self,
+		tableLower: String,
+		pkKey: Slice[U8],
+		row: List[storage.SqlValue],
+	) -> Unit ! storage.DbError {
+		let st = self.inner
+		if (*st).indexes.Len() == 0 {
+			return .Ok(.())
+		}
+		let iks = (*st).indexes.Keys()
+		var i: I64 = 0
+		for i < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[i]) {
+				if idx.tableName.ToAsciiLower() == tableLower {
+					let idxs = idx.EffectiveColIndices()
+					let vals = ExtractIndexTuple(idxs, row)
+					if vals.Len() == idxs.Len() {
+						let sk = storage.EncodeCompositeSecondaryIndexKey(vals, pkKey)
+						var updated = idx
+						updated.rootPageId = try (*st).storage.Put(updated.rootPageId, sk.AsSlice(), pkKey)
+						(*st).indexes.Set(iks[i], updated)
+					}
+				}
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	internal fun RemoveRowFromIndexesLocked(
+		self,
+		tableLower: String,
+		pkKey: Slice[U8],
+		row: List[storage.SqlValue],
+	) -> Unit ! storage.DbError {
+		let st = self.inner
+		if (*st).indexes.Len() == 0 {
+			return .Ok(.())
+		}
+		let iks = (*st).indexes.Keys()
+		var i: I64 = 0
+		for i < iks.Len() {
+			if let .Some(idx) = (*st).indexes.Get(iks[i]) {
+				if idx.tableName.ToAsciiLower() == tableLower {
+					let idxs = idx.EffectiveColIndices()
+					let vals = ExtractIndexTuple(idxs, row)
+					if vals.Len() == idxs.Len() {
+						let sk = storage.EncodeCompositeSecondaryIndexKey(vals, pkKey)
+						_ = try (*st).storage.Delete(idx.rootPageId, sk.AsSlice())
+					}
+				}
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+}

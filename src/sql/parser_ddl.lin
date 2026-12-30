@@ -1,0 +1,270 @@
+//! DDL statement parsers (`CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, column & FK specs).
+
+import lindb.storage
+import std.strings
+
+def SqlParser {
+	internal fun ParseColumnSpec(var self) -> struct(storage.ColumnDef, ?storage.ForeignKeyDef) ! storage.DbError {
+		let colName = try self.ExpectIdent()
+		let typeTok = try self.ExpectIdent()
+		let tu = typeTok.ToAsciiUpper()
+		// Consume optional length like VARCHAR(255).
+		if self.Peek().kind == .LParen {
+			_ = self.Next()
+			for self.Peek().kind != .RParen && self.Peek().kind != .Eof {
+				_ = self.Next()
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+		}
+		let sqlType = if tu == "INT" || tu == "INTEGER" || tu == "BIGINT" || tu == "SMALLINT" || tu == "SERIAL" {
+			storage.SqlType.Int
+		} else if tu == "FLOAT" || tu == "DOUBLE" || tu == "REAL" || tu == "NUMERIC" || tu == "DECIMAL" {
+			storage.SqlType.Float
+		} else if tu == "BOOL" || tu == "BOOLEAN" {
+			storage.SqlType.Bool
+		} else if tu == "BLOB" || tu == "BYTEA" {
+			storage.SqlType.Blob
+		} else if tu == "TEXT" || tu == "VARCHAR" || tu == "CHAR" || tu == "CHARACTER" {
+			storage.SqlType.Text
+		} else {
+			return .Err(storage.DbError.New(.Syntax, "unsupported SQL column type: " + typeTok))
+		}
+		if tu == "DOUBLE" {
+			_ = self.EatKw("PRECISION")
+		}
+		var isPk = false
+		var isNotNull = false
+		var isUniq = false
+		var defVal: ?storage.SqlValue = .None
+		var inlineFk: ?storage.ForeignKeyDef = .None
+		for true {
+			if self.EatKw("PRIMARY") {
+				try self.ExpectKw("KEY")
+				isPk = true
+				isNotNull = true
+				isUniq = true
+			} else if self.EatKw("NOT") {
+				try self.ExpectKw("NULL")
+				isNotNull = true
+			} else if self.EatKw("UNIQUE") {
+				isUniq = true
+			} else if self.EatKw("NULL") {
+				// explicit nullable
+			} else if self.EatKw("DEFAULT") {
+				let dv = try self.ParseDefaultLiteral()
+				defVal = .Some(try storage.CoerceValueToType(dv, sqlType))
+			} else if self.EatKw("REFERENCES") {
+				let refTbl = try self.ExpectIdent()
+				_ = try self.ExpectKind(.LParen, "'('")
+				let refCol = try self.ExpectIdent()
+				_ = try self.ExpectKind(.RParen, "')'")
+				let onDel = try self.ParseOptionalOnDelete()
+				inlineFk = .Some(storage.ForeignKeyDef{
+					name: "fk_" + colName + "_" + refTbl
+					columnName: colName
+					refTable: refTbl
+					refColumn: refCol
+					onDelete: onDel
+				})
+			} else {
+				break
+			}
+		}
+		.Ok(.(storage.ColumnDef{
+			name: colName
+			sqlType: sqlType
+			primaryKey: isPk
+			notNull: isNotNull
+			unique: isUniq
+			defaultVal: defVal
+		}, inlineFk))
+	}
+
+	internal fun ParseDefaultLiteral(var self) -> storage.SqlValue ! storage.DbError {
+		var neg = false
+		if self.Peek().kind == .Minus {
+			neg = true
+			_ = self.Next()
+		}
+		let t = self.Peek()
+		if t.kind == .IntLit {
+			_ = self.Next()
+			let v = match I64.Parse(t.text) {
+				.Some(n) => if neg { -n } else { n }
+				.None => return .Err(storage.DbError.New(.Syntax, "DEFAULT integer out of range: " + t.text))
+			}
+			return .Ok(.Int(v))
+		}
+		if t.kind == .FloatLit {
+			_ = self.Next()
+			let v = match F64.Parse(t.text) {
+				.Some(f) => if neg { -f } else { f }
+				.None => return .Err(storage.DbError.New(.Syntax, "DEFAULT float invalid: " + t.text))
+			}
+			return .Ok(.Float(v))
+		}
+		if neg {
+			return .Err(storage.DbError.New(.Syntax, "expected numeric literal after '-' in DEFAULT"))
+		}
+		if t.kind == .StrLit {
+			_ = self.Next()
+			return .Ok(.Text(t.text))
+		}
+		if t.kind == .Ident {
+			if t.upper == "NULL" {
+				_ = self.Next()
+				return .Ok(.Null)
+			}
+			if t.upper == "TRUE" {
+				_ = self.Next()
+				return .Ok(.Bool(true))
+			}
+			if t.upper == "FALSE" {
+				_ = self.Next()
+				return .Ok(.Bool(false))
+			}
+		}
+		.Err(storage.DbError.New(.Syntax, "unsupported DEFAULT literal: '" + t.text + "'"))
+	}
+
+	internal fun ParseOptionalOnDelete(var self) -> storage.FkOnDelete ! storage.DbError {
+		if !self.EatKw("ON") {
+			return .Ok(.Restrict)
+		}
+		try self.ExpectKw("DELETE")
+		if self.EatKw("CASCADE") {
+			return .Ok(.Cascade)
+		}
+		if self.EatKw("RESTRICT") {
+			return .Ok(.Restrict)
+		}
+		if self.EatKw("NO") {
+			try self.ExpectKw("ACTION")
+			return .Ok(.Restrict)
+		}
+		if self.EatKw("SET") {
+			try self.ExpectKw("NULL")
+			return .Ok(.SetNull)
+		}
+		.Err(storage.DbError.New(.Syntax, "expected RESTRICT, CASCADE, or SET NULL after ON DELETE"))
+	}
+
+	internal fun ParseAlterTable(var self) -> Stmt ! storage.DbError {
+		try self.ExpectKw("TABLE")
+		let tblName = try self.ExpectIdent()
+		if self.EatKw("ADD") {
+			_ = self.EatKw("COLUMN")
+			let spec = try self.ParseColumnSpec()
+			if spec.1.IsSome() {
+				return .Err(storage.DbError.New(.Syntax, "ALTER TABLE ADD COLUMN does not support inline REFERENCES"))
+			}
+			return .Ok(.AlterTable(tblName, .AddColumn(spec.0)))
+		}
+		if self.EatKw("DROP") {
+			_ = self.EatKw("COLUMN")
+			let colName = try self.ExpectIdent()
+			return .Ok(.AlterTable(tblName, .DropColumn(colName)))
+		}
+		if self.EatKw("RENAME") {
+			if self.EatKw("TO") {
+				let newTbl = try self.ExpectIdent()
+				return .Ok(.AlterTable(tblName, .RenameTable(newTbl)))
+			}
+			_ = self.EatKw("COLUMN")
+			let oldCol = try self.ExpectIdent()
+			try self.ExpectKw("TO")
+			let newCol = try self.ExpectIdent()
+			return .Ok(.AlterTable(tblName, .RenameColumn(oldCol, newCol)))
+		}
+		.Err(storage.DbError.New(.Syntax, "expected ADD, DROP, or RENAME in ALTER TABLE"))
+	}
+
+	internal fun ParseCreate(var self) -> Stmt ! storage.DbError {
+		let isUnique = self.EatKw("UNIQUE")
+		if self.EatKw("INDEX") {
+			var ifNotExists = false
+			if self.EatKw("IF") {
+				try self.ExpectKw("NOT")
+				try self.ExpectKw("EXISTS")
+				ifNotExists = true
+			}
+			let idxName = try self.ExpectIdent()
+			try self.ExpectKw("ON")
+			let tblName = try self.ExpectIdent()
+			_ = try self.ExpectKind(.LParen, "'('")
+			let colNames: List[String] = []
+			for true {
+				colNames.Push(try self.ExpectIdent())
+				if self.Peek().kind == .Comma {
+					_ = self.Next()
+				} else {
+					break
+				}
+			}
+			_ = try self.ExpectKind(.RParen, "')'")
+			if colNames.Len() == 0 {
+				return .Err(storage.DbError.New(.Syntax, "CREATE INDEX requires at least one column"))
+			}
+			return .Ok(.CreateIndex(ifNotExists, isUnique, idxName, tblName, colNames))
+		}
+		if isUnique {
+			return .Err(storage.DbError.New(.Syntax, "expected INDEX after CREATE UNIQUE"))
+		}
+		try self.ExpectKw("TABLE")
+		var ifNotExists = false
+		if self.EatKw("IF") {
+			try self.ExpectKw("NOT")
+			try self.ExpectKw("EXISTS")
+			ifNotExists = true
+		}
+		let tblName = try self.ExpectIdent()
+		_ = try self.ExpectKind(.LParen, "'('")
+		let cols: List[storage.ColumnDef] = []
+		let fks: List[storage.ForeignKeyDef] = []
+		for true {
+			if self.IsKw("CONSTRAINT") || self.IsKw("FOREIGN") {
+				var fkName = ""
+				if self.EatKw("CONSTRAINT") {
+					fkName = try self.ExpectIdent()
+				}
+				try self.ExpectKw("FOREIGN")
+				try self.ExpectKw("KEY")
+				_ = try self.ExpectKind(.LParen, "'('")
+				let fkCol = try self.ExpectIdent()
+				_ = try self.ExpectKind(.RParen, "')'")
+				try self.ExpectKw("REFERENCES")
+				let refTbl = try self.ExpectIdent()
+				_ = try self.ExpectKind(.LParen, "'('")
+				let refCol = try self.ExpectIdent()
+				_ = try self.ExpectKind(.RParen, "')'")
+				let onDel = try self.ParseOptionalOnDelete()
+				if fkName.Len() == 0 {
+					fkName = "fk_" + tblName + "_" + fkCol
+				}
+				fks.Push(storage.ForeignKeyDef{
+					name: fkName
+					columnName: fkCol
+					refTable: refTbl
+					refColumn: refCol
+					onDelete: onDel
+				})
+			} else {
+				let spec = try self.ParseColumnSpec()
+				cols.Push(spec.0)
+				if let .Some(fk) = spec.1 {
+					fks.Push(fk)
+				}
+			}
+			if self.Peek().kind == .Comma {
+				_ = self.Next()
+			} else {
+				break
+			}
+		}
+		_ = try self.ExpectKind(.RParen, "')'")
+		if cols.Len() == 0 {
+			return .Err(storage.DbError.New(.Syntax, "CREATE TABLE requires at least one column"))
+		}
+		.Ok(.CreateTable(ifNotExists, tblName, cols, fks))
+	}
+}

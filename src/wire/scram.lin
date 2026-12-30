@@ -1,0 +1,332 @@
+//! RFC 5802 / RFC 7677 `SCRAM-SHA-256` server authenticator, Base64, and PBKDF2-HMAC-SHA256.
+//!
+//! Security invariants:
+//! - Compares `StoredKey` strictly via `std.crypto.ConstantTimeEq`.
+//! - Scrubs password, `SaltedPassword`, `ClientKey`, `StoredKey`, `ServerKey`, and `ClientProof`
+//!   via `crypto.Zeroize()`.
+
+import lindb.storage
+import std.crypto
+import std.rand
+import std.strings
+
+pub const SCRAM_DEFAULT_ITERATIONS: I64 = 4096
+
+// --- Base64 & PBKDF2-HMAC-SHA256 (Pure Lin, Zero Secret-Indexed Tables) ---
+
+fun Base64EncodeChar(v: U8) -> U8 {
+	if v < 26u8 {
+		b'A' + v
+	} else if v < 52u8 {
+		b'a' + (v - 26u8)
+	} else if v < 62u8 {
+		b'0' + (v - 52u8)
+	} else if v == 62u8 {
+		b'+'
+	} else {
+		b'/'
+	}
+}
+
+fun Base64DecodeChar(c: U8) -> I64 {
+	if c >= b'A' && c <= b'Z' {
+		(c - b'A') as I64
+	} else if c >= b'a' && c <= b'z' {
+		26 + (c - b'a') as I64
+	} else if c >= b'0' && c <= b'9' {
+		52 + (c - b'0') as I64
+	} else if c == b'+' {
+		62
+	} else if c == b'/' {
+		63
+	} else {
+		-1
+	}
+}
+
+pub fun Base64Encode(data: Slice[U8]) -> String {
+	let n = data.Len()
+	let out = List[U8].WithCapacity((n + 2) / 3 * 4)
+	var i: I64 = 0
+	for n - i >= 3 {
+		let b0 = data[i] as U32
+		let b1 = data[i + 1] as U32
+		let b2 = data[i + 2] as U32
+		let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+		out.Push(Base64EncodeChar(((triple >> 18u32) & 0x3Fu32) as U8))
+		out.Push(Base64EncodeChar(((triple >> 12u32) & 0x3Fu32) as U8))
+		out.Push(Base64EncodeChar(((triple >> 6u32) & 0x3Fu32) as U8))
+		out.Push(Base64EncodeChar((triple & 0x3Fu32) as U8))
+		i += 3
+	}
+	let rem = n - i
+	if rem == 1 {
+		let b0 = data[i] as U32
+		out.Push(Base64EncodeChar(((b0 >> 2u32) & 0x3Fu32) as U8))
+		out.Push(Base64EncodeChar(((b0 << 4u32) & 0x3Fu32) as U8))
+		out.Push(b'=')
+		out.Push(b'=')
+	} else if rem == 2 {
+		let b0 = data[i] as U32
+		let b1 = data[i + 1] as U32
+		let pair = (b0 << 8u32) | b1
+		out.Push(Base64EncodeChar(((pair >> 10u32) & 0x3Fu32) as U8))
+		out.Push(Base64EncodeChar(((pair >> 4u32) & 0x3Fu32) as U8))
+		out.Push(Base64EncodeChar(((pair << 2u32) & 0x3Fu32) as U8))
+		out.Push(b'=')
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+pub fun Base64Decode(s: String) -> List[U8] ! storage.DbError {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	if n == 0 || n % 4 != 0 {
+		return .Err(storage.DbError.New(.Auth, "invalid base64 length"))
+	}
+	let out = List[U8].WithCapacity(n / 4 * 3)
+	var i: I64 = 0
+	for i < n {
+		let c0 = Base64DecodeChar(raw[i])
+		let c1 = Base64DecodeChar(raw[i + 1])
+		let p2 = raw[i + 2] == b'='
+		let p3 = raw[i + 3] == b'='
+		if c0 < 0 || c1 < 0 {
+			return .Err(storage.DbError.New(.Auth, "invalid base64 character"))
+		}
+		if p2 && !p3 {
+			return .Err(storage.DbError.New(.Auth, "invalid base64 padding"))
+		}
+		if (p2 || p3) && i + 4 < n {
+			return .Err(storage.DbError.New(.Auth, "non-trailing base64 padding"))
+		}
+		let c2 = if p2 { 0 } else { Base64DecodeChar(raw[i + 2]) }
+		let c3 = if p3 { 0 } else { Base64DecodeChar(raw[i + 3]) }
+		if c2 < 0 || c3 < 0 {
+			return .Err(storage.DbError.New(.Auth, "invalid base64 character"))
+		}
+		out.Push((((c0 << 2) | (c1 >> 4)) & 0xFF) as U8)
+		if !p2 {
+			out.Push((((c1 << 4) | (c2 >> 2)) & 0xFF) as U8)
+		}
+		if !p3 {
+			out.Push((((c2 << 6) | c3) & 0xFF) as U8)
+		}
+		i += 4
+	}
+	.Ok(out)
+}
+
+internal fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
+	let out = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		out.Push(a[i])
+		i += 1
+	}
+	out
+}
+
+/// Computes RFC 2898 PBKDF2-HMAC-SHA256 (32-byte output) for SCRAM-SHA-256.
+/// Scrubs intermediate block buffers via `crypto.Zeroize()`.
+pub fun Pbkdf2HmacSha256_32(password: Slice[U8], salt: Slice[U8], iterations: I64) -> List[U8] {
+	let saltBlock = List[U8].WithCapacity(salt.Len() + 4)
+	if salt.Len() > 0 {
+		saltBlock.AppendSlice(salt)
+	}
+	saltBlock.Push(0u8)
+	saltBlock.Push(0u8)
+	saltBlock.Push(0u8)
+	saltBlock.Push(1u8)
+
+	let u = Array32ToList(crypto.HmacSha256(password, saltBlock.AsSlice()))
+	let acc = List[U8].WithCapacity(32)
+	acc.AppendSlice(u.AsSlice())
+
+	var iter: I64 = 1
+	for iter < iterations {
+		let next = crypto.HmacSha256(password, u.AsSlice())
+		var k: I64 = 0
+		for k < 32 {
+			u[k] = next[k]
+			acc[k] = acc[k] ^ next[k]
+			k += 1
+		}
+		iter += 1
+	}
+	crypto.Zeroize(u.AsSlice())
+	crypto.Zeroize(saltBlock.AsSlice())
+	acc
+}
+
+// --- RFC 5802 / RFC 7677 SCRAM-SHA-256 Server State Machine ---
+
+/// Server-side SCRAM-SHA-256 authenticator enforcing `ConstantTimeEq` and `Zeroize()`.
+pub struct ScramServer {
+	internal expectedUser: String
+	internal saltedPassword: List[U8]
+	internal saltB64: String
+	internal iterations: I64
+	internal clientFirstBare: String
+	internal serverFirst: String
+	internal fullNonce: String
+}
+
+def ScramServer {
+	/// Initializes a SCRAM-SHA-256 server verifier using random 16-byte salt and `iterations`.
+	pub fun New(expectedUser: String, password: String, iterations: I64) -> ScramServer ! storage.DbError {
+		let salt = match rand.Bytes(16) {
+			.Ok(b) => b
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "csprng failed: " + e.ToString()))
+		}
+		ScramServer.NewWithSalt(expectedUser, password, salt, iterations)
+	}
+
+	/// Deterministic constructor with explicit `salt` (for unit tests and KATs).
+	pub fun NewWithSalt(
+		expectedUser: String,
+		password: String,
+		salt: List[U8],
+		iterations: I64,
+	) -> ScramServer ! storage.DbError {
+		let iters = if iterations < 1 {
+			SCRAM_DEFAULT_ITERATIONS
+		} else {
+			iterations
+		}
+		let pwBuf = List[U8].WithCapacity(password.Len())
+		if password.Len() > 0 {
+			pwBuf.AppendSlice(password.Bytes())
+		}
+		let salted = Pbkdf2HmacSha256_32(pwBuf.AsSlice(), salt.AsSlice(), iters)
+		crypto.Zeroize(pwBuf.AsSlice())
+		.Ok(ScramServer{
+			expectedUser: expectedUser
+			saltedPassword: salted
+			saltB64: Base64Encode(salt.AsSlice())
+			iterations: iters
+			clientFirstBare: ""
+			serverFirst: ""
+			fullNonce: ""
+		})
+	}
+
+	/// Zeroizes secret key material held by this `ScramServer`.
+	pub fun Zeroize(self) {
+		crypto.Zeroize(self.saltedPassword.AsSlice())
+	}
+
+	/// Processes `client-first-message` (`n,,n=...,r=<cNonce>`) and returns `server-first-message`.
+	pub fun ProcessClientFirst(var self, clientFirst: String) -> String ! storage.DbError {
+		let sNonceBytes = match rand.Bytes(18) {
+			.Ok(b) => b
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "csprng failed: " + e.ToString()))
+		}
+		let serverNonce = Base64Encode(sNonceBytes.AsSlice())
+		self.ProcessClientFirstWithNonce(clientFirst, serverNonce)
+	}
+
+	pub fun ProcessClientFirstWithNonce(
+		var self,
+		clientFirst: String,
+		serverNonce: String,
+	) -> String ! storage.DbError {
+		if !clientFirst.StartsWith("n,,") && !clientFirst.StartsWith("y,,") {
+			return .Err(storage.DbError.New(.Auth, "scram: unsupported GS2 header"))
+		}
+		let bare = clientFirst.Slice(3, clientFirst.Len())
+		let parts = bare.Split(",")
+		var clientNonce = ""
+		var i: I64 = 0
+		for i < parts.Len() {
+			let p = parts[i]
+			if p.StartsWith("r=") {
+				clientNonce = p.Slice(2, p.Len())
+			}
+			i += 1
+		}
+		if clientNonce.Len() < 4 {
+			return .Err(storage.DbError.New(.Auth, "scram: missing or too short client nonce"))
+		}
+		let full = clientNonce + serverNonce
+		let sf = "r=" + full + ",s=" + self.saltB64 + ",i=" + self.iterations.ToString()
+		self.clientFirstBare = bare
+		self.serverFirst = sf
+		self.fullNonce = full
+		.Ok(sf)
+	}
+
+	/// Verifies `client-final-message` (`c=...,r=...,p=...`) in constant time and returns
+	/// `server-final-message` (`v=<base64-server-sig>`). Scrubs all secret intermediates.
+	pub fun ProcessClientFinal(self, clientFinal: String) -> String ! storage.DbError {
+		let pIdx = match clientFinal.LastIndexOf(",p=") {
+			.Some(idx) => idx
+			.None => return .Err(storage.DbError.New(.Auth, "scram: missing client proof ,p="))
+		}
+		let withoutProof = clientFinal.Slice(0, pIdx)
+		let proofB64 = clientFinal.Slice(pIdx + 3, clientFinal.Len())
+
+		let parts = withoutProof.Split(",")
+		var cVal = ""
+		var rVal = ""
+		var i: I64 = 0
+		for i < parts.Len() {
+			let p = parts[i]
+			if p.StartsWith("c=") {
+				cVal = p.Slice(2, p.Len())
+			} else if p.StartsWith("r=") {
+				rVal = p.Slice(2, p.Len())
+			}
+			i += 1
+		}
+		if cVal != "biws" && cVal != "eSws" {
+			return .Err(storage.DbError.New(.Auth, "scram: unsupported channel binding flag"))
+		}
+		if self.fullNonce.Len() == 0 || rVal != self.fullNonce {
+			return .Err(storage.DbError.New(.Auth, "scram: nonce mismatch"))
+		}
+
+		let clientProof = try Base64Decode(proofB64)
+		defer crypto.Zeroize(clientProof.AsSlice())
+		if clientProof.Len() != 32 {
+			return .Err(storage.DbError.New(.Auth, "scram: invalid client proof length"))
+		}
+
+		let clientKey = Array32ToList(crypto.HmacSha256(self.saltedPassword.AsSlice(), "Client Key".Bytes()))
+		defer crypto.Zeroize(clientKey.AsSlice())
+		let storedKey = Array32ToList(crypto.Sha256(clientKey.AsSlice()))
+		defer crypto.Zeroize(storedKey.AsSlice())
+
+		let authMsg = self.clientFirstBare + "," + self.serverFirst + "," + withoutProof
+		let authBytes = authMsg.Bytes()
+		let clientSig = Array32ToList(crypto.HmacSha256(storedKey.AsSlice(), authBytes))
+		defer crypto.Zeroize(clientSig.AsSlice())
+
+		let recoveredClientKey = List[U8].WithCapacity(32)
+		var k: I64 = 0
+		for k < 32 {
+			recoveredClientKey.Push(clientProof[k] ^ clientSig[k])
+			k += 1
+		}
+		defer crypto.Zeroize(recoveredClientKey.AsSlice())
+
+		let recoveredStoredKey = Array32ToList(crypto.Sha256(recoveredClientKey.AsSlice()))
+		defer crypto.Zeroize(recoveredStoredKey.AsSlice())
+
+		// Mandatory constant-time equality verification!
+		if !crypto.ConstantTimeEq(recoveredStoredKey.AsSlice(), storedKey.AsSlice()) {
+			return .Err(storage.DbError.WithState(
+				.Auth,
+				"28P01",
+				"password authentication failed for user \"" + self.expectedUser + "\"",
+			))
+		}
+
+		let serverKey = Array32ToList(crypto.HmacSha256(self.saltedPassword.AsSlice(), "Server Key".Bytes()))
+		defer crypto.Zeroize(serverKey.AsSlice())
+		let serverSig = Array32ToList(crypto.HmacSha256(serverKey.AsSlice(), authBytes))
+		defer crypto.Zeroize(serverSig.AsSlice())
+
+		.Ok("v=" + Base64Encode(serverSig.AsSlice()))
+	}
+}

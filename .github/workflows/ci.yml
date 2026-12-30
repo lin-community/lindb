@@ -55,8 +55,8 @@ jobs:
       - name: Format check
         run: lin fmt --check .
 
-      - name: Type check
-        run: lin check --deny-warnings .
+      - name: Type check (with tests)
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -147,25 +147,13 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Source file size ratchet (<=600L + legacy non-regression)
+      - name: Hard source file size gate (<=600L)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           python3 - <<'PY'
           import pathlib, sys
-          ALLOWLIST = {
-              "src/lindb_test.lin": 891,
-              "src/sql/executor.lin": 4409,
-              "src/sql/sql_parser.lin": 1495,
-              "src/storage/page_btree.lin": 1335,
-              "src/storage/value.lin": 674,
-              "src/storage/wal_mvcc.lin": 988,
-              "src/v02_features_test.lin": 767,
-              "src/v032_torture_security_test.lin": 712,
-              "src/v03_smart_wal_test.lin": 707,
-              "src/wire/pg_wire.lin": 1775,
-              "src/wire/smart_pg_wire.lin": 1292,
-          }
+          MAX_LINES = 600
           bad = []
           for p in sorted(pathlib.Path(".").rglob("*.lin")):
               parts = p.relative_to(".").parts
@@ -173,13 +161,12 @@ jobs:
                   continue
               rel = p.relative_to(".").as_posix()
               n = len(p.read_text(encoding="utf-8").splitlines())
-              limit = ALLOWLIST.get(rel, 600)
-              if n > limit:
-                  bad.append(f"{rel}: {n} > {limit}")
+              if n > MAX_LINES:
+                  bad.append(f"{rel}: {n} > {MAX_LINES}")
           if bad:
-              print("ERROR: .lin file line-limit regression:")
+              print("ERROR: .lin file exceeds hard 600-line limit:")
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print("Line-limit ratchet passed (no new >600L files, no legacy growth).")
+          print(f"Hard file-size gate passed (all .lin files <= {MAX_LINES}L).")
           PY

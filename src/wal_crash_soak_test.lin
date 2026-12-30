@@ -1,0 +1,300 @@
+//! Sequential WAL crash-recovery & chaos soak test verifying zero lost committed rows
+//! and zero torn uncommitted leaks across stale snapshots and truncated WAL tails.
+
+@file:When(BuildTarget.IS_TEST)
+
+import storage_eng
+import std.fs
+import std.testing
+
+@Test
+pub fun TestV03WalCrashRecoveryAndChaosSoak(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/chaos_soak.lindb"
+	let walPath = dbPath + ".wal"
+
+	// Ground-truth oracle: id -> (bucket, balance)
+	let expectedBucket: Map[I64, String] = [:]
+	let expectedBal: Map[I64, I64] = [:]
+
+	// Initialize schema and baseline rows.
+	let dbInit = match Database.OpenFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("init OpenFile: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(dbInit.Exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, bucket TEXT NOT NULL, balance BIGINT NOT NULL)")
+		.IsOk())
+	t.Assert(dbInit.Exec("CREATE INDEX idx_acc_bucket_bal ON accounts (bucket, balance)").IsOk())
+	t.Assert(dbInit.Close().IsOk())
+
+	var nextId: I64 = 1
+	var round: I64 = 0
+	for round < 10 {
+		let db = match Database.OpenFile(dbPath) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail("round " + round.ToString() + " OpenFile failed: " + e.ToString())
+				return
+			}
+		}
+
+		// Every 3rd round run CHECKPOINT to exercise alternating checkpointed + WAL-only recovery.
+		if round > 0 && round % 3 == 0 {
+			t.Assert(db.Checkpoint().IsOk(), "round checkpoint")
+		}
+
+		// Commit 4 new rows + 1 update + 1 explicit rolled-back tx before taking stale data snapshot.
+		var k: I64 = 0
+		for k < 4 {
+			let id = nextId
+			nextId += 1
+			let bucket = "b" + (id % 3).ToString()
+			let bal = round * 1000 + id * 17
+			t.Assert(
+				db.ExecParams("INSERT INTO accounts VALUES ($1, $2, $3)", [.Int(id), .Text(bucket), .Int(bal)])
+					.IsOk(),
+				"insert committed row",
+			)
+			expectedBucket.Set(id, bucket)
+			expectedBal.Set(id, bal)
+			k += 1
+		}
+
+		// Explicit transaction that ROLLS BACK — must never leak!
+		let abortTx = match db.BeginTx() {
+			.Ok(tx) => tx
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Assert(abortTx.ExecParams("INSERT INTO accounts VALUES ($1, $2, $3)", [.Int(90000 + round), .Text("abort"), .Int(-1)])
+			.IsOk())
+		abortTx.Rollback()
+
+		// Capture a STALE copy of `.lindb` BEFORE committing the last 2 transactions of this round,
+		// simulating power loss where dirty B+Tree pages were NOT flushed to `.lindb` yet!
+		let staleDbBytes = match fs.ReadBytes(dbPath) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("read stale db failed: " + e.ToString())
+				return
+			}
+		}
+
+		// Commit explicit multi-row transaction AFTER stale `.lindb` snapshot (only durable in WAL!).
+		let commitTx = match db.BeginTx() {
+			.Ok(tx) => tx
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let postId1 = nextId
+		nextId += 1
+		let postBucket1 = "b" + (postId1 % 3).ToString()
+		let postBal1 = 50000 + round * 100 + postId1
+		t.Assert(commitTx.ExecParams("INSERT INTO accounts VALUES ($1, $2, $3)", [.Int(postId1), .Text(postBucket1), .Int(postBal1)])
+			.IsOk())
+		// Also update an earlier row inside the same committed tx!
+		let updTarget: I64 = 1
+		if expectedBal.Has(updTarget) {
+			let newBal = (expectedBal.Get(updTarget) ?? 0) + 111
+			t.Assert(commitTx.ExecParams("UPDATE accounts SET balance = $1 WHERE id = $2", [.Int(newBal), .Int(updTarget)])
+				.IsOk())
+			expectedBal.Set(updTarget, newBal)
+		}
+		// Delete an older non-1 row on odd rounds to exercise RowDel WAL replay!
+		if round % 2 == 1 && nextId > 6 {
+			let delId = nextId - 5
+			if delId != 1 && expectedBal.Has(delId) {
+				t.Assert(commitTx.ExecParams("DELETE FROM accounts WHERE id = $1", [.Int(delId)]).IsOk())
+				_ = expectedBal.Delete(delId)
+				_ = expectedBucket.Delete(delId)
+			}
+		}
+		t.Assert(commitTx.Commit().IsOk(), "post-snapshot commit must succeed")
+		expectedBucket.Set(postId1, postBucket1)
+		expectedBal.Set(postId1, postBal1)
+
+		// Snapshot the fsynced WAL right after Commit(), close handles, then restore STALE `.lindb`
+		// + WAL so the data file genuinely lacks the post-snapshot committed transactions!
+		let walSnapshot = match fs.ReadBytes(walPath) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("read walSnapshot failed: " + e.ToString())
+				return
+			}
+		}
+		_ = db.Close()
+		t.Assert(fs.WriteBytes(dbPath, staleDbBytes.AsSlice()).IsOk())
+
+		// Compute strictly monotonic synthetic LSN from actual WAL head so injected frames
+		// simulate real post-commit appends before power loss without artificial LSN regression.
+		let preChaosRec = match storage_eng.RecoverWalBytes(walSnapshot.AsSlice(), MAX_WAL_RECORD_BYTES) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("pre-chaos WAL inspect failed: " + e.ToString())
+				return
+			}
+		}
+		var syntheticLsn: U64 = preChaosRec.lastLsn + 1u64
+
+		// Inject chaos at the WAL tail:
+		// (a) Uncommitted transaction (TxBegin + RowPut + RowDel on row 1, NO TxCommit)
+		let uncommTxId: I64 = 800_000 + round * 10
+		let ghostRow = match EncodeVersionedRow(VersionedRow{
+			xmin: uncommTxId
+			xmax: 0
+			values: [.Int(700_000 + round), .Text("uncommitted"), .Int(777777)]
+		}) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let pBegin = match EncodeWalAction(.TxBegin(uncommTxId)) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let pPut = match EncodeWalAction(.RowPut(uncommTxId, "accounts", EncodeOrderKey(.Int(700_000 + round)), ghostRow)) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let pDel = match EncodeWalAction(.RowDel(uncommTxId, "accounts", EncodeOrderKey(.Int(1)))) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
+			.IsOk())
+		syntheticLsn += 1u64
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+			.IsOk())
+		syntheticLsn += 1u64
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, pDel.AsSlice(), MAX_WAL_RECORD_BYTES)
+			.IsOk())
+		syntheticLsn += 1u64
+
+		// (b) Aborted transaction (TxBegin + RowPut + TxAbort)
+		let abTxId = uncommTxId + 1
+		let abRow = match EncodeVersionedRow(VersionedRow{
+			xmin: abTxId
+			xmax: 0
+			values: [.Int(750_000 + round), .Text("aborted"), .Int(888888)]
+		}) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let abBegin = match EncodeWalAction(.TxBegin(abTxId)) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let abPut = match EncodeWalAction(.RowPut(abTxId, "accounts", EncodeOrderKey(.Int(750_000 + round)), abRow)) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		let abEnd = match EncodeWalAction(.TxAbort(abTxId)) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, abBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
+			.IsOk())
+		syntheticLsn += 1u64
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, abPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+			.IsOk())
+		syntheticLsn += 1u64
+		t.Assert(storage_eng.EncodeWalFrameInto(walSnapshot, syntheticLsn, abEnd.AsSlice(), MAX_WAL_RECORD_BYTES)
+			.IsOk())
+		syntheticLsn += 1u64
+
+		// (c) Torn WAL tail rotating across 3 realistic crash modes!
+		let mode = round % 3
+		let fullFrame = List[U8].WithCapacity(128)
+		let tornCommit = match EncodeWalAction(.TxCommit(uncommTxId)) {
+			.Ok(b) => b
+			.Err(_) => return
+		}
+		if mode == 0 {
+			// Mode 0: Torn header (< 20 bytes) of a trailing frame
+			t.Assert(storage_eng.EncodeWalFrameInto(fullFrame, syntheticLsn, tornCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
+				.IsOk())
+			let cutLen = 5 + round % 12
+			walSnapshot.AppendSlice(fullFrame.AsSlice()[0..cutLen])
+		} else if mode == 1 {
+			// Mode 1: Complete 20-byte LWAL header + truncated payload body!
+			t.Assert(storage_eng.EncodeWalFrameInto(fullFrame, syntheticLsn, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+				.IsOk())
+			let cutLen = storage_eng.WAL_HEADER_LEN + pPut.Len() / 2
+			walSnapshot.AppendSlice(fullFrame.AsSlice()[0..cutLen])
+		} else {
+			// Mode 2: Truncated TxCommit payload for the uncommitted tx (must NOT commit!)
+			t.Assert(storage_eng.EncodeWalFrameInto(fullFrame, syntheticLsn, tornCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
+				.IsOk())
+			walSnapshot.AppendSlice(fullFrame.AsSlice()[0..fullFrame.Len() - 2])
+		}
+
+		t.Assert(fs.WriteBytes(walPath, walSnapshot.AsSlice()).IsOk())
+
+		// Reopen after simulated crash: MUST recover cleanly, truncate torn tail, and match oracle 100%!
+		let recDb = match Database.OpenFile(dbPath) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail("round " + round.ToString() + " crash recovery failed: " + e.ToString())
+				return
+			}
+		}
+		let rStats = recDb.RecoveryStats()
+		t.Assert(rStats.1, "round " + round.ToString() + " must report truncatedTail=true")
+
+		let rowsRes = match recDb.Query("SELECT id, bucket, balance FROM accounts ORDER BY id ASC") {
+			.Ok(r) => r
+			.Err(e) => {
+				_ = recDb.Close()
+				t.Fail("round " + round.ToString() + " verify query failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(
+			rowsRes.rows.Len(),
+			expectedBal.Len(),
+			"round " + round.ToString() + ": exact committed row count (zero lost, zero uncommitted leaks)",
+		)
+		var ri: I64 = 0
+		for ri < rowsRes.rows.Len() {
+			let rowId = match rowsRes.rows[ri][0] {
+				.Int(v) => v
+				_ => -1
+			}
+			let rowBucket = rowsRes.rows[ri][1].ToDisplay()
+			let rowBal = match rowsRes.rows[ri][2] {
+				.Int(v) => v
+				_ => -999999
+			}
+			t.Assert(expectedBal.Has(rowId), "no unexpected/uncommitted row id=" + rowId.ToString())
+			t.Equal(rowBucket, expectedBucket.Get(rowId) ?? "", "exact bucket for id=" + rowId.ToString())
+			t.Equal(rowBal, expectedBal.Get(rowId) ?? -1, "exact balance for id=" + rowId.ToString())
+			ri += 1
+		}
+
+		// Verify composite index `idx_acc_bucket_bal` stayed 100% consistent across crash recovery!
+		var expectedB0: I64 = 0
+		for _, bkt in expectedBucket {
+			if bkt == "b0" {
+				expectedB0 += 1
+			}
+		}
+		let idxRes = match recDb.Query("SELECT id FROM accounts WHERE bucket = 'b0'") {
+			.Ok(r) => r
+			.Err(e) => {
+				_ = recDb.Close()
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(idxRes.rows.Len(), expectedB0, "round " + round.ToString() + " composite index matches oracle")
+		t.Assert(recDb.Close().IsOk())
+
+		round += 1
+	}
+}

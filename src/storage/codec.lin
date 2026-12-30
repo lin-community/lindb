@@ -1,0 +1,365 @@
+//! Order-preserving binary key encoding, overflow-safe binary row codec, and `VersionedRow` codec.
+
+import storage_eng
+
+fun FloatToSortableU64(f: F64) -> U64 {
+	let raw = f.ToBits()
+	if (raw & 0x8000000000000000u64) != 0u64 {
+		~raw
+	} else {
+		raw ^ 0x8000000000000000u64
+	}
+}
+
+/// Encodes a single `SqlValue` into an order-preserving binary key suitable for bytewise B+Tree ordering.
+pub fun EncodeOrderKeyInto(dst: List[U8], v: SqlValue) {
+	match v {
+		.Null => dst.Push(VAL_TAG_NULL)
+		.Bool(b) => {
+			dst.Push(VAL_TAG_BOOL)
+			dst.Push(if b { 1u8 } else { 0u8 })
+		}
+		.Int(n) => {
+			dst.Push(VAL_TAG_INT)
+			let ordered = (n as U64) ^ 0x8000000000000000u64
+			AppendU64BE(dst, ordered)
+		}
+		.Float(f) => {
+			dst.Push(VAL_TAG_FLOAT)
+			AppendU64BE(dst, FloatToSortableU64(f))
+		}
+		.Text(s) => {
+			dst.Push(VAL_TAG_TEXT)
+			let raw = s.Bytes()
+			var i: I64 = 0
+			for i < raw.Len() {
+				let b = raw[i]
+				if b == 0u8 {
+					dst.Push(0u8)
+					dst.Push(1u8)
+				} else {
+					dst.Push(b)
+				}
+				i += 1
+			}
+			dst.Push(0u8)
+			dst.Push(0u8)
+		}
+		.Blob(bs) => {
+			dst.Push(VAL_TAG_BLOB)
+			let raw = bs.AsSlice()
+			var i: I64 = 0
+			for i < raw.Len() {
+				let b = raw[i]
+				if b == 0u8 {
+					dst.Push(0u8)
+					dst.Push(1u8)
+				} else {
+					dst.Push(b)
+				}
+				i += 1
+			}
+			dst.Push(0u8)
+			dst.Push(0u8)
+		}
+	}
+}
+
+pub fun EncodeOrderKey(v: SqlValue) -> List[U8] {
+	let out = List[U8].WithCapacity(16)
+	EncodeOrderKeyInto(out, v)
+	out
+}
+
+/// Encodes a secondary index composite key `(indexedValue, primaryKeyBytes)` so non-unique
+/// secondary indexes store distinct B+Tree entries sorted by indexed value then primary key.
+pub fun EncodeSecondaryIndexKey(colVal: SqlValue, pkKey: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(16 + pkKey.Len())
+	EncodeOrderKeyInto(out, colVal)
+	if pkKey.Len() > 0 {
+		out.AppendSlice(pkKey)
+	}
+	out
+}
+
+/// Returns the exclusive upper-bound byte key strictly greater than any key sharing `prefix`.
+pub fun EncodeBytesPrefixEnd(prefix: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(prefix.Len() + 1)
+	if prefix.Len() > 0 {
+		out.AppendSlice(prefix)
+	}
+	var i = out.Len() - 1
+	for i >= 0 {
+		if out[i] < 0xFFu8 {
+			out[i] = out[i] + 1u8
+			let trimmed = List[U8].WithCapacity(i + 1)
+			trimmed.AppendSlice(out.AsSlice()[0..i + 1])
+			return trimmed
+		}
+		i -= 1
+	}
+	out.Push(0xFFu8)
+	out
+}
+
+/// Returns the exclusive upper-bound byte key strictly greater than any secondary index key
+/// having `EncodeOrderKey(colVal)` as its prefix.
+pub fun EncodeOrderKeyPrefixEnd(colVal: SqlValue) -> List[U8] {
+	let p = EncodeOrderKey(colVal)
+	EncodeBytesPrefixEnd(p.AsSlice())
+}
+
+/// Encodes a multi-column composite tuple `(v0, v1, ..., vk-1)` in strict lexicographical
+/// order preserving type boundaries and `NULL` ordering.
+pub fun EncodeCompositeOrderKey(vals: List[SqlValue]) -> List[U8] {
+	let out = List[U8].WithCapacity(vals.Len() * 12)
+	var i: I64 = 0
+	for i < vals.Len() {
+		EncodeOrderKeyInto(out, vals[i])
+		i += 1
+	}
+	out
+}
+
+/// Encodes a composite secondary index key `(c0, c1, ..., ck-1, primaryKeyBytes)` so both
+/// unique and non-unique composite indexes support full and leftmost-prefix B+Tree range scans.
+pub fun EncodeCompositeSecondaryIndexKey(vals: List[SqlValue], pkKey: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(vals.Len() * 12 + pkKey.Len())
+	var i: I64 = 0
+	for i < vals.Len() {
+		EncodeOrderKeyInto(out, vals[i])
+		i += 1
+	}
+	if pkKey.Len() > 0 {
+		out.AppendSlice(pkKey)
+	}
+	out
+}
+
+// --- Binary Row Codec (Overflow-Safe Subtraction Bounds) ---
+
+/// Encodes a single `SqlValue` into `dst`.
+pub fun EncodeSingleValueInto(dst: List[U8], v: SqlValue) -> Unit ! DbError {
+	match v {
+		.Null => dst.Push(VAL_TAG_NULL)
+		.Bool(b) => {
+			dst.Push(VAL_TAG_BOOL)
+			dst.Push(if b { 1u8 } else { 0u8 })
+		}
+		.Int(n) => {
+			dst.Push(VAL_TAG_INT)
+			storage_eng.AppendU64LE(dst, n as U64)
+		}
+		.Float(f) => {
+			dst.Push(VAL_TAG_FLOAT)
+			storage_eng.AppendU64LE(dst, f.ToBits())
+		}
+		.Text(s) => {
+			let raw = s.Bytes()
+			if raw.Len() > MAX_VALUE_BYTES {
+				return .Err(DbError.New(.Constraint, "TEXT value exceeds MAX_VALUE_BYTES"))
+			}
+			dst.Push(VAL_TAG_TEXT)
+			storage_eng.AppendU32LE(dst, raw.Len() as U32)
+			if raw.Len() > 0 {
+				dst.AppendSlice(raw)
+			}
+		}
+		.Blob(bs) => {
+			if bs.Len() > MAX_VALUE_BYTES {
+				return .Err(DbError.New(.Constraint, "BLOB value exceeds MAX_VALUE_BYTES"))
+			}
+			dst.Push(VAL_TAG_BLOB)
+			storage_eng.AppendU32LE(dst, bs.Len() as U32)
+			if bs.Len() > 0 {
+				dst.AppendSlice(bs.AsSlice())
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Decodes a single `SqlValue` from `data[startOff..]`.
+pub fun DecodeSingleValue(data: Slice[U8], startOff: I64) -> struct(SqlValue, I64) ! DbError {
+	if data.Len() - startOff < 1 {
+		return .Err(DbError.New(.Corruption, "truncated value tag"))
+	}
+	let tag = data[startOff]
+	var pos = startOff + 1
+	if tag == VAL_TAG_NULL {
+		return .Ok(.(.Null, pos))
+	}
+	if tag == VAL_TAG_BOOL {
+		if data.Len() - pos < 1 {
+			return .Err(DbError.New(.Corruption, "truncated Bool value"))
+		}
+		return .Ok(.(.Bool(data[pos] != 0u8), pos + 1))
+	}
+	if tag == VAL_TAG_INT {
+		let v = try ReadU64LEChecked(data, pos)
+		return .Ok(.(.Int(v as I64), pos + 8))
+	}
+	if tag == VAL_TAG_FLOAT {
+		let v = try ReadU64LEChecked(data, pos)
+		return .Ok(.(.Float(F64.FromBits(v)), pos + 8))
+	}
+	if tag == VAL_TAG_TEXT {
+		let len = try ReadU32LEChecked(data, pos) as I64
+		pos += 4
+		if len < 0 || len > MAX_VALUE_BYTES || data.Len() - pos < len {
+			return .Err(DbError.New(.Corruption, "truncated or oversized TEXT value"))
+		}
+		let s = if len == 0 {
+			""
+		} else {
+			String.FromBytes(data[pos..pos + len])
+		}
+		return .Ok(.(.Text(s), pos + len))
+	}
+	if tag == VAL_TAG_BLOB {
+		let len = try ReadU32LEChecked(data, pos) as I64
+		pos += 4
+		if len < 0 || len > MAX_VALUE_BYTES || data.Len() - pos < len {
+			return .Err(DbError.New(.Corruption, "truncated or oversized BLOB value"))
+		}
+		let bs = List[U8].WithCapacity(len)
+		if len > 0 {
+			bs.AppendSlice(data[pos..pos + len])
+		}
+		return .Ok(.(.Blob(bs), pos + len))
+	}
+	.Err(DbError.New(.Corruption, "unknown value tag"))
+}
+
+/// Encodes a `List[SqlValue]` row into `dst`.
+pub fun EncodeRowInto(dst: List[U8], row: List[SqlValue]) -> Unit ! DbError {
+	if row.Len() > MAX_ROW_COLS {
+		return .Err(DbError.New(.Constraint, "row column count exceeds MAX_ROW_COLS"))
+	}
+	AppendU16LE(dst, row.Len() as U16)
+	var i: I64 = 0
+	for i < row.Len() {
+		try EncodeSingleValueInto(dst, row[i])
+		i += 1
+	}
+	.Ok(.())
+}
+
+pub fun EncodeRow(row: List[SqlValue]) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(64)
+	try EncodeRowInto(dst, row)
+	.Ok(dst)
+}
+
+/// Decodes a binary row from `data[startOff..]` using strict overflow-safe subtraction bounds.
+pub fun DecodeRow(data: Slice[U8], startOff: I64) -> struct(List[SqlValue], I64) ! DbError {
+	let colCount = try ReadU16LEChecked(data, startOff) as I64
+	if colCount > MAX_ROW_COLS {
+		return .Err(DbError.New(.Corruption, "row column count exceeds MAX_ROW_COLS"))
+	}
+	let row = List[SqlValue].WithCapacity(colCount)
+	var pos = startOff + 2
+	let dataLen = data.Len()
+	var i: I64 = 0
+	for i < colCount {
+		if dataLen - pos < 1 {
+			return .Err(DbError.New(.Corruption, "truncated row value tag"))
+		}
+		let tag = data[pos]
+		pos += 1
+		if tag == VAL_TAG_NULL {
+			row.Push(.Null)
+		} else if tag == VAL_TAG_BOOL {
+			if dataLen - pos < 1 {
+				return .Err(DbError.New(.Corruption, "truncated row Bool value"))
+			}
+			row.Push(.Bool(data[pos] != 0u8))
+			pos += 1
+		} else if tag == VAL_TAG_INT {
+			if dataLen - pos < 8 {
+				return .Err(DbError.New(.Corruption, "truncated row Int value"))
+			}
+			row.Push(.Int(storage_eng.ReadU64LE(data, pos) as I64))
+			pos += 8
+		} else if tag == VAL_TAG_FLOAT {
+			if dataLen - pos < 8 {
+				return .Err(DbError.New(.Corruption, "truncated row Float value"))
+			}
+			row.Push(.Float(F64.FromBits(storage_eng.ReadU64LE(data, pos))))
+			pos += 8
+		} else if tag == VAL_TAG_TEXT {
+			if dataLen - pos < 4 {
+				return .Err(DbError.New(.Corruption, "truncated row TEXT length"))
+			}
+			let len = storage_eng.ReadU32LE(data, pos) as I64
+			pos += 4
+			if len < 0 || len > MAX_VALUE_BYTES || dataLen - pos < len {
+				return .Err(DbError.New(.Corruption, "truncated or oversized TEXT value"))
+			}
+			let s = if len == 0 {
+				""
+			} else {
+				String.FromBytes(data[pos..pos + len])
+			}
+			row.Push(.Text(s))
+			pos += len
+		} else if tag == VAL_TAG_BLOB {
+			if dataLen - pos < 4 {
+				return .Err(DbError.New(.Corruption, "truncated row BLOB length"))
+			}
+			let len = storage_eng.ReadU32LE(data, pos) as I64
+			pos += 4
+			if len < 0 || len > MAX_VALUE_BYTES || dataLen - pos < len {
+				return .Err(DbError.New(.Corruption, "truncated or oversized BLOB value"))
+			}
+			let bs = List[U8].WithCapacity(len)
+			if len > 0 {
+				bs.AppendSlice(data[pos..pos + len])
+			}
+			row.Push(.Blob(bs))
+			pos += len
+		} else {
+			return .Err(DbError.New(.Corruption, "unknown row value tag"))
+		}
+		i += 1
+	}
+	.Ok(.(row, pos))
+}
+
+pub fun CloneRow(row: List[SqlValue]) -> List[SqlValue] {
+	let out = List[SqlValue].WithCapacity(row.Len())
+	var i: I64 = 0
+	for i < row.Len() {
+		out.Push(row[i].Clone())
+		i += 1
+	}
+	out
+}
+
+/// Serialized row version stored in B+Tree leaf values & MVCC version chains.
+/// `xmin`: creating txId; `xmax`: deleting/superseding txId (`0` while live).
+pub struct VersionedRow {
+	pub xmin: I64
+	pub xmax: I64
+	pub values: List[SqlValue]
+}
+
+/// Encodes `(xmin, xmax, row)` into bytes stored in the table B+Tree.
+pub fun EncodeVersionedRow(vr: VersionedRow) -> List[U8] ! DbError {
+	let dst = List[U8].WithCapacity(80)
+	storage_eng.AppendU64LE(dst, vr.xmin as U64)
+	storage_eng.AppendU64LE(dst, vr.xmax as U64)
+	try EncodeRowInto(dst, vr.values)
+	.Ok(dst)
+}
+
+/// Decodes `(xmin, xmax, row)` from B+Tree leaf bytes with overflow-safe checks.
+pub fun DecodeVersionedRow(data: Slice[U8]) -> VersionedRow ! DbError {
+	if data.Len() < 18 {
+		return .Err(DbError.New(.Corruption, "truncated VersionedRow header"))
+	}
+	let xmin = storage_eng.ReadU64LE(data, 0) as I64
+	let xmax = storage_eng.ReadU64LE(data, 8) as I64
+	let pair = try DecodeRow(data, 16)
+	.Ok(VersionedRow{ xmin: xmin; xmax: xmax; values: pair.0 })
+}

@@ -1,0 +1,387 @@
+//! Real 4KB Slotted-Page B+Tree built directly on `storage_eng.PageCache[P]`.
+//!
+//! Covers tree lifecycle, pinned zero-copy point lookups (`Get`, `GetVersionedRow`),
+//! zero-alloc in-place `Delete`, and ordered leaf-chain `RangeScan`.
+
+import storage_eng
+
+/// 4KB Slotted-Page B+Tree parameterized over any `storage_eng.PageIo` (`MemPageIo` or `FilePageIo`).
+pub struct BTree[P] {
+	pool: storage_eng.PageCache[P]
+	scratch: List[U8]
+	verifiedBits: List[Bool]
+}
+
+def[P] BTree[P] where P: storage_eng.PageIo {
+	pub fun New(pool: storage_eng.PageCache[P]) -> BTree[P] {
+		// Defer per-page hardware CRC32C sealing until flush or eviction so hot in-memory
+		// row mutations avoid re-hashing 4 KiB on every single insert/update!
+		pool.SetBeforeFlush { _, page =>
+			_ = storage_eng.SealPageChecksum(page, 4, 8)
+		}
+		BTree[P]{
+			pool: pool
+			scratch: List[U8].WithCapacity(0)
+			verifiedBits: List[Bool].WithCapacity(16)
+		}
+	}
+
+	fun IsPageVerified(self, pageId: I64) -> Bool {
+		pageId >= 0 && pageId < self.verifiedBits.Len() && self.verifiedBits[pageId]
+	}
+
+	fun MarkPageVerified(self, pageId: I64) {
+		if pageId < 0 {
+			return
+		}
+		if pageId < self.verifiedBits.Len() {
+			self.verifiedBits[pageId] = true
+			return
+		}
+		for self.verifiedBits.Len() <= pageId {
+			self.verifiedBits.Push(false)
+		}
+		self.verifiedBits[pageId] = true
+	}
+
+	pub fun Pool(self) -> storage_eng.PageCache[P] {
+		self.pool
+	}
+
+	fun PinAndVerify(self, pageId: I64) -> storage_eng.PinnedFrame ! DbError {
+		let pf = match self.pool.PinFrame(pageId) {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		if pf.wasMiss || !self.IsPageVerified(pageId) {
+			match VerifySlottedPage(pf.data) {
+				.Ok(_) => {
+					self.MarkPageVerified(pageId)
+					return .Ok(pf)
+				}
+				.Err(e) => {
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return .Err(e)
+				}
+			}
+		}
+		match VerifySlottedPageHeader(pf.data) {
+			.Ok(_) => .Ok(pf)
+			.Err(e) => {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				.Err(e)
+			}
+		}
+	}
+
+	fun ReadPageChecked(self, pageId: I64, dst: List[U8]) -> Unit ! DbError {
+		let pf = try self.PinAndVerify(pageId)
+		storage_eng.EnsureListLen(dst, DB_PAGE_SIZE)
+		storage_eng.CopySliceIntoList(dst, 0, pf.data, 0, DB_PAGE_SIZE)
+		_ = self.pool.UnpinFrame(pf.frameId, false)
+		.Ok(.())
+	}
+
+	fun WritePageChecked(self, pageId: I64, buf: List[U8]) -> Unit ! DbError {
+		let pf = match self.pool.PinFrame(pageId) {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		CopySliceIntoSlice(pf.data, 0, buf.AsSlice(), 0, DB_PAGE_SIZE)
+		self.MarkPageVerified(pageId)
+		match self.pool.UnpinFrame(pf.frameId, true) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(DbError.FromStorage(e))
+		}
+	}
+
+	fun AllocPageWith(self, buf: List[U8]) -> I64 ! DbError {
+		let pf = match self.pool.PinNewFrame() {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		CopySliceIntoSlice(pf.data, 0, buf.AsSlice(), 0, DB_PAGE_SIZE)
+		self.MarkPageVerified(pf.pageId)
+		match self.pool.UnpinFrame(pf.frameId, true) {
+			.Ok(_) => .Ok(pf.pageId)
+			.Err(e) => .Err(DbError.FromStorage(e))
+		}
+	}
+
+	/// Allocates a new empty B+Tree root leaf page in-place and returns its `pageId`.
+	pub fun CreateTree(self) -> I64 ! DbError {
+		let pf = match self.pool.PinNewFrame() {
+			.Ok(frame) => frame
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		InitSlottedPageSlice(pf.data, PAGE_TYPE_LEAF, -1)
+		self.MarkPageVerified(pf.pageId)
+		match self.pool.UnpinFrame(pf.frameId, true) {
+			.Ok(_) => .Ok(pf.pageId)
+			.Err(e) => .Err(DbError.FromStorage(e))
+		}
+	}
+
+	/// Zero-copy point lookup by exact byte key directly over pinned buffer pool frames.
+	pub fun Get(self, rootPageId: I64, key: Slice[U8]) -> ?List[U8] ! DbError {
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			let pf = try self.PinAndVerify(curPage)
+			let page = pf.data
+			let pType = page[8]
+			let slotCount = ReadU16LEFast(page, 10)
+			if pType == PAGE_TYPE_LEAF {
+				let res = match BinarySearchLeaf(page, slotCount, key) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				if res.1 {
+					let valSlice = match ReadLeafValSlice(page, res.0, slotCount) {
+						.Ok(v) => v
+						.Err(e) => {
+							_ = self.pool.UnpinFrame(pf.frameId, false)
+							return .Err(e)
+						}
+					}
+					let out = List[U8].WithCapacity(valSlice.Len())
+					if valSlice.Len() > 0 {
+						out.AppendSlice(valSlice)
+					}
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return .Ok(.Some(out))
+				}
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Ok(.None)
+			} else if pType == PAGE_TYPE_INTERNAL {
+				let nextPg = match BinarySearchInternalChild(page, slotCount, key) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				curPage = nextPg
+				depth += 1
+			} else {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Err(DbError.New(.Corruption, "unexpected page type in B+Tree Get"))
+			}
+		}
+		.Err(DbError.New(.Corruption, "B+Tree depth exceeded maximum (32)"))
+	}
+
+	/// Zero-copy point lookup that decodes `VersionedRow` directly from the pinned frame slice
+	/// without allocating an intermediate raw row byte copy.
+	pub fun GetVersionedRow(self, rootPageId: I64, key: Slice[U8]) -> ?VersionedRow ! DbError {
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			let pf = try self.PinAndVerify(curPage)
+			let page = pf.data
+			let pType = page[8]
+			let slotCount = ReadU16LEFast(page, 10)
+			if pType == PAGE_TYPE_LEAF {
+				let res = match BinarySearchLeaf(page, slotCount, key) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				if res.1 {
+					let valSlice = match ReadLeafValSlice(page, res.0, slotCount) {
+						.Ok(v) => v
+						.Err(e) => {
+							_ = self.pool.UnpinFrame(pf.frameId, false)
+							return .Err(e)
+						}
+					}
+					let decoded = DecodeVersionedRow(valSlice)
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return match decoded {
+						.Ok(vr) => .Ok(.Some(vr))
+						.Err(e) => .Err(e)
+					}
+				}
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Ok(.None)
+			} else if pType == PAGE_TYPE_INTERNAL {
+				let nextPg = match BinarySearchInternalChild(page, slotCount, key) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				curPage = nextPg
+				depth += 1
+			} else {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Err(DbError.New(.Corruption, "unexpected page type in B+Tree GetVersionedRow"))
+			}
+		}
+		.Err(DbError.New(.Corruption, "B+Tree depth exceeded maximum (32)"))
+	}
+
+	/// Deletes exact `key` from its leaf page in-place with zero heap allocations.
+	/// Dead cell space is reclaimed automatically on subsequent compaction/split.
+	pub fun Delete(self, rootPageId: I64, key: Slice[U8]) -> Bool ! DbError {
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			let pf = try self.PinAndVerify(curPage)
+			let page = pf.data
+			let pType = page[8]
+			let slotCount = ReadU16LEFast(page, 10)
+			if pType == PAGE_TYPE_LEAF {
+				let res = match BinarySearchLeaf(page, slotCount, key) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				if !res.1 {
+					_ = self.pool.UnpinFrame(pf.frameId, false)
+					return .Ok(false)
+				}
+				let delIdx = res.0
+				var s = delIdx
+				for s + 1 < slotCount {
+					let dstOff = PAGE_HEADER_SIZE + s * SLOT_SIZE
+					let srcOff = dstOff + SLOT_SIZE
+					page[dstOff] = page[srcOff]
+					page[dstOff + 1] = page[srcOff + 1]
+					page[dstOff + 2] = page[srcOff + 2]
+					page[dstOff + 3] = page[srcOff + 3]
+					s += 1
+				}
+				let newCount = slotCount - 1
+				let newFreeStart = PAGE_HEADER_SIZE + newCount * SLOT_SIZE
+				WriteU16LEAtSlice(page, 10, newCount as U16)
+				WriteU16LEAtSlice(page, 12, newFreeStart as U16)
+				if newCount == 0 {
+					WriteU16LEAtSlice(page, 14, DB_PAGE_SIZE as U16)
+				}
+				self.MarkPageVerified(curPage)
+				return match self.pool.UnpinFrame(pf.frameId, true) {
+					.Ok(_) => .Ok(true)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			} else if pType == PAGE_TYPE_INTERNAL {
+				let nextPg = match BinarySearchInternalChild(page, slotCount, key) {
+					.Ok(v) => v
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				curPage = nextPg
+				depth += 1
+			} else {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Err(DbError.New(.Corruption, "invalid page type in B+Tree Delete"))
+			}
+		}
+		.Err(DbError.New(.Corruption, "B+Tree depth exceeded in Delete"))
+	}
+
+	/// Ordered zero-copy range scan along leaf `nextLeaf` links.
+	/// `startKey == .None` scans from leftmost leaf; `endKey == .None` scans to end.
+	pub fun RangeScan(
+		self,
+		rootPageId: I64,
+		startKey: ?List[U8],
+		startInc: Bool,
+		endKey: ?List[U8],
+		endInc: Bool,
+	) -> List[KvPair] ! DbError {
+		var curPage = rootPageId
+		var depth: I64 = 0
+		for depth < 32 {
+			let pf = try self.PinAndVerify(curPage)
+			let page = pf.data
+			let pType = page[8]
+			let slotCount = ReadU16LEFast(page, 10)
+			if pType == PAGE_TYPE_LEAF {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				break
+			} else if pType == PAGE_TYPE_INTERNAL {
+				let nextPgRes = match startKey {
+					.Some(sk) => BinarySearchInternalChild(page, slotCount, sk.AsSlice())
+					.None => if slotCount > 0 {
+						ReadInternalChild(page, 0, slotCount)
+					} else {
+						.Ok(storage_eng.ReadU64LE(page, 16) as I64)
+					}
+				}
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				curPage = try nextPgRes
+				depth += 1
+			} else {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Err(DbError.New(.Corruption, "invalid page type in RangeScan"))
+			}
+		}
+
+		let out: List[KvPair] = []
+		var visitedPages: I64 = 0
+		for curPage >= 0 {
+			visitedPages += 1
+			if visitedPages > 1_000_000 {
+				return .Err(DbError.New(.Corruption, "leaf cycle detected in RangeScan"))
+			}
+			let pf = try self.PinAndVerify(curPage)
+			let page = pf.data
+			if page[8] != PAGE_TYPE_LEAF {
+				_ = self.pool.UnpinFrame(pf.frameId, false)
+				return .Err(DbError.New(.Corruption, "non-leaf page encountered in leaf chain"))
+			}
+			let slotCount = ReadU16LEFast(page, 10)
+			let nextLeaf = storage_eng.ReadU64LE(page, 16) as I64
+
+			var idx: I64 = 0
+			if visitedPages == 1 {
+				if let .Some(sk) = startKey {
+					let res = match BinarySearchLeaf(page, slotCount, sk.AsSlice()) {
+						.Ok(v) => v
+						.Err(e) => {
+							_ = self.pool.UnpinFrame(pf.frameId, false)
+							return .Err(e)
+						}
+					}
+					idx = if res.1 && !startInc { res.0 + 1 } else { res.0 }
+				}
+			}
+
+			for idx < slotCount {
+				let cell = match ReadLeafCell(page, idx, slotCount) {
+					.Ok(c) => c
+					.Err(e) => {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Err(e)
+					}
+				}
+				if let .Some(ek) = endKey {
+					let cmp = storage_eng.CompareBytes(cell.key.AsSlice(), ek.AsSlice())
+					if cmp > 0 || (cmp == 0 && !endInc) {
+						_ = self.pool.UnpinFrame(pf.frameId, false)
+						return .Ok(out)
+					}
+				}
+				out.Push(KvPair{ key: cell.key; value: cell.val })
+				idx += 1
+			}
+			_ = self.pool.UnpinFrame(pf.frameId, false)
+			curPage = nextLeaf
+		}
+		.Ok(out)
+	}
+}

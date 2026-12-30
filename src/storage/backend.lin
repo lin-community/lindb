@@ -1,0 +1,380 @@
+//! Unified storage backend (`MemStorage` and `FileStorage`) with CRC32C WAL crash recovery
+//! and Page 0 superblock + linked overflow catalog persistence.
+
+import storage_eng
+import std.fs
+
+pub struct MemStorage {
+	pub io: storage_eng.MemPageIo
+	pub tree: BTree[storage_eng.MemPageIo]
+	pub wal: ^storage_eng.WalMemoryLog
+}
+
+pub struct FileStorage {
+	pub dbPath: String
+	pub walPath: String
+	pub io: storage_eng.FilePageIo
+	pub tree: BTree[storage_eng.FilePageIo]
+	pub wal: ^storage_eng.WalWriter
+}
+
+pub enum StorageBackend {
+	Mem(MemStorage)
+	File(FileStorage)
+}
+
+def StorageBackend {
+	pub fun OpenMemory() -> StorageBackend ! DbError {
+		let io = match storage_eng.MemPageIo.New(DB_PAGE_SIZE) {
+			.Ok(m) => m
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let pool = match storage_eng.PageCache.New(io, 512) {
+			.Ok(p) => p
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let wal = match storage_eng.WalMemoryLog.New(MAX_WAL_RECORD_BYTES) {
+			.Ok(w) => w
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let tree = BTree[storage_eng.MemPageIo].New(pool)
+		// Reserve Page 0 for superblock/catalog.
+		let sb = List[U8].WithCapacity(DB_PAGE_SIZE)
+		InitSlottedPage(sb, PAGE_TYPE_SUPERBLOCK, -1)
+		_ = try tree.AllocPageWith(sb)
+		.Ok(.Mem(MemStorage{ io: io; tree: tree; wal: box wal }))
+	}
+
+	pub fun OpenFile(dbPath: String) -> struct(StorageBackend, Bool, storage_eng.WalRecovery) ! DbError {
+		let walPath = dbPath + ".wal"
+		let io = match storage_eng.FilePageIo.Open(dbPath, DB_PAGE_SIZE) {
+			.Ok(f) => f
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let isExisting = io.PageCount() > 0
+		let pool = match storage_eng.PageCache.New(io, 512) {
+			.Ok(p) => p
+			.Err(e) => return .Err(DbError.FromStorage(e))
+		}
+		let tree = BTree[storage_eng.FilePageIo].New(pool)
+		if !isExisting {
+			let sb = List[U8].WithCapacity(DB_PAGE_SIZE)
+			InitSlottedPage(sb, PAGE_TYPE_SUPERBLOCK, -1)
+			_ = try tree.AllocPageWith(sb)
+			_ = match pool.FlushAll() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(DbError.FromStorage(e))
+			}
+		}
+
+		// Inspect WAL read-only first so CRC/magic corruption is reported fail-closed WITHOUT
+		// destructively truncating committed frames from disk; only truncate genuine torn tails.
+		let recovery = if fs.Exists(walPath) {
+			let inspected = match storage_eng.RecoverWalFile(walPath, MAX_WAL_RECORD_BYTES) {
+				.Ok(r) => r
+				.Err(e) => {
+					_ = io.Close()
+					return .Err(DbError.FromStorage(e))
+				}
+			}
+			if inspected.corruptOffset >= 0 {
+				_ = io.Close()
+				return .Err(DbError.New(
+					.Corruption,
+					"WAL corruption at byte " + inspected.corruptOffset.ToString() + ": " + inspected.reason,
+				))
+			}
+			if inspected.truncatedTail {
+				match storage_eng.RecoverAndTruncateWalFile(walPath, MAX_WAL_RECORD_BYTES) {
+					.Ok(r) => r
+					.Err(e) => {
+						_ = io.Close()
+						return .Err(DbError.FromStorage(e))
+					}
+				}
+			} else {
+				inspected
+			}
+		} else {
+			storage_eng.WalRecovery{
+				records: []
+				lastLsn: 0u64
+				validBytes: 0
+				truncatedTail: false
+				corruptOffset: -1
+				reason: ""
+			}
+		}
+		let wal = match storage_eng.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
+			.Ok(w) => w
+			.Err(e) => {
+				_ = io.Close()
+				return .Err(DbError.FromStorage(e))
+			}
+		}
+		.Ok(.(StorageBackend.File(FileStorage{
+			dbPath: dbPath
+			walPath: walPath
+			io: io
+			tree: tree
+			wal: box wal
+		}), isExisting, recovery))
+	}
+
+	pub fun CreateTree(self) -> I64 ! DbError {
+		match self {
+			.Mem(m) => m.tree.CreateTree()
+			.File(f) => f.tree.CreateTree()
+		}
+	}
+
+	pub fun Get(self, rootPageId: I64, key: Slice[U8]) -> ?List[U8] ! DbError {
+		match self {
+			.Mem(m) => m.tree.Get(rootPageId, key)
+			.File(f) => f.tree.Get(rootPageId, key)
+		}
+	}
+
+	pub fun GetVersionedRow(self, rootPageId: I64, key: Slice[U8]) -> ?VersionedRow ! DbError {
+		match self {
+			.Mem(m) => m.tree.GetVersionedRow(rootPageId, key)
+			.File(f) => f.tree.GetVersionedRow(rootPageId, key)
+		}
+	}
+
+	pub fun Put(self, rootPageId: I64, key: Slice[U8], val: Slice[U8]) -> I64 ! DbError {
+		match self {
+			.Mem(m) => m.tree.Put(rootPageId, key, val)
+			.File(f) => f.tree.Put(rootPageId, key, val)
+		}
+	}
+
+	pub fun Delete(self, rootPageId: I64, key: Slice[U8]) -> Bool ! DbError {
+		match self {
+			.Mem(m) => m.tree.Delete(rootPageId, key)
+			.File(f) => f.tree.Delete(rootPageId, key)
+		}
+	}
+
+	pub fun RangeScan(
+		self,
+		rootPageId: I64,
+		startKey: ?List[U8],
+		startInc: Bool,
+		endKey: ?List[U8],
+		endInc: Bool,
+	) -> List[KvPair] ! DbError {
+		match self {
+			.Mem(m) => m.tree.RangeScan(rootPageId, startKey, startInc, endKey, endInc)
+			.File(f) => f.tree.RangeScan(rootPageId, startKey, startInc, endKey, endInc)
+		}
+	}
+
+	/// Appends a batch of WAL records atomically (fsynced on file backend).
+	pub fun AppendWalBatch(self, records: List[List[U8]]) -> U64 ! DbError {
+		if records.Len() == 0 {
+			return .Ok(0u64)
+		}
+		match self {
+			.Mem(m) => {
+				match (*m.wal).AppendBatch(records) {
+					.Ok(lsn) => .Ok(lsn)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.File(f) => {
+				match (*f.wal).AppendBatch(records, true) {
+					.Ok(lsn) => .Ok(lsn)
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+	}
+
+	/// Persists the serialized catalog into Page 0 superblock (+ linked catalog pages if > 4032B)
+	/// and flushes all dirty pages to disk.
+	pub fun SaveCatalogAndFlush(self, cat: CatalogState) -> Unit ! DbError {
+		let payload = try EncodeCatalogPayload(cat)
+		let maxInline = DB_PAGE_SIZE - 48
+		let buf = List[U8].WithCapacity(DB_PAGE_SIZE)
+		var overflowPageId: I64 = -1
+		if payload.Len() > maxInline {
+			let chunkCap = DB_PAGE_SIZE - 40
+			var rem = payload.Len() - maxInline
+			var tailPage: I64 = -1
+			for rem > 0 {
+				let take = if rem % chunkCap == 0 {
+					chunkCap
+				} else {
+					rem % chunkCap
+				}
+				let start = maxInline + rem - take
+				let cbuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+				InitSlottedPage(cbuf, PAGE_TYPE_CATALOG, tailPage)
+				WriteU32LEAt(cbuf, 32, take as U32)
+				storage_eng.CopySliceIntoList(cbuf, 40, payload.AsSlice(), start, take)
+				SealPageChecksum(cbuf)
+				tailPage = match self {
+					.Mem(m) => try m.tree.AllocPageWith(cbuf)
+					.File(f) => try f.tree.AllocPageWith(cbuf)
+				}
+				rem -= take
+			}
+			overflowPageId = tailPage
+		}
+
+		InitSlottedPage(buf, PAGE_TYPE_SUPERBLOCK, overflowPageId)
+		WriteU32LEAt(buf, 32, SUPERBLOCK_MAGIC)
+		WriteU32LEAt(buf, 36, SUPERBLOCK_VERSION)
+		WriteU32LEAt(buf, 40, payload.Len() as U32)
+		let inlineTake = if payload.Len() > maxInline {
+			maxInline
+		} else {
+			payload.Len()
+		}
+		if inlineTake > 0 {
+			storage_eng.CopySliceIntoList(buf, 48, payload.AsSlice(), 0, inlineTake)
+		}
+		SealPageChecksum(buf)
+
+		match self {
+			.Mem(m) => {
+				try m.tree.WritePageChecked(SUPERBLOCK_PAGE_ID, buf)
+				match m.tree.Pool().FlushAll() {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+			.File(f) => {
+				try f.tree.WritePageChecked(SUPERBLOCK_PAGE_ID, buf)
+				match f.tree.Pool().FlushAll() {
+					.Ok(_) => {}
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+				match f.io.Sync() {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+	}
+
+	/// Loads catalog metadata from Page 0 superblock (+ any linked catalog pages) with CRC32C verification.
+	pub fun LoadCatalog(self) -> ?CatalogState ! DbError {
+		let buf = List[U8].WithCapacity(DB_PAGE_SIZE)
+		match self {
+			.Mem(m) => try m.tree.ReadPageChecked(SUPERBLOCK_PAGE_ID, buf)
+			.File(f) => try f.tree.ReadPageChecked(SUPERBLOCK_PAGE_ID, buf)
+		}
+		let raw = buf.AsSlice()
+		if raw[8] != PAGE_TYPE_SUPERBLOCK {
+			return .Err(DbError.New(.Corruption, "page 0 is not a valid superblock"))
+		}
+		let sbMagic = try ReadU32LEChecked(raw, 32)
+		if sbMagic == 0u32 {
+			return .Ok(.None)
+		}
+		if sbMagic != SUPERBLOCK_MAGIC {
+			return .Err(DbError.New(.Corruption, "superblock magic mismatch"))
+		}
+		let totalLen = try ReadU32LEChecked(raw, 40) as I64
+		if totalLen < 0 || totalLen > MAX_WAL_RECORD_BYTES {
+			return .Err(DbError.New(.Corruption, "invalid catalog payload length"))
+		}
+		let payload = List[U8].WithCapacity(totalLen)
+		let maxInline = DB_PAGE_SIZE - 48
+		let inlineTake = if totalLen > maxInline {
+			maxInline
+		} else {
+			totalLen
+		}
+		if inlineTake > 0 {
+			payload.AppendSlice(raw[48..48 + inlineTake])
+		}
+		var nextPg = try ReadU64LEChecked(raw, 16) as I64
+		for nextPg >= 0 {
+			let cbuf = List[U8].WithCapacity(DB_PAGE_SIZE)
+			match self {
+				.Mem(m) => try m.tree.ReadPageChecked(nextPg, cbuf)
+				.File(f) => try f.tree.ReadPageChecked(nextPg, cbuf)
+			}
+			let craw = cbuf.AsSlice()
+			let chunkLen = try ReadU32LEChecked(craw, 32) as I64
+			if chunkLen < 0 || DB_PAGE_SIZE - 40 < chunkLen {
+				return .Err(DbError.New(.Corruption, "corrupt catalog overflow page length"))
+			}
+			if chunkLen > 0 {
+				payload.AppendSlice(craw[40..40 + chunkLen])
+			}
+			nextPg = try ReadU64LEChecked(craw, 16) as I64
+		}
+		if payload.Len() != totalLen {
+			return .Err(DbError.New(.Corruption, "truncated catalog overflow chain"))
+		}
+		let cat = try DecodeCatalogPayload(payload.AsSlice())
+		.Ok(.Some(cat))
+	}
+
+	/// Truncates WAL cleanly after a successful checkpoint flush.
+	pub fun ResetWalAfterCheckpoint(self) -> Unit ! DbError {
+		match self {
+			.Mem(m) => {
+				(*m.wal).Reset()
+				.Ok(.())
+			}
+			.File(f) => {
+				_ = (*f.wal).Close()
+				if let .Err(e) = fs.WriteBytes(f.walPath, List[U8].WithCapacity(0).AsSlice()) {
+					return .Err(DbError.New(.Io, "reset WAL after checkpoint failed: " + e.ToString()))
+				}
+				let newWal = match storage_eng.WalWriter.Open(f.walPath, MAX_WAL_RECORD_BYTES) {
+					.Ok(w) => w
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+				*f.wal = newWal
+				.Ok(.())
+			}
+		}
+	}
+
+	pub fun Close(self) -> Unit ! DbError {
+		match self {
+			.Mem(_) => .Ok(.())
+			.File(f) => {
+				_ = (*f.wal).Close()
+				match f.tree.Pool().FlushAll() {
+					.Ok(_) => {}
+					.Err(e) => return .Err(DbError.FromStorage(e))
+				}
+				match f.io.Close() {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(DbError.FromStorage(e))
+				}
+			}
+		}
+	}
+
+	/// Corrupts 1 byte directly in the backing `MemPageIo` for CRC32C tamper tests.
+	pub fun CorruptMemPageByteForTest(self, pageId: I64, offset: I64) -> Bool {
+		match self {
+			.Mem(m) => {
+				_ = m.tree.Pool().FlushAll()
+				match m.io.CorruptByte(pageId, offset, 0x01u8) {
+					.Ok(_) => {
+						var i: I64 = 0
+						for i < 600 {
+							match m.tree.Pool().Evict() {
+								.Ok(.Some(_)) => {}
+								_ => break
+							}
+							i += 1
+						}
+						true
+					}
+					.Err(_) => false
+				}
+			}
+			.File(_) => false
+		}
+	}
+}

@@ -1,0 +1,523 @@
+//! SQL scalar expression evaluator, three-valued NULL logic, arithmetic, and aggregate evaluation.
+
+import lindb.storage
+import std.strings
+
+struct RowScope {
+	// Parallel column metadata and row values across joined tables.
+	tableAliases: List[String]
+	colNames: List[String]
+	colTypes: List[storage.SqlType]
+	values: List[storage.SqlValue]
+}
+
+fun ResolveColumnInScope(scope: RowScope, tblAlias: String, colName: String) -> storage.SqlValue ! storage.DbError {
+	let hasTbl = tblAlias.Len() > 0
+	var foundIdx: I64 = -1
+	var i: I64 = 0
+	for i < scope.colNames.Len() {
+		if storage.AsciiEqIgnoreCase(scope.colNames[i], colName) {
+			if !hasTbl || storage.AsciiEqIgnoreCase(scope.tableAliases[i], tblAlias) {
+				if foundIdx >= 0 && !hasTbl {
+					return .Err(storage.DbError.WithState(.Semantic, "42702", "ambiguous column reference: " + colName))
+				}
+				foundIdx = i
+			}
+		}
+		i += 1
+	}
+	if foundIdx < 0 {
+		let full = if hasTbl {
+			tblAlias + "." + colName
+		} else {
+			colName
+		}
+		return .Err(storage.DbError.WithState(.Semantic, "42703", "column does not exist: " + full))
+	}
+	.Ok(scope.values[foundIdx].Clone())
+}
+
+fun ValueIsTruthy(v: storage.SqlValue) -> Bool {
+	match v {
+		.Bool(b) => b
+		.Int(n) => n != 0
+		.Float(f) => f != 0.0
+		_ => false
+	}
+}
+
+fun IsParamExpr(e: Expr) -> Bool {
+	match e {
+		.Param(_) => true
+		_ => false
+	}
+}
+
+/// Coerces an untyped text bind parameter (e.g. PostgreSQL `OID_UNKNOWN` text parameter)
+/// to match the counterpart column's concrete type (`Int`, `Float`, `Bool`) when comparing.
+fun CoerceParamForCompare(
+	val: storage.SqlValue,
+	isParam: Bool,
+	other: storage.SqlValue,
+) -> storage.SqlValue ! storage.DbError {
+	if !isParam {
+		return .Ok(val)
+	}
+	match val {
+		.Text(_) => match other {
+			.Int(_) => storage.CoerceValueToType(val, .Int)
+			.Float(_) => storage.CoerceValueToType(val, .Float)
+			.Bool(_) => storage.CoerceValueToType(val, .Bool)
+			_ => .Ok(val)
+		}
+		_ => .Ok(val)
+	}
+}
+
+fun EvalExpr(expr: Expr, scope: ?RowScope, params: List[storage.SqlValue]) -> storage.SqlValue ! storage.DbError {
+	match expr {
+		.Literal(v) => .Ok(v.Clone())
+		.Param(idx) => {
+			if idx < 1 || idx > params.Len() {
+				return .Err(storage.DbError.WithState(.Semantic, "08P01", "missing bind parameter $" + idx.ToString()))
+			}
+			.Ok(params[idx - 1].Clone())
+		}
+		.Column(tblAlias, colName) => match scope {
+			.Some(sc) => ResolveColumnInScope(sc, tblAlias, colName)
+			.None => .Err(storage.DbError.WithState(.Semantic, "42703", "column reference without FROM: " + colName))
+		}
+		.Star(_) => .Err(storage.DbError.New(.Semantic, "unexpected '*' in scalar expression"))
+		.Unary(op, innerPtr) => {
+			let v = try EvalExpr(*innerPtr, scope, params)
+			match op {
+				.Neg => match v {
+					.Null => .Ok(.Null)
+					.Int(n) => .Ok(.Int(-n))
+					.Float(f) => .Ok(.Float(-f))
+					_ => .Err(storage.DbError.New(.Semantic, "cannot negate non-numeric value"))
+				}
+				.Not => match v {
+					.Null => .Ok(.Null)
+					_ => .Ok(.Bool(!ValueIsTruthy(v)))
+				}
+			}
+		}
+		.IsNull(innerPtr, negated) => {
+			let v = try EvalExpr(*innerPtr, scope, params)
+			let isN = v.IsNull()
+			.Ok(.Bool(if negated { !isN } else { isN }))
+		}
+		.Between(ePtr, loPtr, hiPtr, negated) => {
+			let v = try EvalExpr(*ePtr, scope, params)
+			var lo = try EvalExpr(*loPtr, scope, params)
+			var hi = try EvalExpr(*hiPtr, scope, params)
+			if v.IsNull() || lo.IsNull() || hi.IsNull() {
+				return .Ok(.Null)
+			}
+			lo = try CoerceParamForCompare(lo, IsParamExpr(*loPtr), v)
+			hi = try CoerceParamForCompare(hi, IsParamExpr(*hiPtr), v)
+			let hit = storage.CompareSqlValues(v, lo) >= 0 && storage.CompareSqlValues(v, hi) <= 0
+			.Ok(.Bool(if negated { !hit } else { hit }))
+		}
+		.InList(ePtr, items, negated) => {
+			if items.Len() == 0 {
+				return .Ok(.Bool(negated))
+			}
+			let v = try EvalExpr(*ePtr, scope, params)
+			if v.IsNull() {
+				return .Ok(.Null)
+			}
+			var hasNull = false
+			var matched = false
+			var i: I64 = 0
+			for i < items.Len() {
+				var it = try EvalExpr(items[i], scope, params)
+				if it.IsNull() {
+					hasNull = true
+				} else {
+					it = try CoerceParamForCompare(it, IsParamExpr(items[i]), v)
+					if storage.CompareSqlValues(v, it) == 0 {
+						matched = true
+						break
+					}
+				}
+				i += 1
+			}
+			if matched {
+				.Ok(.Bool(!negated))
+			} else if hasNull {
+				.Ok(.Null)
+			} else {
+				.Ok(.Bool(negated))
+			}
+		}
+		.InSubquery(_, _, _) => .Err(storage.DbError.New(.Internal, "unresolved IN subquery in EvalExpr"))
+		.ScalarSubquery(_) => .Err(storage.DbError.New(.Internal, "unresolved scalar subquery in EvalExpr"))
+		.Binary(op, lPtr, rPtr) => {
+			match op {
+				.And => {
+					let lv = try EvalExpr(*lPtr, scope, params)
+					if !lv.IsNull() && !ValueIsTruthy(lv) {
+						return .Ok(.Bool(false))
+					}
+					let rv = try EvalExpr(*rPtr, scope, params)
+					if !rv.IsNull() && !ValueIsTruthy(rv) {
+						return .Ok(.Bool(false))
+					}
+					if lv.IsNull() || rv.IsNull() {
+						return .Ok(.Null)
+					}
+					return .Ok(.Bool(true))
+				}
+				.Or => {
+					let lv = try EvalExpr(*lPtr, scope, params)
+					if !lv.IsNull() && ValueIsTruthy(lv) {
+						return .Ok(.Bool(true))
+					}
+					let rv = try EvalExpr(*rPtr, scope, params)
+					if !rv.IsNull() && ValueIsTruthy(rv) {
+						return .Ok(.Bool(true))
+					}
+					if lv.IsNull() || rv.IsNull() {
+						return .Ok(.Null)
+					}
+					return .Ok(.Bool(false))
+				}
+				_ => {}
+			}
+			var lv = try EvalExpr(*lPtr, scope, params)
+			var rv = try EvalExpr(*rPtr, scope, params)
+			if lv.IsNull() || rv.IsNull() {
+				return .Ok(.Null)
+			}
+			let lIsP = IsParamExpr(*lPtr)
+			let rIsP = IsParamExpr(*rPtr)
+			if lIsP {
+				lv = try CoerceParamForCompare(lv, true, rv)
+			}
+			if rIsP {
+				rv = try CoerceParamForCompare(rv, true, lv)
+			}
+			match op {
+				.Eq => .Ok(.Bool(storage.CompareSqlValues(lv, rv) == 0))
+				.Neq => .Ok(.Bool(storage.CompareSqlValues(lv, rv) != 0))
+				.Lt => .Ok(.Bool(storage.CompareSqlValues(lv, rv) < 0))
+				.Le => .Ok(.Bool(storage.CompareSqlValues(lv, rv) <= 0))
+				.Gt => .Ok(.Bool(storage.CompareSqlValues(lv, rv) > 0))
+				.Ge => .Ok(.Bool(storage.CompareSqlValues(lv, rv) >= 0))
+				.Like => .Ok(.Bool(storage.MatchSqlLike(lv.ToDisplay(), rv.ToDisplay())))
+				.Concat => .Ok(.Text(lv.ToDisplay() + rv.ToDisplay()))
+				.Add => EvalArith(lv, rv, 0)
+				.Sub => EvalArith(lv, rv, 1)
+				.Mul => EvalArith(lv, rv, 2)
+				.Div => EvalArith(lv, rv, 3)
+				.Mod => EvalArith(lv, rv, 4)
+				_ => .Ok(.Null)
+			}
+		}
+		.FuncCall(name, _, args) => {
+			if name == "COALESCE" {
+				var i: I64 = 0
+				for i < args.Len() {
+					let v = try EvalExpr(args[i], scope, params)
+					if !v.IsNull() {
+						return .Ok(v)
+					}
+					i += 1
+				}
+				return .Ok(.Null)
+			}
+			if name == "LOWER" && args.Len() == 1 {
+				let v = try EvalExpr(args[0], scope, params)
+				if v.IsNull() {
+					return .Ok(.Null)
+				}
+				return .Ok(.Text(v.ToDisplay().ToAsciiLower()))
+			}
+			if name == "UPPER" && args.Len() == 1 {
+				let v = try EvalExpr(args[0], scope, params)
+				if v.IsNull() {
+					return .Ok(.Null)
+				}
+				return .Ok(.Text(v.ToDisplay().ToAsciiUpper()))
+			}
+			if (name == "LENGTH" || name == "CHAR_LENGTH") && args.Len() == 1 {
+				let v = try EvalExpr(args[0], scope, params)
+				if v.IsNull() {
+					return .Ok(.Null)
+				}
+				return .Ok(.Int(v.ToDisplay().Len()))
+			}
+			if name == "ABS" && args.Len() == 1 {
+				let v = try EvalExpr(args[0], scope, params)
+				match v {
+					.Null => return .Ok(.Null)
+					.Int(n) => return .Ok(.Int(if n < 0 { -n } else { n }))
+					.Float(f) => return .Ok(.Float(if f < 0.0 { -f } else { f }))
+					_ => return .Err(storage.DbError.New(.Semantic, "ABS requires numeric argument"))
+				}
+			}
+			.Err(storage.DbError.New(.Semantic, "unsupported scalar function: " + name))
+		}
+	}
+}
+
+fun EvalArith(lv: storage.SqlValue, rv: storage.SqlValue, mode: I64) -> storage.SqlValue ! storage.DbError {
+	match lv {
+		.Int(a) => match rv {
+			.Int(b) => {
+				if mode == 0 {
+					return .Ok(.Int(a + b))
+				}
+				if mode == 1 {
+					return .Ok(.Int(a - b))
+				}
+				if mode == 2 {
+					return .Ok(.Int(a * b))
+				}
+				if mode == 3 {
+					if b == 0 {
+						return .Err(storage.DbError.WithState(.Semantic, "22012", "division by zero"))
+					}
+					return .Ok(.Int(a / b))
+				}
+				if b == 0 {
+					return .Err(storage.DbError.WithState(.Semantic, "22012", "modulo by zero"))
+				}
+				return .Ok(.Int(a % b))
+			}
+			_ => {}
+		}
+		_ => {}
+	}
+	let fa = match lv.AsFloat() {
+		.Some(f) => f
+		.None => return .Err(storage.DbError.New(.Semantic, "arithmetic requires numeric operands"))
+	}
+	let fb = match rv.AsFloat() {
+		.Some(f) => f
+		.None => return .Err(storage.DbError.New(.Semantic, "arithmetic requires numeric operands"))
+	}
+	if mode == 0 {
+		.Ok(.Float(fa + fb))
+	} else if mode == 1 {
+		.Ok(.Float(fa - fb))
+	} else if mode == 2 {
+		.Ok(.Float(fa * fb))
+	} else if mode == 3 {
+		if fb == 0.0 {
+			return .Err(storage.DbError.WithState(.Semantic, "22012", "division by zero"))
+		}
+		.Ok(.Float(fa / fb))
+	} else {
+		.Err(storage.DbError.New(.Semantic, "modulo not supported on floating point"))
+	}
+}
+
+fun IsAggregateName(upper: String) -> Bool {
+	upper == "COUNT" || upper == "SUM" || upper == "AVG" || upper == "MIN" || upper == "MAX"
+}
+
+fun ExprHasAggregate(expr: Expr) -> Bool {
+	match expr {
+		.FuncCall(name, _, args) => {
+			if IsAggregateName(name) {
+				return true
+			}
+			var i: I64 = 0
+			for i < args.Len() {
+				if ExprHasAggregate(args[i]) {
+					return true
+				}
+				i += 1
+			}
+			false
+		}
+		.Unary(_, e) => ExprHasAggregate(*e)
+		.Binary(_, l, r) => ExprHasAggregate(*l) || ExprHasAggregate(*r)
+		.IsNull(e, _) => ExprHasAggregate(*e)
+		.Between(e, lo, hi, _) => ExprHasAggregate(*e) || ExprHasAggregate(*lo) || ExprHasAggregate(*hi)
+		.InList(e, list, _) => {
+			if ExprHasAggregate(*e) {
+				return true
+			}
+			var i: I64 = 0
+			for i < list.Len() {
+				if ExprHasAggregate(list[i]) {
+					return true
+				}
+				i += 1
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fun EvalAggregateExpr(
+	expr: Expr,
+	groupRows: List[RowScope],
+	params: List[storage.SqlValue],
+) -> storage.SqlValue ! storage.DbError {
+	match expr {
+		.FuncCall(name, distinct, args) => {
+			if IsAggregateName(name) {
+				return EvalSingleAggregate(name, distinct, args, groupRows, params)
+			}
+			if name == "COALESCE" {
+				var i: I64 = 0
+				for i < args.Len() {
+					let v = try EvalAggregateExpr(args[i], groupRows, params)
+					if !v.IsNull() {
+						return .Ok(v)
+					}
+					i += 1
+				}
+				return .Ok(.Null)
+			}
+			if groupRows.Len() == 0 {
+				return .Ok(.Null)
+			}
+			EvalExpr(expr, .Some(groupRows[0]), params)
+		}
+		.Unary(op, inner) => {
+			let v = try EvalAggregateExpr(*inner, groupRows, params)
+			EvalExpr(.Unary(op, box Expr.Literal(v)), .None, params)
+		}
+		.Binary(op, l, r) => {
+			let lv = try EvalAggregateExpr(*l, groupRows, params)
+			let rv = try EvalAggregateExpr(*r, groupRows, params)
+			EvalExpr(.Binary(op, box Expr.Literal(lv), box Expr.Literal(rv)), .None, params)
+		}
+		.IsNull(e, neg) => {
+			let v = try EvalAggregateExpr(*e, groupRows, params)
+			.Ok(.Bool(if neg { !v.IsNull() } else { v.IsNull() }))
+		}
+		_ => {
+			if groupRows.Len() == 0 {
+				return .Ok(.Null)
+			}
+			EvalExpr(expr, .Some(groupRows[0]), params)
+		}
+	}
+}
+
+fun EvalSingleAggregate(
+	name: String,
+	distinct: Bool,
+	args: List[Expr],
+	groupRows: List[RowScope],
+	params: List[storage.SqlValue],
+) -> storage.SqlValue ! storage.DbError {
+	if name == "COUNT" {
+		if args.Len() == 0 {
+			return .Ok(.Int(groupRows.Len()))
+		}
+		match args[0] {
+			.Star(_) => return .Ok(.Int(groupRows.Len()))
+			_ => {}
+		}
+		var cnt: I64 = 0
+		let seen: Map[String, Bool] = [:]
+		var i: I64 = 0
+		for i < groupRows.Len() {
+			let v = try EvalExpr(args[0], .Some(groupRows[i]), params)
+			if !v.IsNull() {
+				if distinct {
+					let k = storage.BytesToHexKey(storage.EncodeOrderKey(v).AsSlice())
+					if !seen.Has(k) {
+						seen.Set(k, true)
+						cnt += 1
+					}
+				} else {
+					cnt += 1
+				}
+			}
+			i += 1
+		}
+		return .Ok(.Int(cnt))
+	}
+	if args.Len() != 1 {
+		return .Err(storage.DbError.New(.Semantic, name + " requires exactly 1 argument"))
+	}
+	if name == "SUM" || name == "AVG" {
+		var hasAny = false
+		var allInt = true
+		var sumInt: I64 = 0
+		var sumFlt: F64 = 0.0
+		var cnt: I64 = 0
+		let seen: Map[String, Bool] = [:]
+		var i: I64 = 0
+		for i < groupRows.Len() {
+			let v = try EvalExpr(args[0], .Some(groupRows[i]), params)
+			if !v.IsNull() {
+				if distinct {
+					let k = storage.BytesToHexKey(storage.EncodeOrderKey(v).AsSlice())
+					if seen.Has(k) {
+						i += 1
+						continue
+					}
+					seen.Set(k, true)
+				}
+				hasAny = true
+				cnt += 1
+				match v {
+					.Int(n) => {
+						sumInt += n
+						sumFlt += n as F64
+					}
+					.Float(f) => {
+						allInt = false
+						sumFlt += f
+					}
+					_ => return .Err(storage.DbError.New(.Semantic, name + " requires numeric values"))
+				}
+			}
+			i += 1
+		}
+		if !hasAny {
+			return .Ok(.Null)
+		}
+		if name == "SUM" {
+			return .Ok(if allInt {
+				storage.SqlValue.Int(sumInt)
+			} else {
+				storage.SqlValue.Float(sumFlt)
+			})
+		}
+		return .Ok(.Float(sumFlt / cnt as F64))
+	}
+	var best: ?storage.SqlValue = .None
+	var i: I64 = 0
+	for i < groupRows.Len() {
+		let v = try EvalExpr(args[0], .Some(groupRows[i]), params)
+		if !v.IsNull() {
+			match best {
+				.None => best = .Some(v)
+				.Some(cur) => {
+					let cmp = storage.CompareSqlValues(v, cur)
+					if (name == "MIN" && cmp < 0) || (name == "MAX" && cmp > 0) {
+						best = .Some(v)
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	match best {
+		.Some(b) => .Ok(b)
+		.None => .Ok(.Null)
+	}
+}
+
+fun ExprDisplayName(item: SelectItem, idx: I64) -> String {
+	if item.alias.Len() > 0 {
+		return item.alias
+	}
+	match item.expr {
+		.Column(_, c) => c
+		.FuncCall(name, _, _) => name.ToAsciiLower()
+		_ => "col" + (idx + 1).ToString()
+	}
+}

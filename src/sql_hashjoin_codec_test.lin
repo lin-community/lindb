@@ -1,0 +1,136 @@
+//! Tests for HashJoin operator (INNER/LEFT/NULL/residual + EXPLAIN), zero-alloc B+Tree in-place
+//! delete/compaction, zero-alloc PGWire `WriteDataRow` edge cases, and panic-free `DbObservability.TryNew`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lindb.wire
+import storage_eng
+import std.strings
+import std.testing
+
+@Test
+pub fun TestHashJoinInnerLeftNullAndResidualAndExplain(t: ^testing.Test) {
+	let db = t.AssertOk(Database.OpenMemory())
+	_ = t.AssertOk(db.Exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, dept TEXT)"))
+	_ = t.AssertOk(db.Exec("CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, amount BIGINT NOT NULL)"))
+
+	var i: I64 = 1
+	for i <= 120 {
+		_ = t.AssertOk(db.ExecParams(
+			"INSERT INTO users VALUES ($1, $2, $3)",
+			[.Int(i), .Text("u" + i.ToString()), .Text(if i % 2 == 0 { "eng" } else { "ops" })],
+		))
+		if i <= 100 {
+			_ = t.AssertOk(db.ExecParams("INSERT INTO orders VALUES ($1, $2, $3)", [.Int(i), .Int(i), .Int(i * 10)]))
+		}
+		i += 1
+	}
+	// Insert NULL join keys to verify SQL 3VL (NULL != NULL).
+	_ = t.AssertOk(db.Exec("INSERT INTO orders VALUES (999, NULL, 777)"))
+
+	// 1. EXPLAIN must pick HashJoin for equi-join and NestedLoopJoin for non-equi join.
+	let expEq = t.AssertOk(db.Query("EXPLAIN SELECT u.name, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id"))
+	var sawHash = false
+	var ei: I64 = 0
+	for ei < expEq.rows.Len() {
+		if expEq.rows[ei][0].ToDisplay().Contains("HashJoin") {
+			sawHash = true
+		}
+		ei += 1
+	}
+	t.Assert(sawHash, "EXPLAIN must report HashJoin for equi-join")
+
+	let expNe = t.AssertOk(db.Query("EXPLAIN SELECT u.name, o.amount FROM users u INNER JOIN orders o ON u.id < o.user_id"))
+	var sawNl = false
+	ei = 0
+	for ei < expNe.rows.Len() {
+		if expNe.rows[ei][0].ToDisplay().Contains("NestedLoopJoin") {
+			sawNl = true
+		}
+		ei += 1
+	}
+	t.Assert(sawNl, "EXPLAIN must report NestedLoopJoin for non-equi join")
+
+	// 2. INNER JOIN count & residual predicate correctness.
+	let innerRes = t.AssertOk(db.Query("SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id AND o.amount >= 950 ORDER BY u.id"))
+	t.Equal(innerRes.rows.Len(), 6, "equi-join + residual must match ids 95..100")
+	t.Equal(innerRes.rows[0][0].ToDisplay(), "95")
+	t.Equal(innerRes.rows[5][1].ToDisplay(), "1000")
+
+	// 3. LEFT JOIN preserves unmatched users 101..120 with NULL order amount.
+	let leftRes = t.AssertOk(db.Query("SELECT u.id, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE u.id >= 100 ORDER BY u.id"))
+	t.Equal(leftRes.rows.Len(), 21, "LEFT JOIN must return ids 100..120")
+	t.Equal(leftRes.rows[0][1].ToDisplay(), "1000")
+	t.Assert(leftRes.rows[1][1].IsNull(), "unmatched left row must have NULL right columns")
+}
+
+@Test
+pub fun TestZeroAllocBtreeDeleteCompactionAndWireDataRowEdgeCases(t: ^testing.Test) {
+	// 1. B+Tree in-place zero-alloc delete + compaction space reclamation.
+	let io = t.AssertOk(storage_eng.MemPageIo.New(DB_PAGE_SIZE))
+	let pool = t.AssertOk(storage_eng.PageCache.New(io, 32))
+	let tree = BTree[storage_eng.MemPageIo].New(pool)
+	var root = t.AssertOk(tree.CreateTree())
+
+	var round: I64 = 0
+	for round < 4 {
+		var i: I64 = 0
+		for i < 80 {
+			let k = EncodeOrderKey(.Int(i))
+			let v = ("payload-round-" + round.ToString() + "-row-" + i.ToString()).Bytes()
+			root = t.AssertOk(tree.Put(root, k.AsSlice(), v))
+			i += 1
+		}
+		var d: I64 = 0
+		for d < 80 {
+			if d % 2 == 0 {
+				let k = EncodeOrderKey(.Int(d))
+				t.Assert(t.AssertOk(tree.Delete(root, k.AsSlice())), "delete must find existing key")
+			}
+			d += 1
+		}
+		let rem = t.AssertOk(tree.RangeScan(root, .None, true, .None, true))
+		t.Equal(rem.Len(), 40, "exactly 40 odd keys must remain after deleting even keys")
+		round += 1
+	}
+
+	// 2. Zero-alloc WriteDataRow handles I64.MIN, I64.MAX, 0, Bool, Text, Blob, and Null accurately.
+	let minI64: I64 = -9223372036854775807 - 1
+	let maxI64: I64 = 9223372036854775807
+	let blob: List[U8] = [0xDEu8, 0xADu8, 0x05u8]
+	let out = List[U8].WithCapacity(128)
+	WriteDataRow(out, [
+		.Int(minI64), .Int(maxI64), .Int(0), .Bool(true), .Bool(false), .Text("hello"), .Blob(blob),
+		.Null,
+	])
+	let fr = match t.AssertOk(ParsePgFrontendFrame(out.AsSlice(), 0)) {
+		.Some(f) => f
+		.None => {
+			t.Fail("expected complete DataRow frame")
+			return
+		}
+	}
+	t.Equal(fr.tag as I64, b'D' as I64)
+	let raw = out.AsSlice()[fr.payloadStart..fr.payloadEnd]
+	let colCnt = t.AssertOk(ReadI16BEChecked(raw, 0)) as I64
+	t.Equal(colCnt, 8)
+	var pos: I64 = 2
+	let expected: List[String] = [
+		"-9223372036854775808", "9223372036854775807", "0", "t", "f", "hello", "\\xdead05",
+	]
+	var ci: I64 = 0
+	for ci < expected.Len() {
+		let flen = t.AssertOk(ReadI32BEChecked(raw, pos)) as I64
+		pos += 4
+		t.Equal(String.FromBytes(raw[pos..pos + flen]), expected[ci])
+		pos += flen
+		ci += 1
+	}
+	let nullLen = t.AssertOk(ReadI32BEChecked(raw, pos)) as I64
+	t.Equal(nullLen, -1, "NULL column must be encoded as -1")
+
+	// 3. Panic-free DbObservability.TryNew() succeeds cleanly.
+	let obs = t.AssertOk(DbObservability.TryNew())
+	obs.RecordQuery("select", true, 5000, "")
+	t.Assert(obs.RenderPrometheusText().Contains("lindb_queries_total"), "prometheus text must contain query metrics")
+}

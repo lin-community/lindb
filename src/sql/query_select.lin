@@ -1,0 +1,427 @@
+//! SELECT execution pipeline: zero-overhead PK point-select fast path & Volcano operator driver.
+
+import lindb.storage
+import std.strings
+
+def Database {
+	/// Zero-overhead fast path for single-table autocommit primary-key point lookups
+	/// (`SELECT cols FROM tbl WHERE pk = <literal|$n>`): avoids `TxState` allocation,
+	/// subquery AST cloning, `RowScope` allocation, and extra row copies.
+	internal fun TryExecPkPointSelectFastLocked(
+		self,
+		sel: SelectStmt,
+		params: List[storage.SqlValue],
+	) -> ?QueryResult ! storage.DbError {
+		if sel.fromTable.Len() == 0 || sel.joins.Len() > 0 || sel.groupBy.Len() > 0 ||
+				sel.orderBy.Len() > 0 || sel.distinct || sel.havingExpr.IsSome() ||
+				sel.limitExpr.IsSome() || sel.offsetExpr.IsSome() {
+			return .Ok(.None)
+		}
+		let whereExpr = match sel.whereExpr {
+			.Some(we) => we
+			.None => return .Ok(.None)
+		}
+		let st = self.inner
+		if (*st).mvccHistory.Len() > 0 || (*st).activeTxs.Len() > 0 {
+			return .Ok(.None)
+		}
+		let tbl = match (*st).tables.Get(ToAsciiLowerFast(sel.fromTable)) {
+			.Some(t) => t
+			.None => return .Ok(.None)
+		}
+		if tbl.pkIndex < 0 || tbl.pkIndex >= tbl.columns.Len() {
+			return .Ok(.None)
+		}
+		let pkCol = tbl.columns[tbl.pkIndex]
+		let baseAlias = if sel.fromAlias.Len() > 0 {
+			sel.fromAlias
+		} else {
+			tbl.name
+		}
+
+		let pkRawVal = match whereExpr {
+			.Binary(op, lPtr, rPtr) => {
+				match op {
+					.Eq => {}
+					_ => return .Ok(.None)
+				}
+				var valExprOpt: ?Expr = .None
+				match *lPtr {
+					.Column(ta, cn) => {
+						if storage.AsciiEqIgnoreCase(cn, pkCol.name) &&
+								(ta.Len() == 0 || storage.AsciiEqIgnoreCase(ta, baseAlias)) {
+							valExprOpt = .Some(*rPtr)
+						}
+					}
+					_ => {}
+				}
+				if valExprOpt.IsNone() {
+					match *rPtr {
+						.Column(ta, cn) => {
+							if storage.AsciiEqIgnoreCase(cn, pkCol.name) &&
+									(ta.Len() == 0 || storage.AsciiEqIgnoreCase(ta, baseAlias)) {
+								valExprOpt = .Some(*lPtr)
+							}
+						}
+						_ => {}
+					}
+				}
+				match valExprOpt {
+					.Some(.Literal(v)) => v
+					.Some(.Param(idx)) => {
+						if idx < 1 || idx > params.Len() {
+							return .Ok(.None)
+						}
+						params[idx - 1]
+					}
+					_ => return .Ok(.None)
+				}
+			}
+			_ => return .Ok(.None)
+		}
+		if pkRawVal.IsNull() {
+			return .Ok(.None)
+		}
+		let pkVal = match storage.CoerceValueToType(pkRawVal, pkCol.sqlType) {
+			.Ok(v) => v
+			.Err(_) => return .Ok(.None)
+		}
+
+		// Resolve simple column / star projection using stack array for <=16 columns (zero heap alloc!).
+		var stackProj: Array[I64, 16] = Array.Zero()
+		var projCount: I64 = 0
+		var overflowProj: List[I64] = []
+		var isIdentity = true
+		let resultCols = List[storage.ResultColumn].WithCapacity(sel.items.Len())
+		var ii: I64 = 0
+		for ii < sel.items.Len() {
+			let it = sel.items[ii]
+			match it.expr {
+				.Star(alias) => {
+					if alias.Len() > 0 && !storage.AsciiEqIgnoreCase(alias, baseAlias) {
+						return .Ok(.None)
+					}
+					var ci: I64 = 0
+					for ci < tbl.columns.Len() {
+						let c = tbl.columns[ci]
+						if ci != projCount {
+							isIdentity = false
+						}
+						if projCount < 16 {
+							stackProj[projCount] = ci
+						} else {
+							overflowProj.Push(ci)
+						}
+						projCount += 1
+						resultCols.Push(storage.ResultColumn{ name: c.name; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+						ci += 1
+					}
+				}
+				.Column(ta, cn) => {
+					if ta.Len() > 0 && !storage.AsciiEqIgnoreCase(ta, baseAlias) {
+						return .Ok(.None)
+					}
+					let cIdx = tbl.FindColumn(cn)
+					if cIdx < 0 {
+						return .Ok(.None)
+					}
+					let c = tbl.columns[cIdx]
+					if cIdx != projCount {
+						isIdentity = false
+					}
+					if projCount < 16 {
+						stackProj[projCount] = cIdx
+					} else {
+						overflowProj.Push(cIdx)
+					}
+					projCount += 1
+					let disp = if it.alias.Len() > 0 { it.alias } else { cn }
+					resultCols.Push(storage.ResultColumn{ name: disp; sqlType: c.sqlType; oid: c.sqlType.PgOid() })
+				}
+				_ => return .Ok(.None)
+			}
+			ii += 1
+		}
+		if projCount != tbl.columns.Len() {
+			isIdentity = false
+		}
+
+		// Zero-copy B+Tree lookup directly from pinned PageCache frame (stack 9B key for INT PK!).
+		let vrOpt = match pkVal {
+			.Int(iv) => {
+				var kArr: Array[U8, 9] = Array.Zero()
+				let u = (iv as U64) ^ 0x8000000000000000u64
+				kArr[0] = 2u8
+				kArr[1] = ((u >> 56u64) & 0xFFu64) as U8
+				kArr[2] = ((u >> 48u64) & 0xFFu64) as U8
+				kArr[3] = ((u >> 40u64) & 0xFFu64) as U8
+				kArr[4] = ((u >> 32u64) & 0xFFu64) as U8
+				kArr[5] = ((u >> 24u64) & 0xFFu64) as U8
+				kArr[6] = ((u >> 16u64) & 0xFFu64) as U8
+				kArr[7] = ((u >> 8u64) & 0xFFu64) as U8
+				kArr[8] = (u & 0xFFu64) as U8
+				try (*st).storage.GetVersionedRow(tbl.rootPageId, kArr.AsSlice())
+			}
+			_ => {
+				let keyBytes = storage.EncodeOrderKey(pkVal)
+				try (*st).storage.GetVersionedRow(tbl.rootPageId, keyBytes.AsSlice())
+			}
+		}
+		let outRows = List[List[storage.SqlValue]].WithCapacity(1)
+		if let .Some(vr) = vrOpt {
+			let visible = vr.xmax == 0 &&
+				(vr.xmin <= 0 || vr.xmin <= (*st).persistedMaxTx ||
+				(vr.xmin <= (*st).lastCommittedTxId && (*st).committedTxs.Has(vr.xmin)))
+			if visible {
+				if isIdentity && vr.values.Len() == projCount {
+					outRows.Push(vr.values)
+				} else {
+					let row = List[storage.SqlValue].WithCapacity(projCount)
+					var pi: I64 = 0
+					for pi < projCount {
+						let cIdx = if pi < 16 {
+							stackProj[pi]
+						} else {
+							overflowProj[pi - 16]
+						}
+						row.Push(vr.values[cIdx])
+						pi += 1
+					}
+					outRows.Push(row)
+				}
+			}
+		}
+		let tag = if outRows.Len() == 1 {
+			"SELECT 1"
+		} else {
+			"SELECT 0"
+		}
+		.Ok(.Some(QueryResult{
+			columns: resultCols
+			rows: outRows
+			commandTag: tag
+			rowsAffected: outRows.Len()
+		}))
+	}
+
+	internal fun ExecSelectLocked(
+		self,
+		sel0: SelectStmt,
+		params: List[storage.SqlValue],
+		txId: I64,
+		subDepth: I64,
+	) -> QueryResult ! storage.DbError {
+		let st = self.inner
+		let resolvedItems = List[SelectItem].WithCapacity(sel0.items.Len())
+		var sii: I64 = 0
+		for sii < sel0.items.Len() {
+			let it = sel0.items[sii]
+			let re = try self.ResolveSubqueriesInExprLocked(it.expr, params, txId, subDepth)
+			resolvedItems.Push(SelectItem{ expr: re; alias: it.alias })
+			sii += 1
+		}
+		let resolvedWhere: ?Expr = match sel0.whereExpr {
+			.Some(we) => .Some(try self.ResolveSubqueriesInExprLocked(we, params, txId, subDepth))
+			.None => .None
+		}
+		let resolvedHaving: ?Expr = match sel0.havingExpr {
+			.Some(he) => .Some(try self.ResolveSubqueriesInExprLocked(he, params, txId, subDepth))
+			.None => .None
+		}
+		let sel = SelectStmt{
+			distinct: sel0.distinct
+			items: resolvedItems
+			fromTable: sel0.fromTable
+			fromAlias: sel0.fromAlias
+			joins: sel0.joins
+			whereExpr: resolvedWhere
+			groupBy: sel0.groupBy
+			havingExpr: resolvedHaving
+			orderBy: sel0.orderBy
+			limitExpr: sel0.limitExpr
+			offsetExpr: sel0.offsetExpr
+		}
+		if sel.fromTable.Len() == 0 {
+			let cols: List[storage.ResultColumn] = []
+			let row: List[storage.SqlValue] = []
+			var i: I64 = 0
+			for i < sel.items.Len() {
+				let v = try EvalExpr(sel.items[i].expr, .None, params)
+				let ty = v.SqlTypeOf()
+				cols.Push(storage.ResultColumn{ name: ExprDisplayName(sel.items[i], i); sqlType: ty; oid: ty.PgOid() })
+				row.Push(v)
+				i += 1
+			}
+			return .Ok(QueryResult{
+				columns: cols
+				rows: [row]
+				commandTag: "SELECT 1"
+				rowsAffected: 1
+			})
+		}
+
+		let txPtr = match (*st).activeTxs.Get(txId) {
+			.Some(p) => p
+			.None => return .Err(storage.DbError.New(.Internal, "missing tx state"))
+		}
+		let baseTbl = match (*st).tables.Get(ToAsciiLowerFast(sel.fromTable)) {
+			.Some(t) => t
+			.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + sel.fromTable))
+		}
+		let baseAlias = if sel.fromAlias.Len() > 0 {
+			ToAsciiLowerFast(sel.fromAlias)
+		} else {
+			ToAsciiLowerFast(baseTbl.name)
+		}
+
+		let plan = if sel.joins.Len() == 0 {
+			ChooseScanPlan(st, baseTbl, baseAlias, sel.whereExpr, params)
+		} else {
+			ScanPlan.Seq(baseTbl.rootPageId)
+		}
+		let baseRows = try self.ScanTableVisibleLocked(baseTbl, plan, txPtr)
+
+		var scopeAliases = List[String].WithCapacity(baseTbl.columns.Len())
+		var scopeCols = List[String].WithCapacity(baseTbl.columns.Len())
+		var scopeOrigCols = List[String].WithCapacity(baseTbl.columns.Len())
+		var scopeTypes = List[storage.SqlType].WithCapacity(baseTbl.columns.Len())
+		var bi: I64 = 0
+		for bi < baseTbl.columns.Len() {
+			scopeAliases.Push(baseAlias)
+			scopeCols.Push(baseTbl.columns[bi].name.ToAsciiLower())
+			scopeOrigCols.Push(baseTbl.columns[bi].name)
+			scopeTypes.Push(baseTbl.columns[bi].sqlType)
+			bi += 1
+		}
+
+		var working: List[RowScope] = List[RowScope].WithCapacity(baseRows.Len())
+		var bri: I64 = 0
+		for bri < baseRows.Len() {
+			working.Push(RowScope{
+				tableAliases: scopeAliases
+				colNames: scopeCols
+				colTypes: scopeTypes
+				values: baseRows[bri].1
+			})
+			bri += 1
+		}
+
+		var ji: I64 = 0
+		for ji < sel.joins.Len() {
+			let jc = sel.joins[ji]
+			let rightTbl = match (*st).tables.Get(ToAsciiLowerFast(jc.tableName)) {
+				.Some(t) => t
+				.None => return .Err(storage.DbError.WithState(.NotFound, "42P01", "relation does not exist: " + jc.tableName))
+			}
+			let rightAlias = if jc.alias.Len() > 0 {
+				ToAsciiLowerFast(jc.alias)
+			} else {
+				ToAsciiLowerFast(rightTbl.name)
+			}
+			let rightRows = try self.ScanTableVisibleLocked(rightTbl, ScanPlan.Seq(rightTbl.rootPageId), txPtr)
+
+			let nextAliases = List[String].WithCapacity(scopeAliases.Len() + rightTbl.columns.Len())
+			let nextCols = List[String].WithCapacity(scopeCols.Len() + rightTbl.columns.Len())
+			let nextOrigCols = List[String].WithCapacity(scopeOrigCols.Len() + rightTbl.columns.Len())
+			let nextTypes = List[storage.SqlType].WithCapacity(scopeTypes.Len() + rightTbl.columns.Len())
+			var k: I64 = 0
+			for k < scopeAliases.Len() {
+				nextAliases.Push(scopeAliases[k])
+				nextCols.Push(scopeCols[k])
+				nextOrigCols.Push(scopeOrigCols[k])
+				nextTypes.Push(scopeTypes[k])
+				k += 1
+			}
+			var rk: I64 = 0
+			for rk < rightTbl.columns.Len() {
+				nextAliases.Push(rightAlias)
+				nextCols.Push(rightTbl.columns[rk].name.ToAsciiLower())
+				nextOrigCols.Push(rightTbl.columns[rk].name)
+				nextTypes.Push(rightTbl.columns[rk].sqlType)
+				rk += 1
+			}
+
+			working = try ExecuteJoinClause(
+				jc,
+				working,
+				rightRows,
+				scopeAliases,
+				scopeCols,
+				scopeTypes,
+				rightAlias,
+				rightTbl,
+				nextAliases,
+				nextCols,
+				nextTypes,
+				params,
+			)
+			scopeAliases = nextAliases
+			scopeCols = nextCols
+			scopeOrigCols = nextOrigCols
+			scopeTypes = nextTypes
+			ji += 1
+		}
+
+		let filtered: List[RowScope] = if let .Some(we) = sel.whereExpr {
+			let fList: List[RowScope] = []
+			var wi: I64 = 0
+			for wi < working.Len() {
+				let cond = try EvalExpr(we, .Some(working[wi]), params)
+				if !cond.IsNull() && ValueIsTruthy(cond) {
+					fList.Push(working[wi])
+				}
+				wi += 1
+			}
+			fList
+		} else {
+			working
+		}
+
+		var hasAgg = sel.groupBy.Len() > 0
+		if !hasAgg {
+			var ii: I64 = 0
+			for ii < sel.items.Len() {
+				if ExprHasAggregate(sel.items[ii].expr) {
+					hasAgg = true
+					break
+				}
+				ii += 1
+			}
+		}
+
+		let projTuple = if hasAgg {
+			try ExecuteAggregateOperator(sel, filtered, params)
+		} else {
+			try ExecuteProjectOperator(sel, filtered, scopeAliases, scopeCols, scopeOrigCols, scopeTypes, params)
+		}
+		let resultCols = projTuple.0
+		var outRows = projTuple.1
+		var sortKeysList = projTuple.2
+
+		if sel.distinct {
+			let dedup = ApplyDistinctOperator(outRows, sortKeysList)
+			outRows = dedup.0
+			sortKeysList = dedup.1
+		}
+
+		if sel.orderBy.Len() > 0 && outRows.Len() > 1 {
+			SortRowsByKeys(outRows, sortKeysList, sel.orderBy)
+		}
+
+		outRows = try ApplyLimitOffsetOperator(outRows, sel.limitExpr, sel.offsetExpr, params)
+
+		let tag = if outRows.Len() == 0 {
+			"SELECT 0"
+		} else if outRows.Len() == 1 {
+			"SELECT 1"
+		} else {
+			"SELECT " + outRows.Len().ToString()
+		}
+		.Ok(QueryResult{
+			columns: resultCols
+			rows: outRows
+			commandTag: tag
+			rowsAffected: outRows.Len()
+		})
+	}
+}

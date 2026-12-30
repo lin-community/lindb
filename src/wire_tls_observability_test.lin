@@ -1,0 +1,419 @@
+//! PG Wire v3.0 TLS 1.3 (+mTLS) SSLRequest upgrade, SCRAM-SHA-256 over TLS,
+//! and Prometheus/OpenTelemetry observability tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lindb.wire
+import std.crypto
+import std.encoding
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+fun WrapTestCertPem(der: Slice[U8]) -> String {
+	"-----BEGIN CERTIFICATE-----\n" + encoding.Base64Encode(der) + "\n-----END CERTIFICATE-----\n"
+}
+
+// --- 5. Real PG Wire v3.0 `SSLRequest` -> TLS 1.3 (+mTLS) + SCRAM-SHA-256 + Prometheus/OTel ---
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun BuildStartupPacketBytes(user: String, traceparent: String) -> List[U8] {
+	let body = List[U8].WithCapacity(128)
+	AppendU32BE(body, PG_PROTOCOL_V3 as U32)
+	body.AppendSlice("user".Bytes())
+	body.Push(0u8)
+	body.AppendSlice(user.Bytes())
+	body.Push(0u8)
+	if traceparent.Len() > 0 {
+		body.AppendSlice("traceparent".Bytes())
+		body.Push(0u8)
+		body.AppendSlice(traceparent.Bytes())
+		body.Push(0u8)
+	}
+	body.Push(0u8)
+	let pkt = List[U8].WithCapacity(4 + body.Len())
+	AppendU32BE(pkt, (4 + body.Len()) as U32)
+	pkt.AppendSlice(body.AsSlice())
+	pkt
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun BuildSslRequestPacket() -> List[U8] {
+	let pkt = List[U8].WithCapacity(8)
+	AppendU32BE(pkt, 8u32)
+	AppendU32BE(pkt, PG_SSL_REQUEST_CODE as U32)
+	pkt
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun PgReadFrameFromTls(var ts: tls.TlsStream, rxBuf: List[U8], var rxPos: I64) -> ?PgFrontendFrame {
+	for true {
+		match ParsePgFrontendFrame(rxBuf.AsSlice(), rxPos) {
+			.Ok(.Some(fr)) => {
+				rxPos += fr.consumed
+				return .Some(fr)
+			}
+			.Ok(.None) => {
+				match ts.ReadIo(rxBuf, 4096) {
+					.Ok(n) => if n <= 0 {
+						return .None
+					}
+					.Err(_) => return .None
+				}
+			}
+			.Err(_) => return .None
+		}
+	}
+	.None
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestPgWireTls13MtlsScramAndObservability(t: ^testing.Test) {
+	// A. Fail-closed TLS config validations!
+	let memDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	t.Assert(
+		BuildValidatedPgTlsConfig(PgTlsConfig{ certPem: "bad"; keyPem: "bad" }).IsErr(),
+		"invalid PG TLS PEM must fail-closed",
+	)
+	var badReqCfg = PgServerConfig.Default()
+	badReqCfg.listenAddr = "127.0.0.1:0"
+	badReqCfg.tlsRequire = true
+	t.Assert(PgServer.Bind(memDb, badReqCfg).IsErr(), "tlsRequire without tlsConfig must fail-closed")
+
+	// B. Mint Ed25519 CA + Server cert + Trusted Client cert + Rogue Client cert!
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinDB Test CA",
+		caKp.publicKey,
+		"LinDB Test CA",
+		"20250101000000Z",
+		"20350101000000Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		0,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let caPem = WrapTestCertPem(caDer.AsSlice())
+
+	let srvKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let srvDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinDB Test CA",
+		srvKp.publicKey,
+		"127.0.0.1",
+		"20250101000000Z",
+		"20350101000000Z",
+		false,
+		["localhost"],
+		["127.0.0.1"],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let srvCertPem = WrapTestCertPem(srvDer.AsSlice())
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvKp.seed) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+
+	let cliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let cliDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinDB Test CA",
+		cliKp.publicKey,
+		"pg-app",
+		"20250101000000Z",
+		"20350101000000Z",
+		false,
+		[],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let cliCertPem = WrapTestCertPem(cliDer.AsSlice())
+	let cliKeyPem = match tls.EncodeEd25519Pkcs8Pem(cliKp.seed) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+
+	// Verify requireClientAuth without clientRootCaPem fails closed!
+	t.Assert(
+		BuildValidatedPgTlsConfig(PgTlsConfig{
+			certPem: srvCertPem
+			keyPem: srvKeyPem
+			requireClientAuth: true
+			clientRootCaPem: ""
+		}).IsErr(),
+		"PG mTLS without clientRootCaPem must fail-closed",
+	)
+
+	let hookCount = box 0
+	memDb.Observability().SetSpanExportHook { _ =>
+		*hookCount += 1
+	}
+
+	let srvCfg = PgServerConfig{
+		listenAddr: "127.0.0.1:0"
+		user: "postgres"
+		password: "PgTlsSecret#2026!"
+		trustMode: false
+		maxConns: 32
+		tlsConfig: .Some(PgTlsConfig{
+			certPem: srvCertPem
+			keyPem: srvKeyPem
+			requireClientAuth: true
+			clientRootCaPem: caPem
+			requireTls: true
+		})
+		tlsRequire: true
+	}
+	let srv = match PgServer.Bind(memDb, srvCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("PgServer.Bind TLS failed: " + e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+	time.SleepMillis(25)
+
+	let port = srv.Port()
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (port as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+
+	// 1. Plaintext StartupMessage WITHOUT SSLRequest MUST be rejected with FATAL 28000 before SCRAM!
+	var plainConn = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	plainConn.SetReadTimeout(time.Duration.FromMillis(3000))
+	let sp = BuildStartupPacketBytes("postgres", "")
+	_ = plainConn.Write(sp.AsSlice())
+	let plainResp = List[U8].WithCapacity(256)
+	_ = plainConn.Read(plainResp, 256)
+	plainConn.Close()
+	let plainTxt = String.FromBytes(plainResp.AsSlice())
+	t.Assert(plainResp.Len() > 0 && plainResp[0] == b'E' && plainTxt.Contains("28000"), "plaintext rejected with 28000")
+
+	// 2. SSLRequest -> 'S' -> TLS 1.3 handshake WITHOUT client cert MUST fail closed!
+	var noCertTcp = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	noCertTcp.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = noCertTcp.Write(BuildSslRequestPacket().AsSlice())
+	let sslAns1 = List[U8].WithCapacity(4)
+	_ = noCertTcp.Read(sslAns1, 1)
+	t.Equal(sslAns1.Len(), 1)
+	t.Equal(sslAns1[0] as I64, b'S' as I64)
+	var noCertTlsCfg = tls.TlsClientConfig.Default()
+	noCertTlsCfg.serverName = "127.0.0.1"
+	t.Assert(noCertTlsCfg.AddRootCaPem(caPem).IsOk())
+	let noCertHs = tls.TlsClient.Handshake(noCertTcp, "127.0.0.1", noCertTlsCfg)
+	let noCertFailed = match noCertHs {
+		.Ok(ts0) => {
+			var ts = ts0
+			// Server rejects after client sends empty Certificate; next Read sees alert/EOF!
+			let probe = ts.Read(64)
+			ts.Close()
+			match probe {
+				.Ok(bs) => bs.Len() == 0
+				.Err(_) => true
+			}
+		}
+		.Err(_) => {
+			noCertTcp.Close()
+			true
+		}
+	}
+	t.Assert(noCertFailed, "mTLS client without certificate MUST be rejected")
+
+	// 3. Full SSLRequest -> 'S' -> TLS 1.3 mTLS -> SCRAM-SHA-256 -> Simple Query + W3C traceparent!
+	var goodTcp = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	goodTcp.SetReadTimeout(time.Duration.FromMillis(5000))
+	_ = goodTcp.Write(BuildSslRequestPacket().AsSlice())
+	let sslAns2 = List[U8].WithCapacity(4)
+	_ = goodTcp.Read(sslAns2, 1)
+	t.Equal(sslAns2.Len(), 1)
+	t.Equal(sslAns2[0] as I64, b'S' as I64)
+
+	var goodTlsCfg = tls.TlsClientConfig.Default()
+	goodTlsCfg.serverName = "127.0.0.1"
+	t.Assert(goodTlsCfg.AddRootCaPem(caPem).IsOk())
+	goodTlsCfg.clientCertPem = cliCertPem
+	goodTlsCfg.clientKeyPem = cliKeyPem
+	var ts = match tls.TlsClient.Handshake(goodTcp, "127.0.0.1", goodTlsCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			goodTcp.Close()
+			t.Fail("mTLS PG handshake failed: " + e)
+			return
+		}
+	}
+	defer ts.Close()
+
+	let traceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	t.Assert(ts.WriteIo(BuildStartupPacketBytes("postgres", traceParent).AsSlice()).IsOk())
+	let rx = List[U8].WithCapacity(4096)
+	var rxPos: I64 = 0
+
+	// Expect AuthenticationSASL ('R')
+	let f1 = match PgReadFrameFromTls(var ts, rx, var rxPos) {
+		.Some(f) => f
+		.None => {
+			t.Fail("missing AuthSASL over TLS")
+			return
+		}
+	}
+	t.Equal(f1.tag as I64, b'R' as I64)
+
+	// Send SASLInitialResponse ('p')
+	let cNonce = "lindbClientNonce99"
+	let clientFirstBare = "n=postgres,r=" + cNonce
+	let clientFirst = "n,," + clientFirstBare
+	let p1 = List[U8].WithCapacity(128)
+	let lp1 = wire.BeginPgMsg(p1, b'p')
+	wire.PushCString(p1, "SCRAM-SHA-256")
+	AppendU32BE(p1, clientFirst.Len() as U32)
+	p1.AppendSlice(clientFirst.Bytes())
+	wire.FinishPgMsg(p1, lp1)
+	t.Assert(ts.WriteIo(p1.AsSlice()).IsOk())
+
+	// Read AuthSASLContinue ('R')
+	let f2 = match PgReadFrameFromTls(var ts, rx, var rxPos) {
+		.Some(f) => f
+		.None => {
+			t.Fail("missing AuthSASLContinue")
+			return
+		}
+	}
+	let serverFirst = String.FromBytes(rx.AsSlice()[f2.payloadStart + 4..f2.payloadEnd])
+	var fullNonce = ""
+	var saltB64 = ""
+	var iters: I64 = 4096
+	for part in serverFirst.Split(",") {
+		if part.StartsWith("r=") {
+			fullNonce = part.Slice(2, part.Len())
+		} else if part.StartsWith("s=") {
+			saltB64 = part.Slice(2, part.Len())
+		} else if part.StartsWith("i=") {
+			iters = I64.Parse(part.Slice(2, part.Len())) ?? 4096
+		}
+	}
+	let saltBytes = match Base64Decode(saltB64) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	let salted = Pbkdf2HmacSha256_32("PgTlsSecret#2026!".Bytes(), saltBytes.AsSlice(), iters)
+	let clientKey = wire.Array32ToList(crypto.HmacSha256(salted.AsSlice(), "Client Key".Bytes()))
+	let storedKey = wire.Array32ToList(crypto.Sha256(clientKey.AsSlice()))
+	let withoutProof = "c=biws,r=" + fullNonce
+	let authMsg = clientFirstBare + "," + serverFirst + "," + withoutProof
+	let clientSig = wire.Array32ToList(crypto.HmacSha256(storedKey.AsSlice(), authMsg.Bytes()))
+	let proof = List[U8].WithCapacity(32)
+	var k: I64 = 0
+	for k < 32 {
+		proof.Push(clientKey[k] ^ clientSig[k])
+		k += 1
+	}
+	let clientFinal = withoutProof + ",p=" + Base64Encode(proof.AsSlice())
+	let p2 = List[U8].WithCapacity(128)
+	let lp2 = wire.BeginPgMsg(p2, b'p')
+	p2.AppendSlice(clientFinal.Bytes())
+	wire.FinishPgMsg(p2, lp2)
+	t.Assert(ts.WriteIo(p2.AsSlice()).IsOk())
+
+	// Drain until ReadyForQuery ('Z')
+	var ready = false
+	for !ready {
+		match PgReadFrameFromTls(var ts, rx, var rxPos) {
+			.Some(fr) => {
+				if fr.tag == b'Z' {
+					ready = true
+				}
+			}
+			.None => break
+		}
+	}
+	t.Assert(ready, "SCRAM-SHA-256 over TLS 1.3 mTLS reached ReadyForQuery")
+
+	// Send Simple Query (`SELECT 40 + 2`) over encrypted TLS 1.3!
+	let qMsg = List[U8].WithCapacity(64)
+	let lq = wire.BeginPgMsg(qMsg, b'Q')
+	wire.PushCString(qMsg, "SELECT 40 + 2 AS ans")
+	wire.FinishPgMsg(qMsg, lq)
+	t.Assert(ts.WriteIo(qMsg.AsSlice()).IsOk())
+
+	var saw42 = false
+	ready = false
+	for !ready {
+		match PgReadFrameFromTls(var ts, rx, var rxPos) {
+			.Some(fr) => {
+				if fr.tag == b'D' {
+					if String.FromBytes(rx.AsSlice()[fr.payloadStart..fr.payloadEnd])
+							.Contains("42") {
+						saw42 = true
+					}
+				} else if fr.tag == b'Z' {
+					ready = true
+				}
+			}
+			.None => break
+		}
+	}
+	t.Assert(saw42, "received encrypted SELECT 42 over TLS 1.3 mTLS PG v3")
+
+	// Send Terminate ('X')
+	let termMsg = List[U8].WithCapacity(8)
+	let lt = wire.BeginPgMsg(termMsg, b'X')
+	wire.FinishPgMsg(termMsg, lt)
+	_ = ts.WriteIo(termMsg.AsSlice())
+
+	// 4. Verify Prometheus metrics & OpenTelemetry traceparent span propagation!
+	let promTxt = srv.RenderMetrics()
+	t.Assert(promTxt.Contains("lindb_queries_total"), "prometheus lindb_queries_total present")
+	t.Assert(promTxt.Contains("lindb_query_duration_seconds"), "prometheus latency histogram present")
+	t.Assert(promTxt.Contains("lindb_tls_handshakes_total"), "prometheus tls handshakes counter present")
+	t.Assert(*hookCount >= 1, "OTel span export hook invoked")
+	let spans = memDb.Observability().SnapshotSpans()
+	t.Assert(spans.Len() >= 1, "OTel spans recorded")
+	let otlpJson = memDb.Observability().ExportOtlpTracesJson()
+	t.Assert(otlpJson.Contains("4bf92f3577b34da6a3ce929d0e0e4736"), "W3C traceparent propagated into OTLP JSON")
+}

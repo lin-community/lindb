@@ -1,0 +1,356 @@
+//! PostgreSQL Wire Protocol v3.0 constants, frame parser, zero-alloc encoders, and parameter decoder.
+
+import lindb.storage
+import std.strings
+
+pub const PG_PROTOCOL_V3: I32 = 196608 as I32
+pub const PG_CANCEL_REQUEST_CODE: I32 = 80877102 as I32
+pub const PG_SSL_REQUEST_CODE: I32 = 80877103 as I32
+pub const MAX_PG_MSG_LEN: I64 = 16 * 1024 * 1024
+pub const MAX_STARTUP_LEN: I64 = 65536
+pub const MAX_PREPARED_STMTS: I64 = 256
+pub const MAX_PORTALS: I64 = 256
+
+/// Decoded frontend message frame `(tag, payloadSliceBounds, totalBytesConsumed)`.
+pub struct PgFrontendFrame {
+	pub tag: U8
+	pub payloadStart: I64
+	pub payloadEnd: I64
+	pub consumed: I64
+}
+
+/// Parses one tagged PostgreSQL v3.0 frontend message from `buf[off..]` with strict overflow-safe
+/// subtraction bounds and `MAX_PG_MSG_LEN` enforcement. Returns `.Ok(.None)` if more bytes needed.
+pub fun ParsePgFrontendFrame(buf: Slice[U8], off: I64) -> ?PgFrontendFrame ! storage.DbError {
+	if off < 0 {
+		return .Err(storage.DbError.New(.Protocol, "negative frame offset"))
+	}
+	let rem = buf.Len() - off
+	if rem < 5 {
+		return .Ok(.None)
+	}
+	let tag = buf[off]
+	let rawLen = ((buf[off + 1] as U32) << 24u32) | ((buf[off + 2] as U32) << 16u32) |
+		((buf[off + 3] as U32) << 8u32) | (buf[off + 4] as U32)
+	let msgLen = rawLen as I32 as I64
+	if msgLen < 4 || msgLen > MAX_PG_MSG_LEN {
+		return .Err(storage.DbError.New(.Protocol, "invalid PostgreSQL frontend message length"))
+	}
+	let totalLen = 1 + msgLen
+	if rem < totalLen {
+		return .Ok(.None)
+	}
+	.Ok(.Some(PgFrontendFrame{
+		tag: tag
+		payloadStart: off + 5
+		payloadEnd: off + totalLen
+		consumed: totalLen
+	}))
+}
+
+fun ReadCStringChecked(buf: Slice[U8], pos: I64, end: I64) -> struct(String, I64) ! storage.DbError {
+	var i = pos
+	for i < end {
+		if buf[i] == 0u8 {
+			let s = if i == pos {
+				""
+			} else {
+				String.FromBytes(buf[pos..i])
+			}
+			return .Ok(.(s, i + 1))
+		}
+		i += 1
+	}
+	.Err(storage.DbError.New(.Protocol, "unterminated C-string in PostgreSQL message"))
+}
+
+internal fun BeginPgMsg(out: List[U8], tag: U8) -> I64 {
+	out.Push(tag)
+	let lenPos = out.Len()
+	storage.AppendU32BE(out, 0u32)
+	lenPos
+}
+
+internal fun FinishPgMsg(out: List[U8], lenPos: I64) {
+	let msgLen = (out.Len() - lenPos) as U32
+	out[lenPos] = ((msgLen >> 24u32) & 0xFFu32) as U8
+	out[lenPos + 1] = ((msgLen >> 16u32) & 0xFFu32) as U8
+	out[lenPos + 2] = ((msgLen >> 8u32) & 0xFFu32) as U8
+	out[lenPos + 3] = (msgLen & 0xFFu32) as U8
+}
+
+internal fun PushCString(out: List[U8], s: String) {
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
+	}
+	out.Push(0u8)
+}
+
+pub fun WriteAuthOk(out: List[U8]) {
+	let lp = BeginPgMsg(out, b'R')
+	storage.AppendU32BE(out, 0u32)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteAuthSasl(out: List[U8]) {
+	let lp = BeginPgMsg(out, b'R')
+	storage.AppendU32BE(out, 10u32)
+	PushCString(out, "SCRAM-SHA-256")
+	out.Push(0u8)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteAuthSaslContinue(out: List[U8], serverFirst: String) {
+	let lp = BeginPgMsg(out, b'R')
+	storage.AppendU32BE(out, 11u32)
+	out.AppendSlice(serverFirst.Bytes())
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteAuthSaslFinal(out: List[U8], serverFinal: String) {
+	let lp = BeginPgMsg(out, b'R')
+	storage.AppendU32BE(out, 12u32)
+	out.AppendSlice(serverFinal.Bytes())
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteParameterStatus(out: List[U8], name: String, val: String) {
+	let lp = BeginPgMsg(out, b'S')
+	PushCString(out, name)
+	PushCString(out, val)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteBackendKeyData(out: List[U8], pid: I32, secret: I32) {
+	let lp = BeginPgMsg(out, b'K')
+	storage.AppendU32BE(out, pid as U32)
+	storage.AppendU32BE(out, secret as U32)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteReadyForQuery(out: List[U8], txStatus: U8) {
+	let lp = BeginPgMsg(out, b'Z')
+	out.Push(txStatus)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteErrorResponse(out: List[U8], severity: String, sqlState: String, message: String) {
+	let lp = BeginPgMsg(out, b'E')
+	out.Push(b'S')
+	PushCString(out, severity)
+	out.Push(b'V')
+	PushCString(out, severity)
+	out.Push(b'C')
+	PushCString(out, sqlState)
+	out.Push(b'M')
+	PushCString(out, message)
+	out.Push(0u8)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteRowDescription(out: List[U8], cols: List[storage.ResultColumn]) {
+	let lp = BeginPgMsg(out, b'T')
+	storage.AppendU16BE(out, cols.Len() as U16)
+	var i: I64 = 0
+	for i < cols.Len() {
+		let c = cols[i]
+		PushCString(out, c.name)
+		storage.AppendU32BE(out, 0u32) // tableOid
+		storage.AppendU16BE(out, (i + 1) as U16) // attrNum
+		storage.AppendU32BE(out, c.oid as U32) // typeOid
+		storage.AppendU16BE(out, 0xFFFFu16) // typeSize (-1 variable)
+		storage.AppendU32BE(out, 0xFFFFFFFFu32) // typeMod (-1)
+		storage.AppendU16BE(out, 0u16) // text format
+		i += 1
+	}
+	FinishPgMsg(out, lp)
+}
+
+fun WriteI64PgField(out: List[U8], v: I64) {
+	var buf: Array[U8, 24] = Array.Zero()
+	var pos: I64 = 24
+	var neg = false
+	var u: U64 = 0u64
+	if v < 0 {
+		neg = true
+		u = 0u64 - v as U64
+	} else {
+		u = v as U64
+	}
+	if u == 0u64 {
+		pos -= 1
+		buf[pos] = b'0'
+	} else {
+		for u > 0u64 {
+			pos -= 1
+			buf[pos] = b'0' + (u % 10u64) as U8
+			u = u / 10u64
+		}
+	}
+	if neg {
+		pos -= 1
+		buf[pos] = b'-'
+	}
+	storage.AppendU32BE(out, (24 - pos) as U32)
+	out.AppendSlice(buf.AsSlice()[pos..24])
+}
+
+fun HexNibbleLower(n: U8) -> U8 {
+	if n < 10u8 {
+		b'0' + n
+	} else {
+		b'a' + (n - 10u8)
+	}
+}
+
+/// Encodes a PostgreSQL `DataRow` (`'D'`) message directly into `out`, avoiding temporary
+/// `String` heap allocations for `Null`, `Bool`, `Int`, `Text`, and `Blob` values.
+pub fun WriteDataRow(out: List[U8], row: List[storage.SqlValue]) {
+	let lp = BeginPgMsg(out, b'D')
+	storage.AppendU16BE(out, row.Len() as U16)
+	var i: I64 = 0
+	for i < row.Len() {
+		match row[i] {
+			.Null => storage.AppendU32BE(out, 0xFFFFFFFFu32) // -1 = SQL NULL
+			.Bool(b) => {
+				storage.AppendU32BE(out, 1u32)
+				out.Push(if b { b't' } else { b'f' })
+			}
+			.Int(v) => WriteI64PgField(out, v)
+			.Float(f) => {
+				let raw = f.ToString().Bytes()
+				storage.AppendU32BE(out, raw.Len() as U32)
+				if raw.Len() > 0 {
+					out.AppendSlice(raw)
+				}
+			}
+			.Text(s) => {
+				let raw = s.Bytes()
+				storage.AppendU32BE(out, raw.Len() as U32)
+				if raw.Len() > 0 {
+					out.AppendSlice(raw)
+				}
+			}
+			.Blob(bs) => {
+				let raw = bs.AsSlice()
+				storage.AppendU32BE(out, (2 + raw.Len() * 2) as U32)
+				out.Push(b'\\')
+				out.Push(b'x')
+				var bi: I64 = 0
+				for bi < raw.Len() {
+					let b = raw[bi]
+					out.Push(HexNibbleLower((b >> 4u8) & 0x0Fu8))
+					out.Push(HexNibbleLower(b & 0x0Fu8))
+					bi += 1
+				}
+			}
+		}
+		i += 1
+	}
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteCommandComplete(out: List[U8], tag: String) {
+	let lp = BeginPgMsg(out, b'C')
+	PushCString(out, tag)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteSimpleTag(out: List[U8], tag: U8) {
+	let lp = BeginPgMsg(out, tag)
+	FinishPgMsg(out, lp)
+}
+
+pub fun WriteCopyData(out: List[U8], data: Slice[U8]) {
+	out.Push(b'd')
+	storage.AppendU32BE(out, (4 + data.Len()) as U32)
+	if data.Len() > 0 {
+		out.AppendSlice(data)
+	}
+}
+
+pub fun WriteCopyDone(out: List[U8]) {
+	WriteSimpleTag(out, b'c')
+}
+
+pub fun WriteParameterDescription(out: List[U8], paramOids: List[I32]) {
+	let lp = BeginPgMsg(out, b't')
+	storage.AppendU16BE(out, paramOids.Len() as U16)
+	var i: I64 = 0
+	for i < paramOids.Len() {
+		storage.AppendU32BE(out, paramOids[i] as U32)
+		i += 1
+	}
+	FinishPgMsg(out, lp)
+}
+
+fun DecodeBindParam(raw: Slice[U8], fmtCode: I16, oid: I32) -> storage.SqlValue {
+	if fmtCode == 1 as I16 {
+		if oid == 20 as I32 && raw.Len() == 8 {
+			var acc: U64 = 0u64
+			var i: I64 = 0
+			for i < 8 {
+				acc = (acc << 8u64) | (raw[i] as U64)
+				i += 1
+			}
+			return .Int(acc as I64)
+		}
+		if oid == 23 as I32 && raw.Len() == 4 {
+			let v = ((raw[0] as U32) << 24u32) | ((raw[1] as U32) << 16u32) |
+				((raw[2] as U32) << 8u32) | (raw[3] as U32)
+			return .Int(v as I32 as I64)
+		}
+		if oid == 16 as I32 && raw.Len() == 1 {
+			return .Bool(raw[0] != 0u8)
+		}
+		let cp = List[U8].WithCapacity(raw.Len())
+		if raw.Len() > 0 {
+			cp.AppendSlice(raw)
+		}
+		return .Blob(cp)
+	}
+	let txt = if raw.Len() == 0 {
+		""
+	} else {
+		String.FromBytes(raw)
+	}
+	if oid == 20 as I32 || oid == 23 as I32 || oid == 21 as I32 {
+		if let .Some(n) = I64.Parse(txt) {
+			return .Int(n)
+		}
+	}
+	if oid == 701 as I32 || oid == 700 as I32 {
+		if let .Some(f) = F64.Parse(txt) {
+			return .Float(f)
+		}
+	}
+	if oid == 16 as I32 {
+		let lo = txt.ToAsciiLower()
+		if lo == "t" || lo == "true" || lo == "1" {
+			return .Bool(true)
+		}
+		if lo == "f" || lo == "false" || lo == "0" {
+			return .Bool(false)
+		}
+	}
+	if oid == 17 as I32 {
+		let cp = List[U8].WithCapacity(raw.Len())
+		if raw.Len() > 0 {
+			cp.AppendSlice(raw)
+		}
+		return .Blob(cp)
+	}
+	.Text(txt)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
+	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.3.3)")
+	WriteParameterStatus(out, "server_encoding", "UTF8")
+	WriteParameterStatus(out, "client_encoding", "UTF8")
+	WriteParameterStatus(out, "DateStyle", "ISO, MDY")
+	WriteParameterStatus(out, "integer_datetimes", "on")
+	WriteParameterStatus(out, "standard_conforming_strings", "on")
+	WriteBackendKeyData(out, backendPid, 424242 as I32)
+	WriteReadyForQuery(out, b'I')
+}

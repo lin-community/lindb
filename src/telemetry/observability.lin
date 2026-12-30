@@ -68,9 +68,9 @@ def AtomicOpCounters {
 /// Thread-safe Prometheus + OpenTelemetry observability hub attached to `Database` / `PgServer`.
 pub struct DbObservability {
 	internal registry: prometheus.Registry
-	internal activeConnections: prometheus.Gauge
-	internal walCommitsTotal: prometheus.Counter
-	internal tlsHandshakesTotal: prometheus.Counter
+	internal activeConnections: ?prometheus.Gauge
+	internal walCommitsTotal: ?prometheus.Counter
+	internal tlsHandshakesTotal: ?prometheus.Counter
 	internal tracerProvider: otel.TracerProvider
 	internal spanExporter: otel.MemorySpanExporter
 	internal onSpanExport: ^?((otel.SpanData) -> Unit)
@@ -80,21 +80,12 @@ pub struct DbObservability {
 }
 
 def DbObservability {
-	pub fun New() -> DbObservability {
-		let reg = prometheus.Registry.New()
-		let actConns = match reg.Gauge("lindb_active_connections", "Current active PostgreSQL wire connections") {
-			.Ok(g) => g
-			.Err(_) => panic "lindb: invalid active connections gauge"
-		}
-		let walCommits = match reg.Counter("lindb_wal_commits_total", "Total durable WAL transaction commits") {
-			.Ok(c) => c
-			.Err(_) => panic "lindb: invalid wal commits counter"
-		}
-		let tlsHs = match reg.Counter("lindb_tls_handshakes_total", "Total PG SSLRequest TLS 1.3 handshakes by result") {
-			.Ok(c) => c
-			.Err(_) => panic "lindb: invalid tls handshakes counter"
-		}
-
+	fun BuildWithHandles(
+		reg: prometheus.Registry,
+		actConns: ?prometheus.Gauge,
+		walCommits: ?prometheus.Counter,
+		tlsHs: ?prometheus.Counter,
+	) -> DbObservability {
 		let opMetrics = List[^AtomicOpCounters].WithCapacity(OP_COUNT)
 		var oi: I64 = 0
 		for oi < OP_COUNT {
@@ -120,6 +111,32 @@ def DbObservability {
 			hasSpanHook: box atomic.Bool.New(false)
 			opMetrics: opMetrics
 			lock: storage.DbLock.New()
+		}
+	}
+
+	/// Fallible constructor returning an explicit `DbError` if metric registration fails.
+	pub fun TryNew() -> DbObservability ! storage.DbError {
+		let reg = prometheus.Registry.New()
+		let actConns = match reg.Gauge("lindb_active_connections", "Current active PostgreSQL wire connections") {
+			.Ok(g) => g
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "invalid active connections gauge: " + e.ToString()))
+		}
+		let walCommits = match reg.Counter("lindb_wal_commits_total", "Total durable WAL transaction commits") {
+			.Ok(c) => c
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "invalid wal commits counter: " + e.ToString()))
+		}
+		let tlsHs = match reg.Counter("lindb_tls_handshakes_total", "Total PG SSLRequest TLS 1.3 handshakes by result") {
+			.Ok(c) => c
+			.Err(e) => return .Err(storage.DbError.New(.Internal, "invalid tls handshakes counter: " + e.ToString()))
+		}
+		.Ok(DbObservability.BuildWithHandles(reg, .Some(actConns), .Some(walCommits), .Some(tlsHs)))
+	}
+
+	/// Infallible convenience constructor (never panics; degrades gracefully if a metric fails).
+	pub fun New() -> DbObservability {
+		match DbObservability.TryNew() {
+			.Ok(obs) => obs
+			.Err(_) => DbObservability.BuildWithHandles(prometheus.Registry.New(), .None, .None, .None)
 		}
 	}
 
@@ -188,22 +205,30 @@ def DbObservability {
 	}
 
 	pub fun RecordWalCommit(self) {
-		self.walCommitsTotal.Inc()
+		if let .Some(c) = self.walCommitsTotal {
+			c.Inc()
+		}
 	}
 
 	/// Records a PG Wire TLS handshake result (`"ok"`, `"err"`, `"rejected_plaintext"`).
 	pub fun RecordTlsHandshake(self, result: String) {
-		let labels: Map[String, String] = [:]
-		labels.Set("result", result)
-		_ = self.tlsHandshakesTotal.IncWith(labels)
+		if let .Some(c) = self.tlsHandshakesTotal {
+			let labels: Map[String, String] = [:]
+			labels.Set("result", result)
+			_ = c.IncWith(labels)
+		}
 	}
 
 	pub fun ConnectionOpened(self) {
-		self.activeConnections.Inc()
+		if let .Some(g) = self.activeConnections {
+			g.Inc()
+		}
 	}
 
 	pub fun ConnectionClosed(self) {
-		self.activeConnections.Dec()
+		if let .Some(g) = self.activeConnections {
+			g.Dec()
+		}
 	}
 
 	/// Renders Prometheus text exposition format (`0.0.4`) for `/metrics`.

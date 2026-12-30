@@ -1,0 +1,136 @@
+//! SQL Abstract Syntax Tree (AST) definitions, parser safety caps, and operation classification.
+
+import lindb.storage
+
+/// Hard AST recursion depth cap preventing stack overflow on pathological nested expressions.
+pub const MAX_EXPR_DEPTH: I64 = 64
+
+/// Hard subquery nesting depth cap preventing exponential DoS subquery bombs.
+pub const MAX_SUBQUERY_DEPTH: I64 = 8
+
+/// Hard SQL statement byte limit preventing multi-megabyte parser OOM bombs.
+pub const MAX_SQL_BYTES: I64 = 1024 * 1024
+
+pub enum UnaryOp {
+	Neg
+	Not
+}
+
+pub enum BinaryOp {
+	Add
+	Sub
+	Mul
+	Div
+	Mod
+	Concat
+	Eq
+	Neq
+	Lt
+	Le
+	Gt
+	Ge
+	And
+	Or
+	Like
+}
+
+pub enum Expr {
+	Literal(storage.SqlValue)
+	Param(I64)
+	Column(String, String) // (tableAliasOrEmpty, colName)
+	Star(String) // optional table alias
+	Unary(UnaryOp, ^Expr)
+	Binary(BinaryOp, ^Expr, ^Expr)
+	IsNull(^Expr, Bool) // (expr, negated)
+	Between(^Expr, ^Expr, ^Expr, Bool) // (expr, low, high, negated)
+	InList(^Expr, List[Expr], Bool) // (expr, items, negated)
+	InSubquery(^Expr, ^SelectStmt, Bool) // (expr, subquery, negated)
+	ScalarSubquery(^SelectStmt) // (SELECT ...)
+	FuncCall(String, Bool, List[Expr]) // (upperName, distinct, args)
+}
+
+pub struct SelectItem {
+	pub expr: Expr
+	pub alias: String
+}
+
+pub enum JoinKind {
+	Inner
+	Left
+}
+
+pub struct JoinClause {
+	pub kind: JoinKind
+	pub tableName: String
+	pub alias: String
+	pub onExpr: Expr
+}
+
+pub struct OrderByItem {
+	pub expr: Expr
+	pub desc: Bool
+}
+
+pub struct SelectStmt {
+	pub distinct: Bool
+	pub items: List[SelectItem]
+	pub fromTable: String
+	pub fromAlias: String
+	pub joins: List[JoinClause]
+	pub whereExpr: ?Expr
+	pub groupBy: List[Expr]
+	pub havingExpr: ?Expr
+	pub orderBy: List[OrderByItem]
+	pub limitExpr: ?Expr
+	pub offsetExpr: ?Expr
+}
+
+pub struct Assignment {
+	pub colName: String
+	pub value: Expr
+}
+
+pub enum AlterAction {
+	AddColumn(storage.ColumnDef)
+	DropColumn(String)
+	RenameColumn(String, String)
+	RenameTable(String)
+}
+
+pub enum Stmt {
+	CreateTable(Bool, String, List[storage.ColumnDef], List[storage.ForeignKeyDef]) // (ifNotExists, name, cols, fks)
+	DropTable(Bool, String) // (ifExists, name)
+	AlterTable(String, AlterAction)
+	CreateIndex(Bool, Bool, String, String, List[String]) // (ifNotExists, unique, idxName, tblName, colNames)
+	Insert(String, List[String], List[List[Expr]]) // (table, colsOrEmpty, valueRows)
+	Select(SelectStmt)
+	Update(String, List[Assignment], ?Expr)
+	Delete(String, ?Expr)
+	Begin
+	Commit
+	Rollback
+	Checkpoint
+	Explain(^Stmt)
+	SetNoop(String)
+	ShowParam(String)
+}
+
+/// Low-cardinality SQL operation category (prevents high-cardinality metric explosion & PII leaks).
+pub fun ClassifyStmtOp(stmt: Stmt) -> String {
+	match stmt {
+		.Select(_) => "select"
+		.Insert(_, _, _) => "insert"
+		.Update(_, _, _) => "update"
+		.Delete(_, _) => "delete"
+		.CreateTable(_, _, _, _) => "ddl"
+		.DropTable(_, _) => "ddl"
+		.CreateIndex(_, _, _, _, _) => "ddl"
+		.AlterTable(_, _) => "ddl"
+		.Begin => "tx"
+		.Commit => "tx"
+		.Rollback => "tx"
+		.Checkpoint => "checkpoint"
+		.Explain(_) => "explain"
+		_ => "other"
+	}
+}
