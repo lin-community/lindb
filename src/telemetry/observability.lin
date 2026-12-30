@@ -93,7 +93,7 @@ def DbObservability {
 			oi += 1
 		}
 
-		let res = otel.Resource.New("lindb").WithServiceVersion("0.3.4")
+		let res = otel.Resource.New("lindb").WithServiceVersion("0.3.5")
 		let memExp = otel.MemorySpanExporter.New()
 		let tp = otel.TracerProvider
 			.New(res)

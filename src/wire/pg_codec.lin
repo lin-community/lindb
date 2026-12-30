@@ -345,7 +345,7 @@ fun DecodeBindParam(raw: Slice[U8], fmtCode: I16, oid: I32) -> storage.SqlValue 
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun WriteStartupMetadata(out: List[U8], backendPid: I32) {
-	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.3.4)")
+	WriteParameterStatus(out, "server_version", "16.0 (lindb 0.3.5)")
 	WriteParameterStatus(out, "server_encoding", "UTF8")
 	WriteParameterStatus(out, "client_encoding", "UTF8")
 	WriteParameterStatus(out, "DateStyle", "ISO, MDY")

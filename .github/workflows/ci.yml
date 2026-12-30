@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -64,6 +64,12 @@ jobs:
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: Static --no-libc build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          lin build --target x86_64-linux --no-libc --opt speed -o "${RUNNER_TEMP}/lindb" ./cmd/lindb
+          rm -f "${RUNNER_TEMP}/lindb"
 
       - name: Pure-Lin boundary & SAFETY scan
         if: runner.os == 'Linux'
