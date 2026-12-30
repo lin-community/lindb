@@ -393,7 +393,7 @@ def Database {
 			.SetNoop(_) => .Ok(QueryResult.Command("SET", 0))
 			.ShowParam(p) => {
 				let val = if p == "server_version" {
-					"16.0 (lindb 0.3.3)"
+					"16.0 (lindb 0.3.4)"
 				} else if p == "transaction_isolation" {
 					"repeatable read"
 				} else {
