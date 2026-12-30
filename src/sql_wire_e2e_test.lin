@@ -167,6 +167,49 @@ fun ComputeClientProofForTest(
 	clientFinalNoProof + ",p=" + Base64Encode(proof.AsSlice())
 }
 
+const MAX_PG_READ_ITERS: I64 = 64
+const MAX_PG_RESPONSE_BYTES: I64 = 1048576
+
+fun ReadU32BE(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+fun ReadPgUntilReadyForQuery(var conn: net.TcpStream, outBuf: List[U8]) -> Bool {
+	var pos: I64 = 0
+	var iters: I64 = 0
+	for true {
+		for outBuf.Len() - pos >= 5 {
+			let tag = outBuf[pos]
+			let msgLen = ReadU32BE(outBuf.AsSlice(), pos + 1) as I64
+			if msgLen < 4 || msgLen > MAX_PG_RESPONSE_BYTES {
+				return false
+			}
+			let totalLen = 1 + msgLen
+			if outBuf.Len() - pos < totalLen {
+				break
+			}
+			pos += totalLen
+			if tag == b'Z' && msgLen == 5 {
+				return true
+			}
+		}
+		if iters >= MAX_PG_READ_ITERS || outBuf.Len() >= MAX_PG_RESPONSE_BYTES {
+			return false
+		}
+		match conn.Read(outBuf, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+		iters += 1
+	}
+	false
+}
+
 @Test
 pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	// 1. Direct SCRAM-SHA-256 success & wrong-password failure.
@@ -275,7 +318,7 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	_ = conn.Write(startup.AsSlice())
 
 	let initBuf = List[U8].WithCapacity(512)
-	_ = conn.Read(initBuf, 4096)
+	t.Assert(ReadPgUntilReadyForQuery(var conn, initBuf), "expected startup response ending with ReadyForQuery ('Z')")
 	t.Assert(initBuf.Len() > 10 && initBuf[0] == b'R', "expected AuthenticationOk starting with 'R'")
 
 	// Send Extended Query (`Parse` + `Bind($1="42" with OID=0)` + `Describe('P')` + `Execute` + `Sync`)
@@ -312,7 +355,10 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	_ = conn.Write(ext.AsSlice())
 
 	let extResp = List[U8].WithCapacity(512)
-	_ = conn.Read(extResp, 4096)
+	t.Assert(
+		ReadPgUntilReadyForQuery(var conn, extResp),
+		"expected Extended Query response ending with ReadyForQuery ('Z')",
+	)
 	let extTxt = String.FromBytes(extResp.AsSlice())
 	t.Assert(
 		extResp.Len() > 10 && extResp[0] == b'1',
@@ -331,7 +377,10 @@ pub fun TestScramSha256AndPgWireServerTcpEndToEnd(t: ^testing.Test) {
 	_ = conn.Write(qMsg.AsSlice())
 
 	let qResp = List[U8].WithCapacity(512)
-	_ = conn.Read(qResp, 4096)
+	t.Assert(
+		ReadPgUntilReadyForQuery(var conn, qResp),
+		"expected Simple Query response ending with ReadyForQuery ('Z')",
+	)
 	let qTxt = String.FromBytes(qResp.AsSlice())
 	t.Assert(
 		qTxt.Contains("answer") && qTxt.Contains("42") && qTxt.Contains("SELECT 1"),
