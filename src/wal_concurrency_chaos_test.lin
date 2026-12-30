@@ -1,0 +1,235 @@
+//! Multi-writer/reader file-backed WAL concurrency stress and trailing-garbage/corrupt-LSN
+//! crash-recovery verification for `lindb`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import storage_eng
+import std.fs
+import std.testing
+import std.time
+
+@Test
+pub fun TestMultiWriterReaderWalConcurrencyStress(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/mw_mr_wal.lindb"
+
+	let db = t.AssertOk(Database.OpenFile(dbPath))
+	_ = t.AssertOk(db.Exec("CREATE TABLE events (id BIGINT PRIMARY KEY, writer BIGINT NOT NULL, seq BIGINT NOT NULL, payload TEXT NOT NULL)"))
+	_ = t.AssertOk(db.Exec("CREATE INDEX idx_ev_writer ON events (writer)"))
+	t.Assert(db.Checkpoint().IsOk())
+
+	let writers: I64 = 6
+	let readers: I64 = 2
+	let rowsPerWriter: I64 = 25
+	let done = box atomic.I64.New(0)
+	let errors = box atomic.I64.New(0)
+	let writersDone = box atomic.I64.New(0)
+
+	// Spawn 6 concurrent writers executing disjoint INSERT + UPDATE transactions and periodic CHECKPOINT.
+	var w: I64 = 0
+	for w < writers {
+		let wid = w
+		_ = spawn {
+			defer {
+				_ = (*writersDone).FetchAdd(1)
+				_ = (*done).FetchAdd(1)
+			}
+			var s: I64 = 0
+			for s < rowsPerWriter {
+				let id = wid * 1000 + s + 1
+				let tx = match db.BeginTx() {
+					.Ok(txh) => txh
+					.Err(_) => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				let ins = tx.ExecParams(
+					"INSERT INTO events VALUES ($1, $2, $3, $4)",
+					[
+						.Int(id),
+						.Int(wid),
+						.Int(s),
+						.Text("w" + wid.ToString() + "-s" + s.ToString()),
+					],
+				)
+				if ins.IsErr() {
+					tx.Rollback()
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				let upd = tx.ExecParams(
+					"UPDATE events SET seq = $1, payload = $2 WHERE id = $3",
+					[.Int(s + 100), .Text("u" + wid.ToString() + "-s" + s.ToString()), .Int(id)],
+				)
+				if upd.IsErr() {
+					tx.Rollback()
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				if tx.Commit().IsErr() {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				// Trigger concurrent checkpoints on writer 0 and writer 3.
+				if (wid == 0 || wid == 3) && s > 0 && s % 10 == 0 {
+					if db.Checkpoint().IsErr() {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				s += 1
+			}
+		}
+
+		w += 1
+	}
+
+	// Spawn 2 concurrent readers asserting snapshot invariants while writes & checkpoints run.
+	var r: I64 = 0
+	for r < readers {
+		_ = spawn {
+			defer {
+				_ = (*done).FetchAdd(1)
+			}
+			var lastCount: I64 = 0
+			for (*writersDone).Load() < writers {
+				match db.Query("SELECT COUNT(*) FROM events") {
+					.Ok(res) => {
+						if res.rows.Len() != 1 {
+							_ = (*errors).FetchAdd(1)
+							return
+						}
+						let cnt = match res.rows[0][0] {
+							.Int(v) => v
+							_ => -1
+						}
+						if cnt < lastCount {
+							_ = (*errors).FetchAdd(1)
+							return
+						}
+						lastCount = cnt
+					}
+					.Err(_) => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				time.SleepMillis(1)
+			}
+		}
+
+		r += 1
+	}
+
+	let totalWorkers = writers + readers
+	let deadline = time.NowNanos() + 30_000_000_000
+	for (*done).Load() < totalWorkers && time.NowNanos() < deadline {
+		time.SleepMillis(5)
+	}
+	t.Equal((*done).Load(), totalWorkers, "all concurrent writers and readers must finish")
+	t.Equal((*errors).Load(), 0, "zero concurrency errors during multi-writer/reader WAL soak")
+	t.Assert(db.Close().IsOk())
+
+	// Reopen from disk and verify every single committed row and secondary index survived.
+	let recDb = t.AssertOk(Database.OpenFile(dbPath))
+	let expectedRows = writers * rowsPerWriter
+	let cntRes = t.AssertOk(recDb.Query("SELECT COUNT(*) FROM events"))
+	let gotCnt = match cntRes.rows[0][0] {
+		.Int(v) => v
+		_ => -1
+	}
+	t.Equal(gotCnt, expectedRows, "all 150 committed rows must survive reopen")
+
+	var vw: I64 = 0
+	for vw < writers {
+		let idxRes = t.AssertOk(recDb.QueryParams("SELECT id, seq, payload FROM events WHERE writer = $1 ORDER BY id ASC", [.Int(vw)]))
+		t.Equal(idxRes.rows.Len(), rowsPerWriter, "secondary index count for writer " + vw.ToString())
+		var vs: I64 = 0
+		for vs < rowsPerWriter {
+			let expectedId = vw * 1000 + vs + 1
+			let rowId = match idxRes.rows[vs][0] {
+				.Int(v) => v
+				_ => -1
+			}
+			let rowSeq = match idxRes.rows[vs][1] {
+				.Int(v) => v
+				_ => -1
+			}
+			t.Equal(rowId, expectedId)
+			t.Equal(rowSeq, vs + 100)
+			t.Equal(idxRes.rows[vs][2].ToDisplay(), "u" + vw.ToString() + "-s" + vs.ToString())
+			vs += 1
+		}
+		vw += 1
+	}
+	t.Assert(recDb.Close().IsOk())
+}
+
+@Test
+pub fun TestWalCorruptTrailingGarbageAndLsnRegressionFailClosed(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/wal_chaos_tail.lindb"
+	let walPath = dbPath + ".wal"
+
+	let db0 = t.AssertOk(Database.OpenFile(dbPath))
+	_ = t.AssertOk(db0.Exec("CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL)"))
+	t.Assert(db0.Checkpoint().IsOk())
+	let staleDb = t.AssertOk(fs.ReadBytes(dbPath))
+	_ = t.AssertOk(db0.Exec("INSERT INTO ledger VALUES (1, 100), (2, 200)"))
+	let cleanWal = t.AssertOk(fs.ReadBytes(walPath))
+	let cleanRec = t.AssertOk(storage_eng.RecoverWalBytes(cleanWal.AsSlice(), MAX_WAL_RECORD_BYTES))
+	t.Assert(cleanRec.lastLsn >= 1u64)
+	_ = db0.Close()
+
+	// 1. Complete-length garbage frame appended after committed WAL -> fail closed with Corruption.
+	let garbageWal = List[U8].WithCapacity(cleanWal.Len() + 32)
+	garbageWal.AppendSlice(cleanWal.AsSlice())
+	var gi: I64 = 0
+	for gi < 32 {
+		garbageWal.Push(0xA5u8)
+		gi += 1
+	}
+	t.Assert(fs.WriteBytes(dbPath, staleDb.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, garbageWal.AsSlice()).IsOk())
+	match Database.OpenFile(dbPath) {
+		.Ok(d) => {
+			_ = d.Close()
+			t.Fail("32B trailing garbage frame must fail closed with Corruption")
+		}
+		.Err(e) => t.Assert(e.kind == .Corruption, "expected Corruption on trailing garbage, got: " + e.ToString())
+	}
+	t.Equal(t.AssertOk(fs.ReadBytes(walPath)).Len(), garbageWal.Len(), "WAL must remain intact on Corruption")
+
+	// 2. Valid CRC32C frame with regressed LSN -> fail closed with Corruption.
+	let badLsnWal = List[U8].WithCapacity(cleanWal.Len() + 64)
+	badLsnWal.AppendSlice(cleanWal.AsSlice())
+	let pBegin = t.AssertOk(EncodeWalAction(.TxBegin(777)))
+	let regressedLsn: U64 = if cleanRec.lastLsn > 1u64 {
+		cleanRec.lastLsn - 1u64
+	} else {
+		0u64
+	}
+	t.Assert(storage_eng.EncodeWalFrameInto(badLsnWal, regressedLsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
+		.IsOk())
+	t.Assert(fs.WriteBytes(dbPath, staleDb.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, badLsnWal.AsSlice()).IsOk())
+	match Database.OpenFile(dbPath) {
+		.Ok(d) => {
+			_ = d.Close()
+			t.Fail("regressed LSN frame must fail closed with Corruption")
+		}
+		.Err(e) => t.Assert(e.kind == .Corruption, "expected Corruption on LSN regression, got: " + e.ToString())
+	}
+
+	// 3. Restoring clean WAL recovers both committed rows cleanly.
+	t.Assert(fs.WriteBytes(dbPath, staleDb.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, cleanWal.AsSlice()).IsOk())
+	let okDb = t.AssertOk(Database.OpenFile(dbPath))
+	let res = t.AssertOk(okDb.Query("SELECT id, amount FROM ledger ORDER BY id ASC"))
+	t.Equal(res.rows.Len(), 2)
+	t.Equal(res.rows[0][1].ToDisplay(), "100")
+	t.Equal(res.rows[1][1].ToDisplay(), "200")
+	t.Assert(okDb.Close().IsOk())
+}
