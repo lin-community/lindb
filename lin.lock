@@ -5,9 +5,9 @@ version = 1
 name = "otel"
 git = "https://github.com/lin-community/otel.git"
 requested = "version:>=0.2.1"
-rev = "ac8429496834f6a1b08ed137dcc820852c73cc5c"
+rev = "f9808ad8dc3199b2315b683e0166f1a6e8bf6c13"
 pkg = "lin-community/otel"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -15,44 +15,44 @@ deps = ["tls"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
+rev = "0110637cbefb8baa5005529a9624f7feb5946512"
 pkg = "lin-community/pqc"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "prometheus"
 git = "https://github.com/lin-community/prometheus.git"
 requested = "version:>=0.2.1"
-rev = "7b0eb902ec3f586079de2809e2ea84cfebada5c0"
+rev = "983ad2c8a3c22c5d0385f3226b339b6c5f441ad6"
 pkg = "lin-community/prometheus"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:^0.2.3"
-rev = "a17cdfdb84d2a254bf62c1497fcb84268388d360"
+rev = "b07cb5adc70e85a88730c32eeef9bf3fc8f060b3"
 pkg = "lin-community/smart-socket"
-version = "0.2.7"
+version = "0.2.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "storage_eng"
 git = "https://github.com/lin-community/storage.git"
 requested = "version:>=0.1.2"
-rev = "6f3f364b23813184537189c30cca7ee51ca03db2"
+rev = "99175993e5eea20741b9dc69eb7b914f54208dc8"
 pkg = "lin-community/storage"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "d95d4c82ecd72e8fb2165f38a26d5dcf4c760b31"
+rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
 pkg = "lin-community/tls"
-version = "0.5.2"
+version = "0.5.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
