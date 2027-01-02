@@ -1,0 +1,385 @@
+//! Focused S-grade negative/boundary, multi-statement rollback, WAL tail corruption/truncation
+//! recovery, and concurrent embedded reader/writer consistency tests for `lindb`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import storage_eng
+import std.fs
+import std.sync
+import std.testing
+import std.time
+
+fun QuerySingleInt(t: ^testing.Test, emb: Embedded, sql: String, params: List[SqlValue]) -> I64 {
+	match t.AssertOk(emb.QueryOne(sql, params)) {
+		.Some(row) => row[0].AsInt() ?? -999999
+		.None => {
+			t.Fail("expected row for query: " + sql)
+			-999999
+		}
+	}
+}
+
+@Test
+pub fun TestSGradeMultiStmtTxRollbackAndWriteConflict(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/s_grade_tx_rollback.lindb"
+
+	let emb = t.AssertOk(Embedded.Open(EmbeddedOptions.File(dbPath).WithCheckpointOnClose(false)))
+	_ = t.AssertOk(emb.ExecScript("CREATE TABLE accounts (id BIGINT PRIMARY KEY, email TEXT UNIQUE NOT NULL, bucket TEXT NOT NULL, balance BIGINT NOT NULL);" +
+		"CREATE INDEX idx_acc_bucket_bal ON accounts (bucket, balance);" +
+		"CREATE TABLE ledger (id BIGINT PRIMARY KEY, acct_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT, delta BIGINT NOT NULL);" +
+		"INSERT INTO accounts VALUES (1, 'a@ex.test', 'hot', 1000);" +
+		"INSERT INTO accounts VALUES (2, 'b@ex.test', 'hot', 500);" +
+		"INSERT INTO ledger VALUES (10, 1, 1000);"))
+
+	// 1. Multi-statement WithTx rollback across tables + index must leave zero partial mutations.
+	let abortedRes: I64 ! DbError = emb.WithTx { tx =>
+		_ = try tx.ExecParams("UPDATE accounts SET balance = balance - $1 WHERE id = 1", [.Int(400)])
+		_ = try tx.ExecParams("UPDATE accounts SET balance = balance + $1 WHERE id = 2", [.Int(400)])
+		_ = try tx.ExecParams(
+			"INSERT INTO accounts VALUES ($1, $2, $3, $4)",
+			[.Int(3), .Text("c@ex.test"), .Text("cold"), .Int(999)],
+		)
+		_ = try tx.ExecParams("INSERT INTO ledger VALUES ($1, $2, $3)", [.Int(11), .Int(3), .Int(999)])
+		.Err(DbError.New(.Constraint, "forced multi-statement rollback"))
+	}
+	t.Assert(abortedRes.IsErr())
+
+	t.Equal(QuerySingleInt(t, emb, "SELECT balance FROM accounts WHERE id = $1", [.Int(1)]), 1000)
+	t.Equal(QuerySingleInt(t, emb, "SELECT balance FROM accounts WHERE id = $1", [.Int(2)]), 500)
+	t.Assert(t.AssertOk(emb.QueryOne("SELECT id FROM accounts WHERE id = $1", [.Int(3)])).IsNone())
+	let coldIdx = t.AssertOk(emb.Query("SELECT id FROM accounts WHERE bucket = 'cold'"))
+	t.Equal(coldIdx.rows.Len(), 0)
+	t.Equal(QuerySingleInt(t, emb, "SELECT COUNT(*) FROM ledger", []), 1)
+
+	// 2. Explicit BeginTx + DML + explicit Rollback leaves state untouched.
+	let txManual = t.AssertOk(emb.BeginTx())
+	_ = t.AssertOk(txManual.Exec("DELETE FROM ledger WHERE id = 10"))
+	_ = t.AssertOk(txManual.Exec("UPDATE accounts SET balance = 0 WHERE id = 1"))
+	txManual.Rollback()
+	t.Equal(QuerySingleInt(t, emb, "SELECT balance FROM accounts WHERE id = 1", []), 1000)
+
+	// 3. MVCC First-Committer-Wins write-write conflict detection (40001).
+	let tx1 = t.AssertOk(emb.BeginTx())
+	let tx2 = t.AssertOk(emb.BeginTx())
+	_ = t.AssertOk(tx1.Exec("UPDATE accounts SET balance = 1100 WHERE id = 1"))
+	_ = t.AssertOk(tx2.Exec("UPDATE accounts SET balance = 1200 WHERE id = 1"))
+	t.Assert(tx1.Commit().IsOk(), "first committer must succeed")
+	match tx2.Commit() {
+		.Ok(_) => t.Fail("second concurrent writer must fail with TxConflict")
+		.Err(e) => {
+			t.Assert(e.kind == .TxConflict, "expected TxConflict, got: " + e.ToString())
+			t.Equal(e.sqlState, "40001")
+		}
+	}
+	t.Assert(emb.Close().IsOk())
+
+	// 4. Reopen and verify only tx1's committed balance survived.
+	let reopened = t.AssertOk(Embedded.OpenFile(dbPath))
+	defer {
+		_ = reopened.Close()
+	}
+	t.Equal(QuerySingleInt(t, reopened, "SELECT balance FROM accounts WHERE id = 1", []), 1100)
+	t.Equal(QuerySingleInt(t, reopened, "SELECT COUNT(*) FROM accounts", []), 2)
+}
+
+@Test
+pub fun TestSGradeWalTruncatedAndCorruptTailRecovery(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/s_grade_wal_tail.lindb"
+	let walPath = dbPath + ".wal"
+
+	let emb0 = t.AssertOk(Embedded.Open(EmbeddedOptions.File(dbPath).WithCheckpointOnClose(false)))
+	_ = t.AssertOk(emb0.Exec("CREATE TABLE kv (id BIGINT PRIMARY KEY, tag TEXT NOT NULL, val BIGINT NOT NULL)"))
+	_ = t.AssertOk(emb0.Exec("CREATE INDEX idx_kv_tag ON kv (tag)"))
+	_ = t.AssertOk(emb0.Exec("INSERT INTO kv VALUES (1, 'keep', 10), (2, 'drop', 20)"))
+	t.Assert(emb0.Checkpoint().IsOk())
+
+	// Capture stale .lindb before post-checkpoint commits exist only in WAL.
+	let staleDb = t.AssertOk(fs.ReadBytes(dbPath))
+	let postCommit: I64 ! DbError = emb0.WithTx { tx =>
+		_ = try tx.Exec("UPDATE kv SET val = 110 WHERE id = 1")
+		_ = try tx.Exec("DELETE FROM kv WHERE id = 2")
+		_ = try tx.Exec("INSERT INTO kv VALUES (3, 'keep', 300)")
+		.Ok(1)
+	}
+	t.Assert(postCommit.IsOk())
+	let cleanWal = t.AssertOk(fs.ReadBytes(walPath))
+	let cleanRec = t.AssertOk(storage_eng.RecoverWalBytes(cleanWal.AsSlice(), MAX_WAL_RECORD_BYTES))
+	_ = emb0.Close()
+
+	// Case A: Truncated trailing uncommitted WAL frame -> auto-truncate & recover all committed rows.
+	let truncWal = List[U8].WithCapacity(cleanWal.Len() + 128)
+	truncWal.AppendSlice(cleanWal.AsSlice())
+	let ghostTx: I64 = 990_001
+	let ghostRow = t.AssertOk(EncodeVersionedRow(VersionedRow{ xmin: ghostTx; xmax: 0; values: [.Int(99), .Text("ghost"), .Int(-1)] }))
+	let pBegin = t.AssertOk(EncodeWalAction(.TxBegin(ghostTx)))
+	let pPut = t.AssertOk(EncodeWalAction(.RowPut(ghostTx, "kv", EncodeOrderKey(.Int(99)), ghostRow)))
+	let pCommit = t.AssertOk(EncodeWalAction(.TxCommit(ghostTx)))
+	let nextLsn = cleanRec.lastLsn + 1u64
+	t.Assert(storage_eng.EncodeWalFrameInto(truncWal, nextLsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES).IsOk())
+	t.Assert(storage_eng.EncodeWalFrameInto(truncWal, nextLsn + 1u64, pPut.AsSlice(), MAX_WAL_RECORD_BYTES)
+		.IsOk())
+	let partialCommit = List[U8].WithCapacity(64)
+	t.Assert(storage_eng.EncodeWalFrameInto(partialCommit, nextLsn + 2u64, pCommit.AsSlice(), MAX_WAL_RECORD_BYTES)
+		.IsOk())
+	truncWal.AppendSlice(partialCommit.AsSlice()[0..partialCommit.Len() - 3])
+
+	t.Assert(fs.WriteBytes(dbPath, staleDb.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, truncWal.AsSlice()).IsOk())
+	let recEmb = t.AssertOk(Embedded.Open(EmbeddedOptions.File(dbPath).WithCheckpointOnClose(false)))
+	let stats = recEmb.RecoveryStats()
+	t.Assert(stats.1, "truncated WAL tail must set truncatedTail=true")
+	let rows = t.AssertOk(recEmb.Query("SELECT id, val FROM kv WHERE tag = 'keep' ORDER BY id ASC"))
+	t.Equal(rows.rows.Len(), 2)
+	t.Equal(rows.rows[0][0].AsInt() ?? -1, 1)
+	t.Equal(rows.rows[0][1].AsInt() ?? -1, 110)
+	t.Equal(rows.rows[1][0].AsInt() ?? -1, 3)
+	t.Equal(rows.rows[1][1].AsInt() ?? -1, 300)
+	t.Assert(t.AssertOk(recEmb.QueryOne("SELECT id FROM kv WHERE id = 2", [])).IsNone())
+	t.Assert(t.AssertOk(recEmb.QueryOne("SELECT id FROM kv WHERE id = 99", [])).IsNone())
+	t.Assert(recEmb.Close().IsOk())
+
+	// Case B: Bit-flipped CRC32C payload inside a complete WAL frame -> fail closed with Corruption.
+	let badCrcWal = List[U8].WithCapacity(cleanWal.Len() + 128)
+	badCrcWal.AppendSlice(cleanWal.AsSlice())
+	let frameStart = badCrcWal.Len()
+	t.Assert(storage_eng.EncodeWalFrameInto(badCrcWal, nextLsn, pBegin.AsSlice(), MAX_WAL_RECORD_BYTES)
+		.IsOk())
+	let flipIdx = frameStart + storage_eng.WAL_HEADER_LEN
+	badCrcWal[flipIdx] = badCrcWal[flipIdx] ^ 0xFFu8
+	t.Assert(fs.WriteBytes(dbPath, staleDb.AsSlice()).IsOk())
+	t.Assert(fs.WriteBytes(walPath, badCrcWal.AsSlice()).IsOk())
+	match Embedded.OpenFile(dbPath) {
+		.Ok(d) => {
+			_ = d.Close()
+			t.Fail("bit-flipped CRC32C WAL frame must fail closed with Corruption")
+		}
+		.Err(e) => t.Assert(e.kind == .Corruption, "expected Corruption on bad WAL CRC, got: " + e.ToString())
+	}
+	t.Equal(t.AssertOk(fs.ReadBytes(walPath)).Len(), badCrcWal.Len(), "corrupt WAL must not be silently truncated")
+}
+
+@Test
+pub fun TestSGradeInvalidSqlAndConstraintBoundaries(t: ^testing.Test) {
+	let emb = t.AssertOk(Embedded.OpenMemory())
+	defer {
+		_ = emb.Close()
+	}
+
+	_ = t.AssertOk(emb.ExecScript("CREATE TABLE parents (id BIGINT PRIMARY KEY, code TEXT UNIQUE NOT NULL);" +
+		"CREATE TABLE children (id BIGINT PRIMARY KEY, parent_id BIGINT NOT NULL REFERENCES parents(id) ON DELETE RESTRICT);" +
+		"INSERT INTO parents VALUES (1, 'P1');"))
+
+	// 1. Malformed SQL / unterminated string / unknown table.
+	match emb.Exec("SELECT FROM WHERE") {
+		.Ok(_) => t.Fail("malformed SQL must fail")
+		.Err(e) => t.Assert(e.kind == .Syntax)
+	}
+	match emb.Exec("SELECT 'unterminated") {
+		.Ok(_) => t.Fail("unterminated literal must fail")
+		.Err(e) => t.Assert(e.kind == .Syntax)
+	}
+	match emb.Query("SELECT * FROM missing_table") {
+		.Ok(_) => t.Fail("missing table must fail")
+		.Err(e) => {
+			t.Assert(e.kind == .NotFound)
+			t.Equal(e.sqlState, "42P01")
+		}
+	}
+
+	// 2. Expression nesting depth cap (MAX_EXPR_DEPTH = 64).
+	let sb = StringBuilder.WithCapacity(200)
+	sb.Append("SELECT ")
+	var d: I64 = 0
+	for d < 70 {
+		sb.Append("(")
+		d += 1
+	}
+	sb.Append("1")
+	d = 0
+	for d < 70 {
+		sb.Append(")")
+		d += 1
+	}
+	match emb.Query(sb.Build()) {
+		.Ok(_) => t.Fail("excessive expression nesting must fail with DepthExceeded")
+		.Err(e) => t.Assert(e.kind == .DepthExceeded, "expected DepthExceeded, got: " + e.ToString())
+	}
+
+	// 3. Constraint rejections: PK duplicate, NOT NULL, UNIQUE, missing FK parent, RESTRICT delete.
+	match emb.Exec("INSERT INTO parents VALUES (1, 'P2')") {
+		.Ok(_) => t.Fail("duplicate PK must fail")
+		.Err(e) => t.Assert(e.kind == .Constraint)
+	}
+	match emb.Exec("INSERT INTO parents VALUES (2, NULL)") {
+		.Ok(_) => t.Fail("NOT NULL violation must fail")
+		.Err(e) => {
+			t.Assert(e.kind == .Constraint)
+			t.Equal(e.sqlState, "23502")
+		}
+	}
+	match emb.Exec("INSERT INTO parents VALUES (2, 'P1')") {
+		.Ok(_) => t.Fail("UNIQUE violation must fail")
+		.Err(e) => {
+			t.Assert(e.kind == .Constraint)
+			t.Equal(e.sqlState, "23505")
+		}
+	}
+	match emb.Exec("INSERT INTO children VALUES (10, 999)") {
+		.Ok(_) => t.Fail("missing FK parent must fail")
+		.Err(e) => {
+			t.Assert(e.kind == .Constraint)
+			t.Equal(e.sqlState, "23503")
+		}
+	}
+	_ = t.AssertOk(emb.Exec("INSERT INTO children VALUES (10, 1)"))
+	match emb.Exec("DELETE FROM parents WHERE id = 1") {
+		.Ok(_) => t.Fail("ON DELETE RESTRICT must reject parent deletion")
+		.Err(e) => {
+			t.Assert(e.kind == .Constraint)
+			t.Equal(e.sqlState, "23503")
+		}
+	}
+
+	// 4. Engine stays healthy for subsequent valid DML after rejections.
+	_ = t.AssertOk(emb.Exec("INSERT INTO parents VALUES (2, 'P2')"))
+	t.Equal(QuerySingleInt(t, emb, "SELECT COUNT(*) FROM parents", []), 2)
+}
+
+@Test
+pub fun TestSGradeConcurrentEmbeddedReaderWriterConsistency(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let dbPath = dir + "/s_grade_concurrent_emb.lindb"
+
+	let emb = t.AssertOk(Embedded.Open(EmbeddedOptions.File(dbPath).WithCheckpointOnClose(true)))
+	_ = t.AssertOk(emb.ExecScript("CREATE TABLE wallets (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, bal BIGINT NOT NULL);" + "CREATE INDEX idx_wal_grp ON wallets (grp);"))
+
+	let writers: I64 = 4
+	let opsPerWriter: I64 = 25
+	var initW: I64 = 0
+	for initW < writers {
+		let aId = initW * 2 + 1
+		let bId = initW * 2 + 2
+		_ = t.AssertOk(emb.ExecParams("INSERT INTO wallets VALUES ($1, $2, 500)", [.Int(aId), .Int(initW)]))
+		_ = t.AssertOk(emb.ExecParams("INSERT INTO wallets VALUES ($1, $2, 500)", [.Int(bId), .Int(initW)]))
+		initW += 1
+	}
+
+	let writersDone = box atomic.I64.New(0)
+	let errors = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+
+	// 4 writers run invariant-preserving paired transfers + periodic intentional rollbacks + checkpoints.
+	var w: I64 = 0
+	for w < writers {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			defer {
+				_ = (*writersDone).FetchAdd(1)
+				wg.Done()
+			}
+			let aId = wid * 2 + 1
+			let bId = wid * 2 + 2
+			var i: I64 = 0
+			for i < opsPerWriter {
+				let step = i % 7 + 1
+				let res: I64 ! DbError = emb.WithTx { tx =>
+					_ = try tx.ExecParams("UPDATE wallets SET bal = bal - $1 WHERE id = $2", [.Int(step), .Int(aId)])
+					_ = try tx.ExecParams("UPDATE wallets SET bal = bal + $1 WHERE id = $2", [.Int(step), .Int(bId)])
+					if i % 5 == 0 {
+						return .Err(DbError.New(.Constraint, "intentional rollback probe"))
+					}
+					.Ok(1)
+				}
+				if i % 5 == 0 {
+					if !res.IsErr() {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				} else if res.IsErr() {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				if wid == 0 && i > 0 && i % 10 == 0 {
+					if emb.Checkpoint().IsErr() {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				i += 1
+			}
+		}
+		w += 1
+	}
+
+	// 2 concurrent readers continuously verify every group's pair balance sum == 1000 (zero torn/dirty reads).
+	var r: I64 = 0
+	for r < 2 {
+		wg.Add(1)
+		_ = spawn {
+			defer wg.Done()
+			let sumStmt = match emb.Prepare("SELECT SUM(bal) FROM wallets WHERE grp = $1") {
+				.Ok(ps) => ps
+				.Err(_) => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+			for (*writersDone).Load() < writers {
+				var g: I64 = 0
+				for g < writers {
+					match sumStmt.QueryOne([.Int(g)]) {
+						.Ok(.Some(row)) => {
+							if row[0].AsInt() ?? -1 != 1000 {
+								_ = (*errors).FetchAdd(1)
+								return
+							}
+						}
+						_ => {
+							_ = (*errors).FetchAdd(1)
+							return
+						}
+					}
+					g += 1
+				}
+				time.SleepMillis(1)
+			}
+		}
+		r += 1
+	}
+
+	wg.Wait()
+	t.Equal((*errors).Load(), 0, "zero invariant or concurrency errors during embedded soak")
+	t.Assert(emb.Close().IsOk())
+
+	// Reopen from disk and verify total balance conservation and exact per-wallet persisted values.
+	let emb2 = t.AssertOk(Embedded.OpenFile(dbPath))
+	defer {
+		_ = emb2.Close()
+	}
+	t.Equal(QuerySingleInt(t, emb2, "SELECT SUM(bal) FROM wallets", []), writers * 1000)
+
+	var expectedDelta: I64 = 0
+	var k: I64 = 0
+	for k < opsPerWriter {
+		if k % 5 != 0 {
+			expectedDelta += k % 7 + 1
+		}
+		k += 1
+	}
+	var vw: I64 = 0
+	for vw < writers {
+		t.Equal(
+			QuerySingleInt(t, emb2, "SELECT bal FROM wallets WHERE id = $1", [.Int(vw * 2 + 1)]),
+			500 - expectedDelta,
+		)
+		t.Equal(
+			QuerySingleInt(t, emb2, "SELECT bal FROM wallets WHERE id = $1", [.Int(vw * 2 + 2)]),
+			500 + expectedDelta,
+		)
+		vw += 1
+	}
+}

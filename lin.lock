@@ -33,18 +33,18 @@ registry = "https://linlang-dev.github.io/packages"
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:^0.2.3"
-rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
+rev = "a16e4eafc3059c1f6141ad88fc5a2943bedf5ca9"
 pkg = "lin-community/smart-socket"
-version = "0.2.9"
+version = "0.2.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "storage_eng"
 git = "https://github.com/lin-community/storage.git"
 requested = "version:>=0.1.2"
-rev = "99175993e5eea20741b9dc69eb7b914f54208dc8"
+rev = "d04a23d217a3cc7f311075b00f4513e7e183ae2c"
 pkg = "lin-community/storage"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

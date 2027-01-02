@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # lindb
 
-**Pure-Lin embeddable single-file relational database (`lindb.Embedded` + `lindb.Database`) and standalone PostgreSQL Wire Protocol v3.0 server (`v0.4.0`) — powered by `smart-socket` unified PG-Wire v3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled response buffers) with native TLS 1.3 (+ optional mTLS) `SSLRequest` upgrade, 4KB Slotted-Page B+Tree with composite leftmost-prefix indexes, `ALTER TABLE`, Foreign Keys (`RESTRICT`/`CASCADE`/`SET NULL`), `IN`/scalar subqueries, CRC32C WAL crash recovery & chaos-verified durability, MVCC Snapshot Isolation, `SCRAM-SHA-256`, and Prometheus/OpenTelemetry observability.**
+**Pure-Lin embeddable single-file relational database (`lindb.Embedded` + `lindb.Database`) and standalone PostgreSQL Wire Protocol v3.0 server (`v0.4.1`) — powered by `smart-socket` unified PG-Wire v3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled response buffers) with native TLS 1.3 (+ optional mTLS) `SSLRequest` upgrade, 4KB Slotted-Page B+Tree with composite leftmost-prefix indexes, `ALTER TABLE`, Foreign Keys (`RESTRICT`/`CASCADE`/`SET NULL`), `IN`/scalar subqueries, CRC32C WAL crash recovery & chaos-verified durability, MVCC Snapshot Isolation, `SCRAM-SHA-256`, and Prometheus/OpenTelemetry observability.**
 
 - **100% Pure Lin (Zero FFI)**: Zero `std.ffi`/`core.ffi`/`@Extern`/`@Link` dependencies; 2 audited `// SAFETY:` `core.mem` copy/zero sites in `src/storage/slotted_page.lin` verified clean under `--ubsan`; built on pure-Lin community crates (`storage`, `smart-socket`, `tls`, `otel`, `prometheus`).
 - **Dual Mode (Ergonomic `lindb.Embedded` Library + Single-Binary PG v3.0 Server)**: Embed `lindb.Embedded` (`Open`, `OpenMemory`, `OpenFile`, `Prepare`, `QueryOne`, `ExecScript`, `WithTx`) or `lindb.Database` directly in-process, or launch the standalone `lindb` binary.
@@ -13,7 +13,7 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lindb = { pkg = "lin-community/lindb", version = "^0.4.0" }
+lindb = { pkg = "lin-community/lindb", version = "^0.4.1" }
 ```
 
 ## Embedded Quick Start (`lindb.Embedded`)
@@ -67,12 +67,13 @@ lin build cmd/lindb --opt speed --strip -o lindb
   --tls-require
 ```
 
-## Verified Quality & Benchmarks (`v0.4.0`)
+## Verified Quality & Benchmarks (`v0.4.1`)
 
 Measured on `aarch64-macos` (`lin 0.22.0`):
 
-- **Test & Sanitizer Matrix (`v0.4.0`)**: `30/30` passed across default, `--opt speed`, `--race`, and `--ubsan`; `check --deny-warnings --include-tests` + `cmd/lindb` `0` warnings; all `.lin` files `<= 600L`; `semver-check --rev 0.3.6` `0 breaking, 3 minor`.
-- **Microbenchmarks (`--opt speed --time 100ms --samples 3`)**: `BenchBtreePointLookup2k` **`1.5 us`** · `BenchSqlParameterizedSelect` **`3.1 us`** · `BenchWalCommitBatch` **`2.1 us`** (`184.9 MB/s`, `0 B`, `0 allocs`) · `BenchPgWireFrameParse` **`28.1 ns`** (`1.79 GB/s`, `0 B`, `0 allocs`).
+- **Test & Sanitizer Matrix (`v0.4.1`)**: `34/34` passed across default, `--opt speed`, `--race`, and `--ubsan` (including multi-statement transaction rollback, MVCC First-Committer-Wins conflict, truncated/corrupt-CRC WAL tail recovery, SQL/constraint boundary rejection, and concurrent `Embedded` reader/writer conservation tests); `check --deny-warnings --include-tests` `0` warnings; all `.lin` files `<= 600L`; `semver-check --rev 0.4.0` `0 breaking, 0 minor`.
+- **Microbenchmarks (`--opt speed --time 100ms --samples 3`)**: `BenchBtreePointLookup2k` **`1.4 us`** (`96 B`, `2 allocs`) · `BenchBtreeInsertBatch` **`67.4 us`** (`29.0 MB/s`) · `BenchSqlParameterizedSelect` **`3.1 us`** (`384 B`, `8 allocs`) · `BenchWalCommitBatch` **`2.1 us`** (`183.7 MB/s`, `0 B`, `0 allocs`) · `BenchPgWireFrameParse` **`30.4 ns`** (`1.65 GB/s`, `0 B`, `0 allocs`).
+- **Concurrent Stress & Fault-Injection Soak (`63.0s`, `aarch64-macos`, `--opt speed`)**: `10` concurrent workers (`6` writers + `4` readers) over file-backed `lindb.Embedded` + WAL executed **`37,960` ops** (`602 ops/s`, `p50 2.88 ms`, `p95 99.60 ms`, `p99 242.00 ms`, peak RSS **`61.62 MiB`**) across `12` crash/reopen fault-injection rounds (`12/12` torn WAL tails recovered cleanly, `12/12` bit-flipped CRC32C frames rejected fail-closed, `12/12` clean WAL restores verified, **`0` errors/panics/leaks**). *Note: 24-hour `x86_64-linux` soak was not run.*
 
 ## Security & Scope Boundaries
 
