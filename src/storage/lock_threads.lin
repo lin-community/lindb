@@ -1,25 +1,55 @@
-//! Coroutine-safe `DbLock` implementation for threaded targets.
+//! Coroutine-safe fair `DbLock` backed by native `Mutex` for threaded targets (zero channel pseudo-lock).
 
 @file:When(BuildTarget.HAS_THREADS)
 
+struct DbLockState {
+	locked: Bool
+	waiters: List[Channel[Unit]]
+	head: I64
+}
+
 pub struct DbLock {
-	internal ch: Channel[Bool]
+	internal mu: Mutex[DbLockState]
 }
 
 def DbLock {
 	pub fun New() -> DbLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		DbLock{ ch: ch }
+		DbLock{
+			mu: Mutex[DbLockState].New(DbLockState{ locked: false; waiters: []; head: 0 })
+		}
 	}
 
 	pub fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
+		let waitCh: ?Channel[Unit] = self.mu.With { st =>
+			if !(*st).locked {
+				(*st).locked = true
+				return .None
+			}
+			let ch: Channel[Unit] = Channel[Unit].New(1)
+			(*st).waiters.Push(ch)
+			.Some(ch)
+		}
+		if let .Some(ch) = waitCh {
+			_ = <-ch
+		}
 	}
 
 	pub fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
+		let nextWaiter: ?Channel[Unit] = self.mu.With { st =>
+			if (*st).head < (*st).waiters.Len() {
+				let ch = (*st).waiters[(*st).head]
+				(*st).head += 1
+				if (*st).head == (*st).waiters.Len() {
+					(*st).waiters = []
+					(*st).head = 0
+				}
+				return .Some(ch)
+			}
+			(*st).locked = false
+			.None
+		}
+		if let .Some(ch) = nextWaiter {
+			_ = ch.TrySend(.())
+		}
 	}
 }

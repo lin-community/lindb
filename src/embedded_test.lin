@@ -1,0 +1,135 @@
+//! Tests for `lindb.Embedded` zero-FFI embedded database API, `PreparedStmt`, `ExecScript`,
+//! `WithTx` automatic commit/rollback, file persistence, and Mutex-backed `DbLock` concurrency.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.os
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestEmbeddedMemoryPreparedScriptAndWithTx(t: ^testing.Test) {
+	let emb = match Embedded.OpenMemory() {
+		.Ok(e) => e
+		.Err(e) => panic ("Embedded.OpenMemory failed: " + e.ToString())
+	}
+
+	let stmtCount = match emb.ExecScript("CREATE TABLE accounts (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, balance BIGINT NOT NULL);" +
+		"INSERT INTO accounts VALUES (1, 'alice', 500);" +
+		"INSERT INTO accounts VALUES (2, 'bob', 300);") {
+		.Ok(n) => n
+		.Err(e) => panic ("ExecScript failed: " + e.ToString())
+	}
+	t.Equal(stmtCount, 3)
+
+	// Prepared statement reuse + Describe + QueryOne.
+	let ps = match emb.Prepare("SELECT owner, balance FROM accounts WHERE id = $1") {
+		.Ok(p) => p
+		.Err(e) => panic ("Prepare failed: " + e.ToString())
+	}
+	let cols = match ps.Describe() {
+		.Ok(c) => c
+		.Err(e) => panic ("Describe failed: " + e.ToString())
+	}
+	t.Equal(cols.Len(), 2)
+	t.Equal(cols[0].name, "owner")
+
+	match ps.QueryOne([.Int(1)]) {
+		.Ok(.Some(row)) => {
+			t.Equal(row[0].AsText() ?? "", "alice")
+			t.Equal(row[1].AsInt() ?? -1, 500)
+		}
+		_ => panic "expected alice row from PreparedStmt.QueryOne"
+	}
+	match ps.QueryOne([.Int(999)]) {
+		.Ok(.None) => {}
+		_ => panic "expected None for missing row"
+	}
+
+	// WithTx automatic commit on Ok.
+	let txCommitRes: I64 ! DbError = emb.WithTx { tx =>
+		_ = try tx.ExecParams("UPDATE accounts SET balance = balance - $1 WHERE id = 1", [.Int(100)])
+		_ = try tx.ExecParams("UPDATE accounts SET balance = balance + $1 WHERE id = 2", [.Int(100)])
+		let r = try ps.ExecInTx(tx, [.Int(2)])
+		.Ok(r.rows[0][1].AsInt() ?? -1)
+	}
+	let newBal = match txCommitRes {
+		.Ok(v) => v
+		.Err(e) => panic ("WithTx commit failed: " + e.ToString())
+	}
+	t.Equal(newBal, 400)
+
+	// WithTx automatic rollback on Err.
+	let failRes: I64 ! DbError = emb.WithTx { tx =>
+		_ = try tx.ExecParams("UPDATE accounts SET balance = 0 WHERE id = 1", [.Int(0)])
+		.Err(DbError.New(.Constraint, "simulated business error"))
+	}
+	t.Assert(failRes.IsErr())
+	match emb.QueryOne("SELECT balance FROM accounts WHERE id = $1", [.Int(1)]) {
+		.Ok(.Some(row)) => t.Equal(row[0].AsInt() ?? -1, 400)
+		_ => panic "expected alice balance rolled back to 400"
+	}
+
+	match emb.Close() {
+		.Ok(_) => {}
+		.Err(e) => panic ("Close failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestEmbeddedFilePersistenceAndConcurrentMutexLock(t: ^testing.Test) {
+	let basePath = os.TempDir() + "/lindb_embedded_test_" + time.NowNanos().ToString() + ".lindb"
+	defer {
+		_ = fs.Remove(basePath)
+		_ = fs.Remove(basePath + ".wal")
+	}
+
+	let opts = EmbeddedOptions.File(basePath).WithCheckpointOnClose(true)
+	let emb = match Embedded.Open(opts) {
+		.Ok(e) => e
+		.Err(e) => panic ("Embedded.Open file failed: " + e.ToString())
+	}
+	_ = match emb.Exec("CREATE TABLE kv (k BIGINT PRIMARY KEY, v TEXT NOT NULL)") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+
+	// Concurrent writes across 4 goroutines exercising Mutex-backed DbLock under --race.
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < 4 {
+		let workerId = w
+		wg.Add(1)
+		_ = spawn {
+			defer wg.Done()
+			var j: I64 = 0
+			for j < 10 {
+				let k = workerId * 100 + j
+				_ = emb.ExecParams("INSERT INTO kv VALUES ($1, $2)", [.Int(k), .Text("v-" + k.ToString())])
+				j += 1
+			}
+		}
+		w += 1
+	}
+	wg.Wait()
+
+	match emb.Close() {
+		.Ok(_) => {}
+		.Err(e) => panic ("Close file DB failed: " + e.ToString())
+	}
+
+	// Reopen and verify all 40 persisted rows survived checkpoint + close.
+	let emb2 = match Embedded.OpenFile(basePath) {
+		.Ok(e) => e
+		.Err(e) => panic ("Reopen Embedded.OpenFile failed: " + e.ToString())
+	}
+	defer {
+		_ = emb2.Close()
+	}
+	match emb2.QueryOne("SELECT COUNT(*) FROM kv", []) {
+		.Ok(.Some(row)) => t.Equal(row[0].AsInt() ?? -1, 40)
+		_ => panic "expected 40 persisted rows after reopen"
+	}
+}

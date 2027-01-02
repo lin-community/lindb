@@ -309,12 +309,23 @@ fun ReadInternalCell(page: Slice[U8], slotIdx: I64, slotCount: I64) -> InternalC
 }
 
 fun BinarySearchLeaf(page: Slice[U8], slotCount: I64, key: Slice[U8]) -> struct(I64, Bool) ! DbError {
+	let minCellOff = PAGE_HEADER_SIZE + slotCount * SLOT_SIZE
 	var lo: I64 = 0
 	var hi: I64 = slotCount
 	for lo < hi {
 		let mid = lo + (hi - lo) / 2
-		let midKey = try ReadLeafKeySlice(page, mid, slotCount)
-		let cmp = storage_eng.CompareBytes(midKey, key)
+		let slotOff = PAGE_HEADER_SIZE + mid * SLOT_SIZE
+		let off = ReadU16LEFast(page, slotOff)
+		let len = ReadU16LEFast(page, slotOff + 2)
+		if off < minCellOff || len < 4 || DB_PAGE_SIZE - off < len {
+			return .Err(DbError.New(.Corruption, "corrupt leaf slot bounds"))
+		}
+		let kLen = ReadU16LEFast(page, off)
+		let vLen = ReadU16LEFast(page, off + 2)
+		if len - 4 < kLen || len - 4 - kLen < vLen {
+			return .Err(DbError.New(.Corruption, "leaf cell key/value length overflow"))
+		}
+		let cmp = storage_eng.CompareBytes(page[off + 4..off + 4 + kLen], key)
 		if cmp == 0 {
 			return .Ok(.(mid, true))
 		} else if cmp < 0 {
@@ -327,12 +338,22 @@ fun BinarySearchLeaf(page: Slice[U8], slotCount: I64, key: Slice[U8]) -> struct(
 }
 
 fun BinarySearchInternalChild(page: Slice[U8], slotCount: I64, key: Slice[U8]) -> I64 ! DbError {
+	let minCellOff = PAGE_HEADER_SIZE + slotCount * SLOT_SIZE
 	var lo: I64 = 0
 	var hi: I64 = slotCount
 	for lo < hi {
 		let mid = lo + (hi - lo) / 2
-		let sep = try ReadInternalKeySlice(page, mid, slotCount)
-		let cmp = storage_eng.CompareBytes(key, sep)
+		let slotOff = PAGE_HEADER_SIZE + mid * SLOT_SIZE
+		let off = ReadU16LEFast(page, slotOff)
+		let len = ReadU16LEFast(page, slotOff + 2)
+		if off < minCellOff || len < 10 || DB_PAGE_SIZE - off < len {
+			return .Err(DbError.New(.Corruption, "truncated internal cell header"))
+		}
+		let kLen = ReadU16LEFast(page, off + 8)
+		if len - 10 < kLen {
+			return .Err(DbError.New(.Corruption, "internal cell key length overflow"))
+		}
+		let cmp = storage_eng.CompareBytes(key, page[off + 10..off + 10 + kLen])
 		if cmp < 0 {
 			hi = mid
 		} else {

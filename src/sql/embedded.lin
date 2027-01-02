@@ -1,0 +1,231 @@
+//! High-level zero-FFI embedded database facade (`Embedded`, `EmbeddedOptions`, `PreparedStmt`).
+//!
+//! Provides an ergonomic SQLite-style in-process API over `Database` with pre-parsed
+//! `PreparedStmt` caching, multi-statement `ExecScript`, single-row `QueryOne`, and
+//! automatic commit/rollback `WithTx` closures without touching the PG Wire layer.
+
+import lindb.storage
+
+/// Configuration options for opening an in-process `lindb.Embedded` instance.
+pub struct EmbeddedOptions {
+	pub path: String
+	pub checkpointOnClose: Bool
+	pub traceparent: String
+}
+
+def EmbeddedOptions {
+	/// Options for an ephemeral in-memory database (`:memory:`).
+	pub fun Memory() -> EmbeddedOptions {
+		EmbeddedOptions{ path: ":memory:"; checkpointOnClose: false; traceparent: "" }
+	}
+
+	/// Options for a durable single-file database at `path` with CRC32C WAL (`<path>.wal`).
+	pub fun File(path: String) -> EmbeddedOptions {
+		EmbeddedOptions{ path: path; checkpointOnClose: true; traceparent: "" }
+	}
+
+	/// Controls whether `Embedded.Close` runs a WAL checkpoint before closing.
+	pub fun WithCheckpointOnClose(self, enabled: Bool) -> EmbeddedOptions {
+		EmbeddedOptions{
+			path: self.path
+			checkpointOnClose: enabled
+			traceparent: self.traceparent
+		}
+	}
+
+	/// Sets a default W3C `traceparent` propagated into Prometheus/OTel query telemetry.
+	pub fun WithTraceparent(self, traceparent: String) -> EmbeddedOptions {
+		EmbeddedOptions{
+			path: self.path
+			checkpointOnClose: self.checkpointOnClose
+			traceparent: traceparent
+		}
+	}
+}
+
+/// Pre-parsed SQL statement bound to an `Embedded` database for repeated zero-reparse execution.
+pub struct PreparedStmt {
+	internal db: Database
+	internal stmt: Stmt
+	internal sql: String
+	internal traceparent: String
+}
+
+def PreparedStmt {
+	/// Returns the original SQL text compiled into this statement.
+	pub fun Sql(self) -> String {
+		self.sql
+	}
+
+	/// Describes the output columns of this prepared statement without executing it.
+	pub fun Describe(self) -> List[storage.ResultColumn] ! storage.DbError {
+		self.db.DescribeParsed(self.stmt)
+	}
+
+	/// Executes the prepared statement with positional parameters `$1..$N`.
+	pub fun Exec(self, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		self.db.ExecParsedWithTrace(self.stmt, params, 0, self.traceparent)
+	}
+
+	/// Executes the prepared query with positional parameters `$1..$N`.
+	pub fun Query(self, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		self.db.ExecParsedWithTrace(self.stmt, params, 0, self.traceparent)
+	}
+
+	/// Executes the prepared query and returns the first row, or `.None` if empty.
+	pub fun QueryOne(self, params: List[storage.SqlValue]) -> ?List[storage.SqlValue] ! storage.DbError {
+		let res = try self.Query(params)
+		if res.rows.Len() == 0 {
+			return .Ok(.None)
+		}
+		.Ok(.Some(res.rows[0]))
+	}
+
+	/// Executes the prepared statement inside an explicit `TxHandle`.
+	pub fun ExecInTx(self, tx: TxHandle, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		self.db.ExecParsedWithTrace(self.stmt, params, tx.TxId(), self.traceparent)
+	}
+}
+
+/// Ergonomic zero-FFI embeddable database handle (`:memory:` or single-file + CRC32C WAL).
+pub struct Embedded {
+	internal db: Database
+	internal opts: EmbeddedOptions
+}
+
+def Embedded {
+	/// Opens an ephemeral in-memory `Embedded` database.
+	pub fun OpenMemory() -> Embedded ! storage.DbError {
+		Embedded.OpenMemoryWith(EmbeddedOptions.Memory())
+	}
+
+	/// Opens an in-memory `Embedded` database with custom telemetry/close options.
+	pub fun OpenMemoryWith(opts: EmbeddedOptions) -> Embedded ! storage.DbError {
+		let db = try Database.OpenMemory()
+		.Ok(Embedded{ db: db; opts: opts })
+	}
+
+	/// Opens (or creates) a durable single-file `Embedded` database at `path` with automatic WAL recovery.
+	@When(BuildTarget.HAS_FS)
+	pub fun OpenFile(path: String) -> Embedded ! storage.DbError {
+		Embedded.Open(EmbeddedOptions.File(path))
+	}
+
+	/// Opens an `Embedded` database according to `opts` (`""` / `":memory:"` -> memory, else file).
+	@When(BuildTarget.HAS_FS)
+	pub fun Open(opts: EmbeddedOptions) -> Embedded ! storage.DbError {
+		let db = if opts.path.Len() == 0 || opts.path == ":memory:" {
+			try Database.OpenMemory()
+		} else {
+			try Database.OpenFile(opts.path)
+		}
+		.Ok(Embedded{ db: db; opts: opts })
+	}
+
+	/// Returns the underlying `Database` handle for low-level or wire-protocol interop.
+	pub fun Database(self) -> Database {
+		self.db
+	}
+
+	/// Returns the effective `EmbeddedOptions` used to open this instance.
+	pub fun Options(self) -> EmbeddedOptions {
+		self.opts
+	}
+
+	/// Parses `sql` once and returns a reusable `PreparedStmt`.
+	pub fun Prepare(self, sql: String) -> PreparedStmt ! storage.DbError {
+		let stmt = try ParseSql(sql)
+		.Ok(PreparedStmt{
+			db: self.db
+			stmt: stmt
+			sql: sql
+			traceparent: self.opts.traceparent
+		})
+	}
+
+	/// Executes a single SQL statement without parameters.
+	pub fun Exec(self, sql: String) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, [])
+	}
+
+	/// Executes a single SQL statement with positional parameters `$1..$N`.
+	pub fun ExecParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		let stmt = try ParseSql(sql)
+		self.db.ExecParsedWithTrace(stmt, params, 0, self.opts.traceparent)
+	}
+
+	/// Executes a read query without parameters.
+	pub fun Query(self, sql: String) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, [])
+	}
+
+	/// Executes a parameterized read query (`$1..$N`).
+	pub fun QueryParams(self, sql: String, params: List[storage.SqlValue]) -> QueryResult ! storage.DbError {
+		self.ExecParams(sql, params)
+	}
+
+	/// Executes a query and returns the first row, or `.None` if no rows matched.
+	pub fun QueryOne(self, sql: String, params: List[storage.SqlValue]) -> ?List[storage.SqlValue] ! storage.DbError {
+		let res = try self.ExecParams(sql, params)
+		if res.rows.Len() == 0 {
+			return .Ok(.None)
+		}
+		.Ok(.Some(res.rows[0]))
+	}
+
+	/// Splits and executes a multi-statement SQL script sequentially, returning statements executed.
+	pub fun ExecScript(self, script: String) -> I64 ! storage.DbError {
+		let parts = SplitSqlStatements(script)
+		var executed: I64 = 0
+		var i: I64 = 0
+		for i < parts.Len() {
+			_ = try self.Exec(parts[i])
+			executed += 1
+			i += 1
+		}
+		.Ok(executed)
+	}
+
+	/// Begins an explicit MVCC snapshot-isolated transaction.
+	pub fun BeginTx(self) -> TxHandle ! storage.DbError {
+		self.db.BeginTx()
+	}
+
+	/// Runs `f(tx)` inside an MVCC transaction, committing automatically on `.Ok` and rolling back on `.Err`.
+	pub fun WithTx[T](self, f: (TxHandle) -> T ! storage.DbError) -> T ! storage.DbError {
+		let tx = try self.db.BeginTx()
+		match f(tx) {
+			.Ok(val) => {
+				try tx.Commit()
+				.Ok(val)
+			}
+			.Err(e) => {
+				tx.Rollback()
+				.Err(e)
+			}
+		}
+	}
+
+	/// Flushes dirty 4KB pages + catalog to disk and truncates the WAL cleanly.
+	pub fun Checkpoint(self) -> Unit ! storage.DbError {
+		self.db.Checkpoint()
+	}
+
+	/// Returns crash-recovery telemetry `(recoveredWalRecords, hadTruncatedTail)`.
+	pub fun RecoveryStats(self) -> struct(I64, Bool) {
+		self.db.RecoveryStats()
+	}
+
+	/// Renders Prometheus text exposition metrics for observability.
+	pub fun RenderMetrics(self) -> String {
+		self.db.RenderMetrics()
+	}
+
+	/// Closes the database cleanly (running a WAL checkpoint first when `checkpointOnClose` is set).
+	pub fun Close(self) -> Unit ! storage.DbError {
+		if self.opts.checkpointOnClose {
+			try self.db.Checkpoint()
+		}
+		self.db.Close()
+	}
+}

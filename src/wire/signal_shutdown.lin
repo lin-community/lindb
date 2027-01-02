@@ -8,8 +8,8 @@ import std.os
 /// Guard managing a background OS signal watcher goroutine (`SIGINT` / `SIGTERM`).
 pub struct SignalShutdownGuard {
 	active: Bool
-	doneCh: Channel[Bool]
-	exitedCh: Channel[Bool]
+	doneCh: Channel[Unit]
+	exitedCh: Channel[Unit]
 	closed: ^atomic.Bool
 }
 
@@ -25,7 +25,7 @@ def SignalShutdownGuard {
 			return
 		}
 		if (*self.closed).CompareExchange(false, true) {
-			_ = self.doneCh.TrySend(true)
+			_ = self.doneCh.TrySend(.())
 			_ = <-self.exitedCh
 		}
 	}
@@ -36,8 +36,8 @@ def SignalShutdownGuard {
 /// Invokes `onShutdown(sig.ToString())` once when a signal arrives, or restores default
 /// OS signal handling cleanly when `guard.Close()` is called.
 pub fun StartSignalShutdownLoop(sub0: os.SignalSubscription, onShutdown: (String) -> Unit) -> SignalShutdownGuard {
-	let doneCh = Channel[Bool].New(1)
-	let exitedCh = Channel[Bool].New(1)
+	let doneCh: Channel[Unit] = Channel[Unit].New(1)
+	let exitedCh: Channel[Unit] = Channel[Unit].New(1)
 	let closed = box atomic.Bool.New(false)
 	_ = spawn {
 		var sub = sub0
@@ -52,7 +52,7 @@ pub fun StartSignalShutdownLoop(sub0: os.SignalSubscription, onShutdown: (String
 				sub.Close()
 			}
 		}
-		_ = exitedCh.TrySend(true)
+		_ = exitedCh.TrySend(.())
 	}
 	SignalShutdownGuard{
 		active: true
@@ -70,8 +70,8 @@ pub fun InstallSignalShutdown(onShutdown: (String) -> Unit) -> SignalShutdownGua
 		.Ok(sub) => StartSignalShutdownLoop(sub, onShutdown)
 		.Err(_) => SignalShutdownGuard{
 			active: false
-			doneCh: Channel[Bool].New(1)
-			exitedCh: Channel[Bool].New(1)
+			doneCh: Channel[Unit].New(1)
+			exitedCh: Channel[Unit].New(1)
 			closed: box atomic.Bool.New(true)
 		}
 	}

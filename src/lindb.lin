@@ -110,6 +110,8 @@ pub import lindb.sql {
 	BinaryOp
 	ClassifyStmtOp
 	Database
+	Embedded
+	EmbeddedOptions
 	Expr
 	JoinClause
 	JoinKind
@@ -119,6 +121,7 @@ pub import lindb.sql {
 	MAX_SUBQUERY_DEPTH
 	OrderByItem
 	ParseSql
+	PreparedStmt
 	QueryResult
 	SelectItem
 	SelectStmt
