@@ -1,0 +1,47 @@
+# LinDB (lin-community/lindb) — v0.4.1
+
+> Pure-Lin embeddable single-file relational database (`lindb.Embedded` + `lindb.Database`) and standalone PostgreSQL Wire Protocol v3.0 server for the Lin Programming Language (`>=0.22.0`).
+
+- Website (EN): https://lin-community.github.io/lindb/
+- Website (ZH): https://lin-community.github.io/lindb/zh/
+- Comparison Guide: https://lin-community.github.io/lindb/vs/sqlite-duckdb-pg/
+- Embedded & Wire Guide: https://lin-community.github.io/lindb/guides/embedded-and-wire/
+- Repository: https://github.com/lin-community/lindb
+- License: Apache-2.0
+- Pure Lin Boundary: 0 FFI (`std.ffi`/`core.ffi`/`@Extern`/`@Link`), 2 `// SAFETY:`-audited `core.mem` sites in `src/storage/slotted_page.lin` verified under `--ubsan`.
+
+## Installation
+
+```toml
+[dependencies]
+lindb = { pkg = "lin-community/lindb", version = "^0.4.1" }
+```
+
+## Core Architecture (Acyclic DAG)
+
+- `cmd/lindb/main.lin` — Standalone PG Wire v3.0 CLI server binary
+- `src/lindb.lin` — Root public API facade (`Embedded`, `Database`, `PgServer`)
+- `src/storage/` — 4KB Slotted-Page B+Tree, composite leftmost-prefix indexes, CRC32C WAL crash recovery, MVCC Snapshot Isolation, native `Mutex`-backed `DbLock`
+- `src/sql/` — Lexer, AST, parser, expression evaluator, planner, `Embedded` (`Open`, `OpenMemory`, `OpenFile`, `Prepare`, `QueryOne`, `ExecScript`, `WithTx`), DDL (`ALTER TABLE`, Foreign Keys `RESTRICT`/`CASCADE`/`SET NULL`), DML, `IN`/scalar subqueries, `INNER`/`LEFT JOIN`, `GROUP BY`/`HAVING`
+- `src/wire/` — `smart-socket` unified PG-Wire v3.0 TCP/TLS 1.3 (`SSLRequest` + optional mTLS), `SCRAM-SHA-256` (`ConstantTimeEq` + `Zeroize`), bounded memory & backpressure caps
+- `src/telemetry/observability.lin` — Prometheus metrics & OpenTelemetry W3C tracing
+
+## Verified Quality & Benchmarks (v0.4.1, aarch64-macos, Lin 0.22.0)
+
+- Test Matrix: 34/34 passed across default, `--opt speed`, `--race`, and `--ubsan`; `semver-check --rev 0.4.0`: 0 breaking, 0 minor; all `.lin` files `<= 600L`.
+- Microbenchmarks (`--opt speed --time 100ms --samples 3`):
+  - `BenchBtreePointLookup2k`: 1.4 us (96 B, 2 allocs)
+  - `BenchBtreeInsertBatch`: 67.4 us (29.0 MB/s)
+  - `BenchSqlParameterizedSelect`: 3.1 us (384 B, 8 allocs)
+  - `BenchWalCommitBatch`: 2.1 us (183.7 MB/s, 0 B, 0 allocs)
+  - `BenchPgWireFrameParse`: 30.4 ns (1.65 GB/s, 0 B, 0 allocs)
+- Timed Concurrent Stress & Fault-Injection (63.0s, aarch64-macos, `--opt speed`):
+  - 10 workers (6 writers + 4 readers) over file-backed `lindb.Embedded` + WAL: 37,960 ops (602 ops/s, p50 2.88 ms, p95 99.60 ms, p99 242.00 ms, peak RSS 61.62 MiB).
+  - 12 crash/reopen fault-injection rounds: 12/12 torn WAL tails recovered cleanly, 12/12 bit-flipped CRC32C frames rejected fail-closed, 12/12 clean WAL restores verified, 0 errors/panics/leaks.
+  - Honest scope note: 24-hour `x86_64-linux` soak was not run.
+
+## Security & Scope Boundaries
+
+- Fail-closed startup on invalid PEM, mismatched key, `requireClientAuth` without CA, or `--tls-require` without cert/key.
+- Hard DoS & integrity caps: `MAX_EXPR_DEPTH = 64`, `MAX_SUBQUERY_DEPTH = 8`, `MAX_FK_CASCADE_DEPTH = 16`, `MAX_SQL_BYTES = 1 MiB`, `MAX_PG_MSG_LEN = 16 MiB`, `MAX_PREPARED_STMTS = 256`, `MAX_PORTALS = 256`, 4KB slotted-page rows `<= 1900 B`.
+- Out of v0.4 scope: correlated subqueries, CTEs, window functions, `pg_catalog` introspection tables, separate HTTP `/metrics` listener.

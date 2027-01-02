@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 32" fill="none">
+  <defs>
+    <linearGradient id="lindb-g" x1="2" y1="2" x2="34" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="18" cy="7" rx="13" ry="4.5" fill="url(#lindb-g)" fill-opacity=".22" stroke="url(#lindb-g)" stroke-width="2.2"/>
+  <path d="M5 7v8c0 2.5 5.8 4.5 13 4.5s13-2 13-4.5V7" stroke="url(#lindb-g)" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M5 15v9c0 2.5 5.8 4.5 13 4.5s13-2 13-4.5v-9" stroke="url(#lindb-g)" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="18" cy="15" r="2.2" fill="#06b6d4"/>
+</svg>

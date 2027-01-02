@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LinDB 0.4.1 · Pure-Lin Embedded SQL &amp; PostgreSQL Wire Database for Lin Programming Language</title>
+  <meta name="description" content="LinDB 0.4.1 for the Lin Programming Language (Lin Lang): 100% pure-Lin (0 FFI) embeddable single-file SQL database (lindb.Embedded) and standalone PostgreSQL Wire v3.0 server with 4KB Slotted-Page B+Tree, CRC32C WAL crash recovery, MVCC Snapshot Isolation, native TLS 1.3 (+mTLS), and SCRAM-SHA-256.">
+  <link rel="canonical" href="https://lin-community.github.io/lindb/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lindb/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lindb/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lindb/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="LinDB · Lin Programming Language">
+  <meta property="og:title" content="LinDB 0.4.1 · Pure-Lin Embedded SQL &amp; PG Wire v3.0 Database">
+  <meta property="og:description" content="Zero-FFI embeddable SQL engine and PostgreSQL Wire v3.0 server for Lin Lang: 4KB Slotted-Page B+Tree, CRC32C WAL recovery, MVCC, TLS 1.3, 30.4 ns PG-Wire frame parse.">
+  <meta property="og:url" content="https://lin-community.github.io/lindb/">
+  <meta property="og:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="LinDB 0.4.1 · Pure-Lin Embedded SQL &amp; PG Wire v3.0 Database">
+  <meta name="twitter:description" content="Zero-FFI embeddable SQL engine and PostgreSQL Wire v3.0 server for the Lin Programming Language.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "LinDB",
+    "alternateName": "LinDB for Lin Programming Language",
+    "applicationCategory": "DatabaseApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.4.1",
+    "codeRepository": "https://github.com/lin-community/lindb",
+    "url": "https://lin-community.github.io/lindb/",
+    "description": "Pure-Lin embeddable single-file relational database (lindb.Embedded + Database) and PostgreSQL Wire v3.0 server with 4KB Slotted-Page B+Tree, CRC32C WAL recovery, MVCC, TLS 1.3, and SCRAM-SHA-256."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body id="top">
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <a class="skip" href="#builder">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="assets/logo.svg" width="30" height="27" alt="">
+        <span class="brand-word">LinDB</span>
+        <span class="brand-ver">v0.4.1</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#builder">Mode Builder</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/sqlite-duckdb-pg/">vs SQLite / DuckDB / PG</a>
+        <a href="guides/embedded-and-wire/">Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/lindb" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">Lin 0.22.0 · 100% Pure Lin · 0 FFI · Apache-2.0</span>
+          <h1>Embeddable SQL &amp; PostgreSQL Wire v3.0 in Pure Lin.</h1>
+          <p class="hero-lead">
+            LinDB 0.4.1 ships a single-file 4KB Slotted-Page B+Tree engine with CRC32C WAL crash recovery and MVCC Snapshot Isolation — usable in-process via <code>lindb.Embedded</code> or as a standalone TLS 1.3 / SCRAM-SHA-256 PG Wire server.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="guides/embedded-and-wire/">Embedded &amp; Wire Guide</a>
+            <a class="btn btn-secondary" href="vs/sqlite-duckdb-pg/">Compare vs SQLite / DuckDB / PG</a>
+          </div>
+          <div class="stat-strip">
+            <div class="stat"><strong>30.4 ns</strong><span>PG-Wire frame parse (1.65 GB/s, 0 B)</span></div>
+            <div class="stat"><strong>1.4 us</strong><span>B+Tree 2k point lookup (96 B)</span></div>
+            <div class="stat"><strong>2.1 us</strong><span>WAL commit batch (183.7 MB/s, 0 B)</span></div>
+            <div class="stat"><strong>34 / 34</strong><span>Tests: def / speed / race / ubsan</span></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml + embedded quick start</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <pre id="heroCode">[dependencies]
+lindb = { pkg = "lin-community/lindb", version = "^0.4.1" }
+
+// In-process embedded SQL with prepared params &amp; MVCC tx
+let db = try lindb.Embedded.OpenMemory()
+defer { _ = db.Close() }
+_ = try db.ExecScript(
+	"CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL);" +
+		"INSERT INTO users VALUES (1, 'alice');",
+)
+let stmt = try db.Prepare("SELECT name FROM users WHERE id = $1")
+if let .Some(row) = try stmt.QueryOne([.Int(1)]) {
+	Println(row[0].AsText() ?? "")
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="builder">
+      <div class="container">
+        <div class="section-head">
+          <h2>Interactive Mode &amp; Deployment Builder</h2>
+          <p>Switch between in-process <code>lindb.Embedded</code> and the standalone PostgreSQL Wire v3.0 server binary, toggle persistence and fail-closed TLS 1.3 / mTLS options, and inspect active DoS caps.</p>
+        </div>
+        <div class="builder-grid">
+          <div class="panel">
+            <div class="seg-row" role="group" aria-label="Deployment mode">
+              <button class="seg-btn" type="button" data-lindb-mode="embedded" aria-pressed="true">Embedded (lindb.Embedded)</button>
+              <button class="seg-btn" type="button" data-lindb-mode="server" aria-pressed="false">Standalone PG v3.0 Server</button>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <input type="checkbox" id="optFile" checked>
+                <div><strong>Single-file persistence (<code>./app.lindb</code>)</strong><span>4KB slotted-page B+Tree + CRC32C WAL crash recovery</span></div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optTx" checked>
+                <div><strong>MVCC Transaction (<code>db.WithTx</code>)</strong><span>Snapshot Isolation with First-Committer-Wins conflict detection</span></div>
+              </label>
+              <label class="toggle-item" hidden>
+                <input type="checkbox" id="optTls" checked>
+                <div><strong>Require native TLS 1.3 (<code>--tls-require</code>)</strong><span>Pure-Lin <code>SSLRequest</code> upgrade; fails closed if cert/key missing</span></div>
+              </label>
+              <label class="toggle-item" hidden>
+                <input type="checkbox" id="optMtls">
+                <div><strong>Mutual TLS (mTLS client certs)</strong><span>Requires CA bundle (<code>--tls-ca</code>); fails closed without CA</span></div>
+              </label>
+            </div>
+            <div class="cap-chips" id="builderCaps"></div>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span id="builderTitle">embedded_file.lin (lindb 0.4.1)</span>
+              <button class="copy-btn" type="button" data-copy-target="builderCode">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre id="builderCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2>Acyclic Pure-Lin Architecture</h2>
+          <p>Zero C libraries, zero FFI bindings. Every layer compiles cleanly under Lin <code>0.22.0</code> with all source files capped at <code>&lt;= 600L</code> and 2 audited <code>// SAFETY:</code> blocks verified under <code>--ubsan</code>.</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <span class="card-badge">src/storage/</span>
+            <h3>4KB Slotted-Page B+Tree &amp; WAL</h3>
+            <p>Single-file page backend with composite leftmost-prefix indexes, per-page and WAL CRC32C verification, MVCC Snapshot Isolation, and native <code>Mutex</code>-backed <code>DbLock</code>.</p>
+          </article>
+          <article class="card">
+            <span class="card-badge">src/sql/</span>
+            <h3>Relational SQL Engine &amp; Embedded API</h3>
+            <p>Lexer, AST, parser, expression evaluator, planner, <code>ALTER TABLE</code>, Foreign Keys (<code>RESTRICT</code>/<code>CASCADE</code>/<code>SET NULL</code>), non-correlated <code>IN</code>/scalar subqueries, <code>INNER</code>/<code>LEFT JOIN</code>, and <code>GROUP BY</code>/<code>HAVING</code>.</p>
+          </article>
+          <article class="card">
+            <span class="card-badge">src/wire/ + telemetry/</span>
+            <h3>PG Wire v3.0, TLS 1.3 &amp; Observability</h3>
+            <p>Built on <code>smart-socket</code> (<code>Protocol</code>, <code>SharedBytes</code>, pooled buffers) with <code>SSLRequest</code> TLS 1.3 (+mTLS), <code>SCRAM-SHA-256</code> (<code>ConstantTimeEq</code> + <code>Zeroize</code>), Prometheus metrics, and OTel W3C tracing.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>Verified Benchmarks &amp; Fault-Injection Soak (v0.4.1)</h2>
+          <p>All numbers below are directly measured on <code>aarch64-macos</code> with official <code>lin 0.22.0 --opt speed</code> from the LinDB <code>0.4.1</code> repository README.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark (<code>--opt speed --time 100ms --samples 3</code>)</th>
+                <th class="num">Median</th>
+                <th class="num">Throughput</th>
+                <th class="num">Allocations</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchPgWireFrameParse</code></td><td class="num">30.4 ns</td><td class="num">1.65 GB/s</td><td class="num">0 B / 0 allocs</td></tr>
+              <tr><td><code>BenchBtreePointLookup2k</code></td><td class="num">1.4 us</td><td class="num">—</td><td class="num">96 B / 2 allocs</td></tr>
+              <tr><td><code>BenchWalCommitBatch</code></td><td class="num">2.1 us</td><td class="num">183.7 MB/s</td><td class="num">0 B / 0 allocs</td></tr>
+              <tr><td><code>BenchSqlParameterizedSelect</code></td><td class="num">3.1 us</td><td class="num">—</td><td class="num">384 B / 8 allocs</td></tr>
+              <tr><td><code>BenchBtreeInsertBatch</code></td><td class="num">67.4 us</td><td class="num">29.0 MB/s</td><td class="num">batched</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>63.0s Concurrent Stress &amp; Crash-Recovery Soak (<code>aarch64-macos</code>, <code>--opt speed</code>):</strong>
+          10 concurrent workers (6 writers + 4 readers) over file-backed <code>lindb.Embedded</code> + WAL executed <strong>37,960 ops</strong> (602 ops/s, p50 2.88 ms, p95 99.60 ms, p99 242.00 ms, peak RSS <strong>61.62 MiB</strong>) across 12 crash/reopen fault-injection rounds: <strong>12/12</strong> torn WAL tails recovered cleanly, <strong>12/12</strong> bit-flipped CRC32C frames rejected fail-closed, <strong>12/12</strong> clean WAL restores verified, <strong>0</strong> errors/panics/leaks. <em>Honest disclosure: 24-hour <code>x86_64-linux</code> soak was not run.</em>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="boundaries">
+      <div class="container">
+        <div class="section-head">
+          <h2>Security Hardening &amp; Honest v0.4 Scope</h2>
+          <p>Explicit resource limits and transparent non-goals so teams know exactly where LinDB fits today.</p>
+        </div>
+        <div class="card-grid-2">
+          <div class="card">
+            <h3>Fail-Closed Security &amp; DoS Caps</h3>
+            <p>Invalid PEM, mismatched keys, <code>requireClientAuth</code> without CA, or <code>--tls-require</code> without cert/key fail closed at startup. Bounded caps: <code>MAX_EXPR_DEPTH=64</code>, <code>MAX_SUBQUERY_DEPTH=8</code>, <code>MAX_FK_CASCADE_DEPTH=16</code>, <code>MAX_SQL_BYTES=1 MiB</code>, <code>MAX_PG_MSG_LEN=16 MiB</code>, <code>MAX_PREPARED_STMTS=256</code>, <code>MAX_PORTALS=256</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Honest v0.4 Scope Boundaries</h3>
+            <p>Single-node embedded/OLTP engine supporting 4KB slotted-page rows (<code>&lt;= 1900 B</code>), composite indexes, <code>ALTER TABLE</code>, foreign keys, non-correlated <code>IN</code>/scalar subqueries, <code>INNER</code>/<code>LEFT JOIN</code>, and <code>GROUP BY</code>/<code>HAVING</code>. Correlated subqueries, CTEs, window functions, <code>pg_catalog</code> introspection tables, and a separate HTTP <code>/metrics</code> port remain out of v0.4 scope.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>LinDB v0.4.1</h4>
+          <p>Pure-Lin embedded SQL &amp; PostgreSQL Wire v3.0 database for the Lin Programming Language. Apache-2.0 licensed.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="guides/embedded-and-wire/">Embedded &amp; PG Wire Guide</a></li>
+            <li><a href="vs/sqlite-duckdb-pg/">vs SQLite / DuckDB / PG</a></li>
+            <li><a href="zh/">简体中文官网</a></li>
+            <li><a href="llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Storage &amp; Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/">Grove · Standard Extension Kit</a></li>
+            <li><a href="https://lin-community.github.io/arbor/">Arbor · Web &amp; API Platform</a></li>
+            <li><a href="https://lin-community.github.io/acorn/">Acorn · CLI &amp; Dev Kit</a></li>
+            <li><a href="https://lin-community.github.io/lin-redis/">Lin-Redis · RESP2/3 Server</a></li>
+            <li><a href="https://lin-community.github.io/lin-s3/">Lin-S3 · Object Storage</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Links</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/lindb">GitHub Repository</a></li>
+            <li><a href="https://github.com/linlang-dev/lin">Lin Programming Language</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin">awesome-lin Directory</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>LinDB 0.4.1 · Apache-2.0 · Zero external CDN</span>
+        <span>Built for Lin 0.22.0 GA</span>
+      </div>
+    </div>
+  </footer>
+  <script src="index.js" defer></script>
+</body>
+</html>

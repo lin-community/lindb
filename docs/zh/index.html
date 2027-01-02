@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LinDB 0.4.1 · Lin 编程语言（Lin Programming Language）纯 Lin 嵌入式 SQL 与 PostgreSQL v3.0 数据库</title>
+  <meta name="description" content="LinDB 0.4.1 面向 Lin Programming Language（Lin Lang）：100% 纯 Lin（零 FFI）可嵌入单文件关系型数据库（lindb.Embedded）与独立 PostgreSQL v3.0 线协议服务端，内置 4KB 槽页 B+Tree、CRC32C WAL 崩溃恢复、MVCC 快照隔离、原生 TLS 1.3（含 mTLS）与 SCRAM-SHA-256。">
+  <link rel="canonical" href="https://lin-community.github.io/lindb/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lindb/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lindb/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lindb/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="LinDB · Lin Programming Language">
+  <meta property="og:title" content="LinDB 0.4.1 · 纯 Lin 嵌入式 SQL 与 PostgreSQL v3.0 数据库">
+  <meta property="og:description" content="面向 Lin Lang 的零 FFI 单文件嵌入式 SQL 引擎与 PG Wire v3.0 服务端：4KB 槽页 B+Tree、CRC32C WAL、MVCC、TLS 1.3，PG 线协议帧解析 30.4 ns。">
+  <meta property="og:url" content="https://lin-community.github.io/lindb/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="LinDB 0.4.1 · 纯 Lin 嵌入式 SQL 与 PG v3.0 数据库">
+  <meta name="twitter:description" content="面向 Lin Programming Language 的零 FFI 单文件嵌入式 SQL 与 PostgreSQL v3.0 服务端。">
+  <meta name="twitter:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "LinDB",
+    "alternateName": "LinDB for Lin Programming Language",
+    "applicationCategory": "DatabaseApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.4.1",
+    "codeRepository": "https://github.com/lin-community/lindb",
+    "url": "https://lin-community.github.io/lindb/zh/",
+    "description": "纯 Lin 可嵌入单文件关系型数据库（lindb.Embedded + Database）与 PostgreSQL v3.0 服务端：4KB 槽页 B+Tree、CRC32C WAL 崩溃恢复、MVCC、原生 TLS 1.3 与 SCRAM-SHA-256。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body id="top">
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <a class="skip" href="#builder">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="../assets/logo.svg" width="30" height="27" alt="">
+        <span class="brand-word">LinDB</span>
+        <span class="brand-ver">v0.4.1</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#builder">部署生成器</a>
+        <a href="#architecture">无环架构</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/sqlite-duckdb-pg/">对比选型</a>
+        <a href="../guides/embedded-and-wire/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/lindb" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">Lin 0.22.0 · 100% 纯 Lin · 零 FFI · Apache-2.0</span>
+          <h1>纯 Lin 单文件嵌入式 SQL 与 PostgreSQL v3.0 数据库。</h1>
+          <p class="hero-lead">
+            LinDB 0.4.1 内置 4KB 槽页 B+Tree、CRC32C WAL 崩溃恢复与 MVCC 快照隔离：既可通过 <code>lindb.Embedded</code> 零 FFI 嵌入进程内，也可编译为原生支持 TLS 1.3（含双向 mTLS）与 <code>SCRAM-SHA-256</code> 的单二进制 PG v3.0 服务端。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="../guides/embedded-and-wire/">嵌入式与 PG 服务端指南</a>
+            <a class="btn btn-secondary" href="../vs/sqlite-duckdb-pg/">对比 SQLite / DuckDB / PG</a>
+          </div>
+          <div class="stat-strip">
+            <div class="stat"><strong>30.4 ns</strong><span>PG 线协议帧解析（1.65 GB/s，0 B）</span></div>
+            <div class="stat"><strong>1.4 us</strong><span>2K B+Tree 点查（96 B）</span></div>
+            <div class="stat"><strong>2.1 us</strong><span>WAL 批量提交（183.7 MB/s，0 B）</span></div>
+            <div class="stat"><strong>34 / 34</strong><span>全量测试（def/speed/race/ubsan）</span></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml + 嵌入式快速上手</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>复制</span>
+            </button>
+          </div>
+          <pre id="heroCode">[dependencies]
+lindb = { pkg = "lin-community/lindb", version = "^0.4.1" }
+
+// 进程内嵌入：预处理参数化查询与 MVCC 事务
+let db = try lindb.Embedded.OpenMemory()
+defer { _ = db.Close() }
+_ = try db.ExecScript(
+	"CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL);" +
+		"INSERT INTO users VALUES (1, 'alice');",
+)
+let stmt = try db.Prepare("SELECT name FROM users WHERE id = $1")
+if let .Some(row) = try stmt.QueryOne([.Int(1)]) {
+	Println(row[0].AsText() ?? "")
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="builder">
+      <div class="container">
+        <div class="section-head">
+          <h2>交互式运行模式与部署生成器</h2>
+          <p>在进程内 <code>lindb.Embedded</code> 与独立 PostgreSQL v3.0 服务端之间切换，勾选单文件持久化、MVCC 事务与 fail-closed TLS 1.3 / mTLS 选项，实时生成可运行代码与启动命令。</p>
+        </div>
+        <div class="builder-grid">
+          <div class="panel">
+            <div class="seg-row" role="group" aria-label="运行模式">
+              <button class="seg-btn" type="button" data-lindb-mode="embedded" aria-pressed="true">嵌入式（lindb.Embedded）</button>
+              <button class="seg-btn" type="button" data-lindb-mode="server" aria-pressed="false">独立 PG v3.0 服务端</button>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <input type="checkbox" id="optFile" checked>
+                <div><strong>单文件持久化（<code>./app.lindb</code>）</strong><span>4KB 槽页 B+Tree + CRC32C WAL 崩溃恢复</span></div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optTx" checked>
+                <div><strong>MVCC 事务（<code>db.WithTx</code>）</strong><span>快照隔离与 First-Committer-Wins 写写冲突检测</span></div>
+              </label>
+              <label class="toggle-item" hidden>
+                <input type="checkbox" id="optTls" checked>
+                <div><strong>强制原生 TLS 1.3（<code>--tls-require</code>）</strong><span>纯 Lin <code>SSLRequest</code> 升级，缺证书启动即 fail-closed</span></div>
+              </label>
+              <label class="toggle-item" hidden>
+                <input type="checkbox" id="optMtls">
+                <div><strong>双向 mTLS 客户端认证</strong><span>校验客户端证书（<code>--tls-ca</code>），缺 CA 即拒绝启动</span></div>
+              </label>
+            </div>
+            <div class="cap-chips" id="builderCaps"></div>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span id="builderTitle">embedded_file.lin (lindb 0.4.1)</span>
+              <button class="copy-btn" type="button" data-copy-target="builderCode">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre id="builderCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2>分层无环纯 Lin 架构</h2>
+          <p>零 C 库依赖、零 FFI 绑定。基于 Lin <code>0.22.0</code> 构建，全部源码文件严格控制 <code>&lt;= 600L</code>，2 处带 <code>// SAFETY:</code> 注释的 <code>core.mem</code> 操作均通过 <code>--ubsan</code> 校验。</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <span class="card-badge">src/storage/</span>
+            <h3>4KB 槽页 B+Tree 与 WAL</h3>
+            <p>单文件页存储后端，支持复合索引最左前缀加速、页与 WAL 双 CRC32C 校验、MVCC 快照隔离与原生 <code>Mutex</code> 驱动的 <code>DbLock</code>。</p>
+          </article>
+          <article class="card">
+            <span class="card-badge">src/sql/</span>
+            <h3>关系型 SQL 与嵌入式门面</h3>
+            <p>覆盖词法、AST、语法解析、表达式求值与执行计划，支持 <code>ALTER TABLE</code>、外键级联（<code>RESTRICT</code>/<code>CASCADE</code>/<code>SET NULL</code>）、非相关 <code>IN</code>/标量子查询、<code>INNER</code>/<code>LEFT JOIN</code> 与 <code>GROUP BY</code>/<code>HAVING</code>。</p>
+          </article>
+          <article class="card">
+            <span class="card-badge">src/wire/ + telemetry/</span>
+            <h3>PG Wire v3.0、TLS 1.3 与可观测性</h3>
+            <p>基于 <code>smart-socket</code>（<code>Protocol</code>、<code>SharedBytes</code>、池化缓冲区），原生支持 <code>SSLRequest</code> TLS 1.3（含 mTLS）、<code>SCRAM-SHA-256</code>（<code>ConstantTimeEq</code> + <code>Zeroize</code>）与 Prometheus/OTel 指标链路。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>实测基准与并发崩溃恢复压测（v0.4.1）</h2>
+          <p>全部指标均直接采自 <code>aarch64-macos</code> 官方 <code>lin 0.22.0 --opt speed</code> 实测数据（与仓库 <code>README.zh-CN.md</code> 完全一致）。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>微基准项（<code>--opt speed --time 100ms --samples 3</code>）</th>
+                <th class="num">中位数</th>
+                <th class="num">吞吐</th>
+                <th class="num">内存分配</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchPgWireFrameParse</code></td><td class="num">30.4 ns</td><td class="num">1.65 GB/s</td><td class="num">0 B / 0 allocs</td></tr>
+              <tr><td><code>BenchBtreePointLookup2k</code></td><td class="num">1.4 us</td><td class="num">—</td><td class="num">96 B / 2 allocs</td></tr>
+              <tr><td><code>BenchWalCommitBatch</code></td><td class="num">2.1 us</td><td class="num">183.7 MB/s</td><td class="num">0 B / 0 allocs</td></tr>
+              <tr><td><code>BenchSqlParameterizedSelect</code></td><td class="num">3.1 us</td><td class="num">—</td><td class="num">384 B / 8 allocs</td></tr>
+              <tr><td><code>BenchBtreeInsertBatch</code></td><td class="num">67.4 us</td><td class="num">29.0 MB/s</td><td class="num">批量插入</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>63.0s 并发压测与故障注入（<code>aarch64-macos</code>，<code>--opt speed</code>）：</strong>
+          10 并发协程（6 写 + 4 读）在单文件 <code>lindb.Embedded</code> + WAL 上完成 <strong>37,960 次操作</strong>（602 ops/s，p50 2.88 ms，p95 99.60 ms，p99 242.00 ms，峰值 RSS <strong>61.62 MiB</strong>），12 轮崩溃重开与故障注入中实现 <strong>12/12</strong> 截断 WAL 尾部无损恢复、<strong>12/12</strong> 位翻转 CRC32C 帧 fail-closed 拒绝、<strong>12/12</strong> 完整 WAL 校验通过，<strong>0</strong> 错误/崩溃/泄漏。<em>诚实说明：未执行 24 小时 <code>x86_64-linux</code> 长稳压测。</em>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="boundaries">
+      <div class="container">
+        <div class="section-head">
+          <h2>安全加固与 v0.4 诚实边界</h2>
+          <p>明确资源硬上限与当前非目标，避免选型误判。</p>
+        </div>
+        <div class="card-grid-2">
+          <div class="card">
+            <h3>Fail-Closed 安全与 DoS 上限</h3>
+            <p>无效 PEM、私钥不匹配、<code>requireClientAuth</code> 缺 CA、<code>--tls-require</code> 缺证书启动即 fail-closed；硬上限包括 <code>MAX_EXPR_DEPTH=64</code>、<code>MAX_SUBQUERY_DEPTH=8</code>、<code>MAX_FK_CASCADE_DEPTH=16</code>、<code>MAX_SQL_BYTES=1 MiB</code>、<code>MAX_PG_MSG_LEN=16 MiB</code>、<code>MAX_PREPARED_STMTS=256</code>、<code>MAX_PORTALS=256</code>。</p>
+          </div>
+          <div class="card">
+            <h3>v0.4 诚实能力边界</h3>
+            <p>面向单机嵌入式/轻量 OLTP，支持 4KB 槽页行记录（<code>&lt;= 1900 B</code>）、复合索引、<code>ALTER TABLE</code>、外键、非相关 <code>IN</code>/标量子查询、<code>INNER</code>/<code>LEFT JOIN</code> 与 <code>GROUP BY</code>/<code>HAVING</code>。相关子查询、CTE、窗口函数、<code>pg_catalog</code> 自省表与独立 HTTP <code>/metrics</code> 端口不在 v0.4 范围内。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>LinDB v0.4.1</h4>
+          <p>面向 Lin Programming Language 的纯 Lin 嵌入式 SQL 与 PostgreSQL v3.0 数据库。Apache-2.0 协议开源。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../guides/embedded-and-wire/">嵌入式与 PG 服务端指南</a></li>
+            <li><a href="../vs/sqlite-duckdb-pg/">对比 SQLite / DuckDB / PG</a></li>
+            <li><a href="../">English Homepage</a></li>
+            <li><a href="../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>存储与森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/">Grove · 标准扩展套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/">Arbor · Web 与 API 平台</a></li>
+            <li><a href="https://lin-community.github.io/acorn/">Acorn · CLI 与开发工具</a></li>
+            <li><a href="https://lin-community.github.io/lin-redis/">Lin-Redis · RESP2/3 缓存库</a></li>
+            <li><a href="https://lin-community.github.io/lin-s3/">Lin-S3 · 对象存储</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>外部链接</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/lindb">GitHub 仓库</a></li>
+            <li><a href="https://github.com/linlang-dev/lin">Lin 编程语言官网仓</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin">awesome-lin 生态索引</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>LinDB 0.4.1 · Apache-2.0 · 零外部 CDN</span>
+        <span>面向 Lin 0.22.0 GA 构建</span>
+      </div>
+    </div>
+  </footer>
+  <script src="../index.js" defer></script>
+</body>
+</html>

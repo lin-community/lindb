@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Embedded SQL &amp; PostgreSQL Wire v3.0 Server Guide · LinDB for Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide for LinDB 0.4.1 in the Lin Programming Language: embed lindb.Embedded with MVCC transactions and prepared statements, or deploy the standalone PG Wire v3.0 TLS 1.3 + SCRAM-SHA-256 server.">
+  <link rel="canonical" href="https://lin-community.github.io/lindb/guides/embedded-and-wire/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lindb/guides/embedded-and-wire/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lindb/guides/embedded-and-wire/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="LinDB · Lin Programming Language">
+  <meta property="og:title" content="Embedded SQL &amp; PG Wire v3.0 Server Guide · LinDB 0.4.1">
+  <meta property="og:description" content="Step-by-step LinDB 0.4.1 guide: lindb.Embedded, MVCC transactions, standalone PG Wire v3.0 binary, TLS 1.3 (+mTLS), and WAL verification.">
+  <meta property="og:url" content="https://lin-community.github.io/lindb/guides/embedded-and-wire/">
+  <meta property="og:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Embedded SQL &amp; PG Wire v3.0 Server Guide · LinDB 0.4.1">
+  <meta name="twitter:description" content="Embed lindb.Embedded or run the standalone TLS 1.3 PostgreSQL Wire v3.0 server in pure Lin.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="30" height="27" alt="">
+        <span class="brand-word">LinDB</span>
+        <span class="brand-ver">v0.4.1</span>
+      </a>
+      <nav class="main-nav">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/sqlite-duckdb-pg/">vs SQLite / DuckDB / PG</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="sub-hero">
+    <div class="container">
+      <div class="breadcrumb"><a href="../../">LinDB</a> <span>/</span> <span>Guides</span> <span>/</span> <span>Embedded &amp; PG Wire v3.0</span></div>
+      <h1>Embedded SQL &amp; Standalone PG Wire v3.0 Guide</h1>
+      <p class="hero-lead">Use the exact same pure-Lin storage engine both inside your application process and over TLS 1.3 PostgreSQL Wire v3.0.</p>
+    </div>
+  </section>
+
+  <main class="section">
+    <div class="container prose">
+      <h2>1. Add LinDB 0.4.1 to <code>lin.toml</code></h2>
+      <div class="code-card">
+        <div class="code-head">
+          <span>lin.toml</span>
+          <button class="copy-btn" type="button" data-copy-target="gToml"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg><span>Copy</span></button>
+        </div>
+        <pre id="gToml">[dependencies]
+lindb = { pkg = "lin-community/lindb", version = "^0.4.1" }</pre>
+      </div>
+
+      <h2>2. In-Process Embedding via <code>lindb.Embedded</code></h2>
+      <p>Use <code>OpenMemory()</code> for fast deterministic tests or <code>OpenFile("./app.lindb")</code> for durable 4KB slotted-page B+Tree + CRC32C WAL storage. Parameterized statements prevent SQL injection, and <code>WithTx</code> commits atomically or rolls back on error.</p>
+      <div class="code-card">
+        <div class="code-head">
+          <span>src/main.lin</span>
+          <button class="copy-btn" type="button" data-copy-target="gEmbed"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg><span>Copy</span></button>
+        </div>
+        <pre id="gEmbed">import lindb
+
+fun RunEmbedded() -> Unit ! lindb.DbError {
+	let db = try lindb.Embedded.OpenFile("./app.lindb")
+	defer { _ = db.Close() }
+	_ = try db.ExecScript(
+		"CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, name TEXT NOT NULL);" +
+			"INSERT INTO users VALUES (1, 'alice');",
+	)
+	let stmt = try db.Prepare("SELECT name FROM users WHERE id = $1")
+	if let .Some(row) = try stmt.QueryOne([.Int(1)]) {
+		Println(row[0].AsText() ?? "")
+	}
+	try db.WithTx { tx =>
+		_ = try tx.ExecParams("INSERT INTO users VALUES ($1, $2)", [.Int(2), .Text("bob")])
+		.Ok(.())
+	}
+}</pre>
+      </div>
+
+      <h2>3. Build &amp; Launch the Standalone PG Wire v3.0 Server</h2>
+      <p>Compile <code>cmd/lindb</code> with <code>--opt speed --strip</code> and enforce <code>--tls-require</code> so plaintext connections are rejected at the <code>SSLRequest</code> handshake.</p>
+      <div class="code-card">
+        <div class="code-head">
+          <span>terminal</span>
+          <button class="copy-btn" type="button" data-copy-target="gServer"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg><span>Copy</span></button>
+        </div>
+        <pre id="gServer">lin build cmd/lindb --opt speed --strip -o lindb
+
+./lindb \
+  --listen 127.0.0.1:5432 \
+  --data ./app.lindb \
+  --user postgres \
+  --password 'change-me-strong-secret' \
+  --tls-cert ./server.pem \
+  --tls-key ./server.key \
+  --tls-require</pre>
+      </div>
+
+      <h2>4. Production Verification Checklist</h2>
+      <ul>
+        <li><strong>Fail-Closed Startup</strong>: Invalid PEM files, mismatched private keys, <code>requireClientAuth</code> without a CA bundle, or <code>--tls-require</code> without <code>--tls-cert</code>/<code>--tls-key</code> terminate cleanly at startup rather than downgrading.</li>
+        <li><strong>Row &amp; Query Limits</strong>: Keep row payloads within the 4KB slotted-page bound (<code>&lt;= 1900 B</code>), SQL statements under <code>1 MiB</code>, PG messages under <code>16 MiB</code>, and expression nesting under <code>64</code>.</li>
+        <li><strong>Local Sanitizer Matrix</strong>: Run <code>lin test --no-cache --opt speed .</code>, <code>--race</code>, and <code>--ubsan</code> on Lin <code>0.22.0</code> (34/34 passing in <code>0.4.1</code>).</li>
+      </ul>
+
+      <p><a class="btn btn-secondary" href="../../vs/sqlite-duckdb-pg/">Read: LinDB vs SQLite, DuckDB &amp; PostgreSQL</a></p>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-bottom">
+      <span><a href="../../">LinDB 0.4.1</a> · <a href="https://lin-community.github.io/grove/">Grove</a> · <a href="https://lin-community.github.io/arbor/">Arbor</a> · <a href="https://lin-community.github.io/acorn/">Acorn</a> · <a href="https://github.com/linlang-dev/lin">Lin Lang</a></span>
+      <span>Apache-2.0 · Zero external CDN</span>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

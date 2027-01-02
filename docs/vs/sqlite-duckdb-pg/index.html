@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LinDB vs SQLite, DuckDB &amp; PostgreSQL · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of LinDB 0.4.1 for the Lin Programming Language against SQLite, DuckDB, and PostgreSQL: pure-Lin zero-FFI embedding, PG Wire v3.0, OLTP vs OLAP, and explicit v0.4 scope boundaries.">
+  <link rel="canonical" href="https://lin-community.github.io/lindb/vs/sqlite-duckdb-pg/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lindb/vs/sqlite-duckdb-pg/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lindb/vs/sqlite-duckdb-pg/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="LinDB · Lin Programming Language">
+  <meta property="og:title" content="LinDB vs SQLite, DuckDB &amp; PostgreSQL · Lin Lang">
+  <meta property="og:description" content="How LinDB 0.4.1 compares to SQLite, DuckDB, and PostgreSQL for pure-Lin embedded OLTP and single-binary PG Wire v3.0 deployments.">
+  <meta property="og:url" content="https://lin-community.github.io/lindb/vs/sqlite-duckdb-pg/">
+  <meta property="og:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="LinDB vs SQLite, DuckDB &amp; PostgreSQL · Lin Lang">
+  <meta name="twitter:description" content="Zero-FFI pure-Lin embedded SQL + PG Wire v3.0 vs SQLite, DuckDB, and PostgreSQL.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lindb/assets/og-card.png">
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="30" height="27" alt="">
+        <span class="brand-word">LinDB</span>
+        <span class="brand-ver">v0.4.1</span>
+      </a>
+      <nav class="main-nav">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/embedded-and-wire/">Embedded &amp; Wire Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="sub-hero">
+    <div class="container">
+      <div class="breadcrumb"><a href="../../">LinDB</a> <span>/</span> <span>vs SQLite, DuckDB &amp; PostgreSQL</span></div>
+      <h1>LinDB 0.4.1 vs SQLite, DuckDB &amp; PostgreSQL</h1>
+      <p class="hero-lead">Where a 100% pure-Lin embedded OLTP + PG Wire v3.0 engine shines — and when you should pick SQLite, DuckDB, or full PostgreSQL instead.</p>
+    </div>
+  </section>
+
+  <main class="section">
+    <div class="container prose">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>LinDB 0.4.1</th>
+              <th>SQLite</th>
+              <th>DuckDB</th>
+              <th>PostgreSQL</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Implementation / FFI in Lin</td>
+              <td><strong>100% Pure Lin (0 FFI)</strong></td>
+              <td>C library via FFI (<code>lin-community/sqlite</code>)</td>
+              <td>C++ library via FFI</td>
+              <td>External daemon over TCP</td>
+            </tr>
+            <tr>
+              <td>Primary Workload</td>
+              <td>Single-file embedded OLTP &amp; lightweight PG v3 server</td>
+              <td>Embedded OLTP everywhere</td>
+              <td>In-process vectorized OLAP / Parquet</td>
+              <td>Production multi-node / high-scale OLTP</td>
+            </tr>
+            <tr>
+              <td>Storage Format</td>
+              <td>4KB Slotted-Page B+Tree (<code>&lt;= 1900 B</code> rows) + CRC32C WAL</td>
+              <td>B-Tree + WAL / rollback journal</td>
+              <td>Columnar row groups</td>
+              <td>8KB heap pages + MVCC + WAL</td>
+            </tr>
+            <tr>
+              <td>Network Protocol &amp; TLS</td>
+              <td>Built-in PG Wire v3.0 + native TLS 1.3 (+mTLS) + SCRAM-SHA-256</td>
+              <td>Library only (no native wire server)</td>
+              <td>Library only</td>
+              <td>PG Wire v3.0 + OpenSSL / SCRAM</td>
+            </tr>
+            <tr>
+              <td>SQL Scope</td>
+              <td>DDL/DML, composite indexes, FK cascade, <code>IN</code>/scalar subqueries, JOIN, GROUP BY/HAVING</td>
+              <td>Mature ANSI SQL, CTEs, windows, FTS5</td>
+              <td>Full analytical SQL, windows, CTEs, Parquet/CSV</td>
+              <td>Full ANSI SQL, CTEs, windows, extensions, <code>pg_catalog</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>When to Choose LinDB 0.4.1</h2>
+      <ul>
+        <li>You want a <strong>100% pure-Lin (<code>[pure]</code>, zero C/C++ toolchain or dynamic FFI)</strong> relational store that compiles straight into your Lin binary with <code>lin build</code>.</li>
+        <li>You need <strong>dual-mode operation</strong>: embed <code>lindb.Embedded</code> directly in unit tests or edge binaries, or ship the standalone <code>lindb</code> PG Wire v3.0 server with built-in TLS 1.3 (+mTLS) and <code>SCRAM-SHA-256</code>.</li>
+        <li>You want verified crash durability (12/12 torn WAL tails recovered and 12/12 corrupted CRC32C frames rejected fail-closed in the 63.0s <code>v0.4.1</code> soak) with tiny overhead (<code>30.4 ns</code> PG-Wire frame parse, <code>1.4 us</code> B+Tree 2k lookup, <code>2.1 us</code> WAL commit batch).</li>
+      </ul>
+
+      <h2>When to Choose SQLite, DuckDB, or PostgreSQL Instead</h2>
+      <ul>
+        <li><strong>Choose SQLite</strong> (via <code>lin-community/sqlite</code>) if you need rows larger than <code>1900 B</code>, CTEs, window functions, full-text search (FTS5), or decades of third-party file format tooling.</li>
+        <li><strong>Choose DuckDB</strong> if your workload is analytical (OLAP scans over millions of rows, Parquet/Arrow aggregation, complex window analytics).</li>
+        <li><strong>Choose PostgreSQL</strong> (via <code>lin-community/postgres</code>) for multi-terabyte production databases, correlated subqueries, <code>pg_catalog</code> ORM introspection, replication clusters, or extensions like PostGIS/pgvector.</li>
+      </ul>
+
+      <p><a class="btn btn-primary" href="../../guides/embedded-and-wire/">Next: Embedded &amp; PG Wire v3.0 Guide</a></p>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-bottom">
+      <span><a href="../../">LinDB 0.4.1</a> · <a href="https://lin-community.github.io/grove/">Grove</a> · <a href="https://lin-community.github.io/arbor/">Arbor</a> · <a href="https://lin-community.github.io/acorn/">Acorn</a> · <a href="https://github.com/linlang-dev/lin">Lin Lang</a></span>
+      <span>Apache-2.0 · Zero external CDN</span>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>
